@@ -24,7 +24,7 @@ import (
 
 // A target is where a program is released; a tier, a rung of mecha's ladder
 // (docs/release-targets.md#targets-platforms-and-tiers).
-#Target: "pages" | "cloudflare" | "docker" | "k8s" | "gcp" | "aws"
+#Target: "pages" | "deno" | "cloudflare" | "docker" | "k8s" | "gcp" | "aws"
 #Tier:   "browser" | "edge" | "container" | "k8s" | "cloud"
 
 // An isolate pronto publishes, as an isolate hatch's `uses` names it:
@@ -1103,7 +1103,7 @@ import (
 
 #MechaState: {
 	type?: "final" | "normal"
-	on?: [string]~(Event,_):              #MechaTransitionValue
+	on?: [string]~(Event,_): #MechaTransitionValue
 	// XState's after: a key is milliseconds, or a name the machine's delays
 	// gives.
 	after?: [=~"^(0|[1-9][0-9]{0,11}|[a-z][a-zA-Z0-9_]*)$"]: string | (#MechaTransition & {target!: string}) | [(#MechaTransition & {target!: string}), ...(#MechaTransition & {target!: string})]
@@ -1114,8 +1114,20 @@ import (
 		onDone:  #OutcomeTransition
 		onError: #OutcomeTransition
 	}
-	entry?: #MechaAction | [...#MechaAction]
-	exit?:  #MechaAction | [...#MechaAction]
+	// A single action or a list of them, checked without a disjunction: a disjunction here costs cue 0.17+
+	// tens of GB on an app with many machines. `entry` is held open, `_entryChecked` unifies each action
+	// with #MechaAction, and `_entryConcrete` refuses concrete entries that omit required fields while
+	// leaving abstract #MechaState definitions valid under `cue vet -c=false`.
+	entry?: _
+	_entryChecked: [
+		if entry != _|_ if (entry & [...]) != _|_ {[for a in entry {a & #MechaAction}]},
+		if entry != _|_ if (entry & [...]) == _|_ {[entry & #MechaAction]},
+		[],
+	][0]
+	if entry != _|_ if json.Marshal(entry) != _|_ {
+		_entryConcrete: [if json.Marshal(_entryChecked) != _|_ {true}, "entry: every action's required fields must be concrete"][0] & true
+	}
+	exit?: #MechaAction | [...#MechaAction]
 }
 
 #LifecycleTransition: {
@@ -1135,7 +1147,7 @@ import (
 	level: #EffectLevel
 	_actions: list.Concat([
 		[for _, tr in M._on for act in tr.actions {act}],
-		[if M.states != _|_ for _, st in M.states if st.entry != _|_ for a in [if (st.entry & [...]) != _|_ {st.entry}, [st.entry]][0] {a}],
+		[if M.states != _|_ for _, st in M.states for a in st._entryChecked {a}],
 		[if M.states != _|_ for _, st in M.states if st.exit != _|_ for a in [if (st.exit & [...]) != _|_ {st.exit}, [st.exit]][0] {a}],
 		// A lone arrow's actions are asked of the arrow itself: wrapped in a
 		// list first, a missing `actions` stalls CUE 0.18 without end
@@ -2158,11 +2170,10 @@ import (
 				if credential != _|_ {_credentialIsGoogle: Name & "google"}
 			}
 		}
-		// The native hosts the app ships beside the web one, each for its
-		// store: every route projects deterministically to DivKit (phone) and
-		// winio (desktop) via project-native.ts. The hosts are the terminal's;
-		// this only says which the app asks for.
-		native: *[] | [...("android" | "ios")] & list.UniqueItems()
+		// The native hosts the app ships beside the web one: phone hosts project
+		// deterministically to DivKit via native.ts, and desktop hosts bundle
+		// the native/winio shell and kinetic presenter.
+		native: *[] | [...("android" | "ios" | "macos" | "windows" | "linux")] & list.UniqueItems()
 		// Switches the cluster's blob plane on (#emit): rclone-s3 object store
 		// and imgproxy behind the caddy /blobs and /img routes.
 		blobs: *false | bool
@@ -2373,6 +2384,7 @@ import (
 	}
 
 	surface: {
+		splash?: {html: string, css: string}
 		screens: [string]~(Name,_): {
 			let S = self
 			#Screen & {
@@ -2706,7 +2718,7 @@ import (
 						[if actor.via == "sync" if m.ports == _|_ || m.ports.join == _|_ {"\(cName).\(sName): a sync child joins \(m.name), which declares no join"}],
 						[if actor.via == "sync" if !strings.HasPrefix(instance, "{param.") {"\(cName).\(sName): a sync child's input.instance names its route's parameter"}],
 						[if actor.via == "sync" if strings.HasPrefix(instance, "{param.") if st.meta != _|_ if st.meta.screen != _|_ if A.surface.screens[st.meta.screen] != _|_
-						if !list.Contains(strings.Split(A.surface.screens[st.meta.screen].route, "/"), ":" + strings.TrimSuffix(strings.TrimPrefix(instance, "{param."), "}")) {"\(cName).\(sName): \(st.meta.screen)'s route has no \(instance)"}],
+						if !list.Contains(strings.Split(A.surface.screens[st.meta.screen].route, "/"), ":"+strings.TrimSuffix(strings.TrimPrefix(instance, "{param."), "}")) {"\(cName).\(sName): \(st.meta.screen)'s route has no \(instance)"}],
 					])
 				},
 			])
@@ -2781,7 +2793,7 @@ import (
 		[if st.type != _|_ if st.type == "parallel" {"mecha \(hName).\(sName): a Mecha machine has no parallel states"}],
 	]) {v}], [if A.state.mecha.reducers != _|_ for hName, h in A.state.mecha.reducers if h.machine.setup.ports != _|_ if h.machine.setup.ports.wake != _|_ {
 		"mecha \(hName).setup.ports.wake: a timer is a state's after, its delay a number of milliseconds or a name in setup.delays"
-	}],[if A.state.mecha.reducers != _|_ for hName, h in A.state.mecha.reducers if h.machine.config.on != _|_ for ev, tv in h.machine.config.on if (tv & [...]) != _|_ if len(tv) != 1 {
+	}], [if A.state.mecha.reducers != _|_ for hName, h in A.state.mecha.reducers if h.machine.config.on != _|_ for ev, tv in h.machine.config.on if (tv & [...]) != _|_ if len(tv) != 1 {
 		"mecha \(hName).on.\(ev): an event names one transition; a guarded alternative belongs in the guard"
 	}]])
 	_mechaRefusal: [if len(_mechaViolations) == 0 {true}, _mechaViolations[0]][0] & true
@@ -3027,20 +3039,20 @@ import (
 	_rewriteViolations: [
 		for n, r in _rewrites
 		for t in regexp.FindAll("::|[A-Za-z0-9_]+::?[A-Za-z0-9_]*|:[A-Za-z][A-Za-z0-9_]*|[A-Za-z0-9_]+|[^:A-Za-z0-9_]+|:", r.destination, -1)
-		if t =~ "^:[A-Za-z]" if !strings.Contains(r.source + "/", "/" + t + "/") if !list.Contains(_rewriteHas[n], strings.TrimPrefix(t, ":")) {
+		if t =~ "^:[A-Za-z]" if !strings.Contains(r.source+"/", "/"+t+"/") if !list.Contains(_rewriteHas[n], strings.TrimPrefix(t, ":")) {
 			"rewrite \(n): the destination names \(t), where the source and `has` give \(strings.Join(list.Concat([[for p in regexp.FindAll("(:[a-z][A-Za-z0-9_]*|$)", r.source, -1) if p != "" {p}], [for p in _rewriteHas[n] {":" + p}], [if !strings.Contains(r.source, ":") if len(_rewriteHas[n]) == 0 {"no parameter"}]]), ", "))"
 		},
 		// Next.js lets a name given twice be the later's, `has` after the
 		// source: a key's letters make that easy to do unseen (`page1` and
 		// `page2` are both `:page`), so here each name is given once.
-		for n, r in _rewrites for p in _rewriteHas[n] if strings.Contains(r.source + "/", "/:" + p + "/") {
+		for n, r in _rewrites for p in _rewriteHas[n] if strings.Contains(r.source+"/", "/:"+p+"/") {
 			"rewrite \(n): `has` and the source both give :\(p), where Next.js would have the one of `has` replace the source's: name one of them by a group of its value, (?<name>…)"
 		},
-		for n, r in _rewrites for i, p in _rewriteHas[n] if list.Contains(list.Drop(_rewriteHas[n], i + 1), p) if !list.Contains(list.Take(_rewriteHas[n], i), p) {
+		for n, r in _rewrites for i, p in _rewriteHas[n] if list.Contains(list.Drop(_rewriteHas[n], i+1), p) if !list.Contains(list.Take(_rewriteHas[n], i), p) {
 			"rewrite \(n): `has` gives :\(p) twice, where Next.js would have the later replace the earlier: name one of them by a group of its value, (?<name>…)"
 		},
 		// The door reads a key's one value, so one item states all of it.
-		for n, r in _rewrites if r.has != _|_ for i, h in r.has if list.Contains([for o in list.Drop(r.has, i + 1) {o.key}], h.key) if !list.Contains([for o in list.Take(r.has, i) {o.key}], h.key) {
+		for n, r in _rewrites if r.has != _|_ for i, h in r.has if list.Contains([for o in list.Drop(r.has, i+1) {o.key}], h.key) if !list.Contains([for o in list.Take(r.has, i) {o.key}], h.key) {
 			"rewrite \(n): two `has` items name the key \(h.key), and one item states all a key's value meets"
 		},
 		// Go's expression takes a name declared twice, and the door gives
@@ -3073,7 +3085,7 @@ import (
 		// PostgREST reads it: an escape would hide one named twice.
 		for n, r in _rewrites if r.destination =~ "^/crud/rpc/[^?]*\\?."
 		let keys = [for pair in strings.Split(strings.SplitN(r.destination, "?", 2)[1], "&") {strings.SplitN(pair, "=", 2)[0]}]
-		for i, k in keys if strings.Contains(k, "%") || (list.Contains(list.Drop(keys, i + 1), k) && !list.Contains(list.Take(keys, i), k)) {
+		for i, k in keys if strings.Contains(k, "%") || (list.Contains(list.Drop(keys, i+1), k) && !list.Contains(list.Take(keys, i), k)) {
 			[
 				if strings.Contains(k, "%") {"rewrite \(n): a function's destination writes the key \(k) with an escape, and a key is written as PostgREST reads it, so that one named twice is seen"},
 				"rewrite \(n): a function's destination names \(k) twice, and PostgREST takes the last, so the one before it is never the argument",
@@ -3315,7 +3327,7 @@ import (
 		[for i in _invokes let m = A.state.mecha.rows[i.machine]
 		for actions in list.Concat([
 			[if m.states[i.state].exit != _|_ {m.states[i.state].exit}],
-			[for ar in i.arrows if m.states[ar.target] != _|_ if m.states[ar.target].entry != _|_ {m.states[ar.target].entry}],
+			[for ar in i.arrows if m.states[ar.target] != _|_ {m.states[ar.target]._entryChecked}],
 		]) for a in [if (actions & [...]) != _|_ {actions}, [actions]][0] if a.reject != _|_ {
 			"machine \(i.machine) state \(i.state): an outcome's entry or exit actions reject, which would refuse the recorded outcome's delivery"
 		}],
@@ -3486,7 +3498,7 @@ import (
 	// write, immutable or not. A form is a client's write: it names no
 	// output-only field, and an update form no immutable one.
 	_behaviorFields: [for en, e in A.state.entities for f in e.fields
-		for b in ["outputOnly", "immutable"] if f[b] != _|_ if f[b] {entity: en, field: f, behavior: b}]
+	for b in ["outputOnly", "immutable"] if f[b] != _|_ if f[b] {entity: en, field: f, behavior: b}]
 	_behaviorViolations: list.Concat([
 		[for s in _behaviorFields for k in ["pk", "retired"] if s.field[k] {
 			"entity \(s.entity) field \(s.field.name) is \(s.behavior), and is \([if k == "pk" {"a primary key: a client names the key it creates its row by"}, "retired: nothing writes it"][0])"
@@ -3536,7 +3548,7 @@ import (
 		// directory, where a shim is found by its name.
 		[for hn, h in A.capabilities.hatches if h.kind == "isolate"
 		let names = [for f in h.files if strings.HasSuffix(f, ".wasm") || strings.HasSuffix(f, ".wasm.js") {path.Base(f, path.Unix)}]
-		for i, n in names if list.Contains(list.Drop(names, i + 1), n) {
+		for i, n in names if list.Contains(list.Drop(names, i+1), n) {
 			"isolate hatch \(hn) has two files named \(n): its WebAssembly and shims share one directory beside the bundle"
 		}],
 		[for n, b in _declaredBridges if A.capabilities.hatches[b.container] != _|_ if A.capabilities.hatches[b.container].activepieces != _|_ if b.port != 8080 {
@@ -3677,9 +3689,9 @@ import (
 
 	_envelope: #envelopePlan & {
 		meta:         A.meta
-		surface:      A.surface
-		state:        A.state
 		capabilities: A.capabilities
+		if A.meta.llms != _|_ || A.meta.manifest != _|_ {surface: A.surface}
+		if A.meta.llms != _|_ {state: A.state}
 	}
 	_envelopeRefusal: [if len(_envelope._errors) == 0 {true}, _envelope._errors[0]][0] & true
 }
@@ -4565,7 +4577,7 @@ import (
 
 	_errors: list.Concat([
 		[if enabled if len(G.raw.hosts) == 0 {"googleTag.hosts must name the hosts whose readers the tag measures"}],
-		[if enabled if list.Contains(G.targets, "pages") {"googleTag needs its frame served beside the app, which a pages release, one file, cannot"}],
+		[for t in ["pages", "deno"] if enabled if list.Contains(G.targets, t) {"googleTag needs its frame served beside the app, which a \(t) release, serving the page alone, cannot"}],
 		[if enabled if G.consent == _|_ {"googleTag stores Google's cookies only with the reader's consent: declare meta.consent"}],
 	])
 	targets: [...string]
@@ -4715,12 +4727,14 @@ import (
 	manifest: #manifestPlan & {
 		meta:    P.meta
 		favicon: P.favicon
-		if P.capabilities != _|_ {capabilities: P.capabilities}
-		if P.surface != _|_ {
-			if P.surface.screens != _|_ {screens: P.surface.screens}
-			if P.surface.design != _|_ {design: P.surface.design}
+		if P.meta.manifest != _|_ {
+			raw: P.meta.manifest
+			if P.capabilities != _|_ {capabilities: P.capabilities}
+			if P.surface != _|_ {
+				if P.surface.screens != _|_ {screens: P.surface.screens}
+				if P.surface.design != _|_ {design: P.surface.design}
+			}
 		}
-		if P.meta.manifest != _|_ {raw: P.meta.manifest}
 	}
 
 	social: #socialPlan & {
@@ -4730,10 +4744,12 @@ import (
 
 	llms: #llmsPlan & {
 		meta: P.meta
-		if P.surface != _|_ {surface: P.surface}
-		if P.state != _|_ {state: P.state}
-		if P.capabilities != _|_ {capabilities: P.capabilities}
-		if P.meta.llms != _|_ {raw: P.meta.llms}
+		if P.meta.llms != _|_ {
+			raw: P.meta.llms
+			if P.surface != _|_ {surface: P.surface}
+			if P.state != _|_ {state: P.state}
+			if P.capabilities != _|_ {capabilities: P.capabilities}
+		}
 	}
 
 	wellKnown: #wellKnownPlan & {

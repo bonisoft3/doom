@@ -45,6 +45,8 @@ def main [] {
 	test_partition_passes_only_outermost_roots
 	test_pass1_reads_sibling_bayt_json
 	test_scan_ancestors_skips_siblings_and_stops_at_rooted
+	test_scan_projects_fails_when_pronto_bayt_json_missing
+	test_scan_skips_nested_cue_module
 
 	print "\nAll generate.nu tests passed!"
 }
@@ -460,4 +462,42 @@ def test_scan_ancestors_skips_siblings_and_stops_at_rooted [] {
 	assert equal (root-for $leaf_anc $dir ($dir | path join apps/leaf)) {root: $dir, rooted: false}
 	assert equal ($nested_anc | get name) ["sub", "apps_ws"]
 	assert equal (root-for $nested_anc $dir ($dir | path join apps/ws/sub)) {root: ($dir | path join apps/ws | str replace --all '\' '/'), rooted: true}
+}
+
+def test_scan_projects_fails_when_pronto_bayt_json_missing [] {
+	print "test scan-projects fails on pronto stub missing bayt.json and skips schema-only bayt.cue..."
+	let dir = (mktemp -d)
+	mkdir ($dir | path join cue.mod) ($dir | path join apps/app) ($dir | path join apps/schema)
+	"package schema\n#Foo: string\n" | save ($dir | path join apps/schema bayt.cue)
+	let skipped = (try { scan-projects ($dir | path join apps/schema) } catch {|e| rm -rf $dir; error make {msg: $e.msg} })
+	assert equal $skipped []
+
+	"package app\n\n_baytJson: true\n" | save ($dir | path join apps/app bayt.cue)
+	let failed = (try {
+		scan-projects $dir
+		false
+	} catch {|e|
+		$e.rendered | str contains "is missing"
+	})
+	rm -rf $dir
+	assert $failed "expected scan-projects to fail when pronto bayt.cue lacks sibling bayt.json"
+}
+
+def test_scan_skips_nested_cue_module [] {
+	print "test scan-projects skips nested standalone cue.mod modules while keeping mirrors..."
+	let dir = (mktemp -d)
+	mkdir ($dir | path join cue.mod) ($dir | path join apps/a/.mirror/cue.mod) ($dir | path join exp/tmpl/cue.mod) ($dir | path join exp/tmpl/sub)
+	'module: "example.com/root@v0"' | save ($dir | path join cue.mod module.cue)
+	'module: "example.com/a@v0"' | save ($dir | path join apps/a/.mirror/cue.mod module.cue)
+	"" | save ($dir | path join apps/a bayt.cue)
+	{name: "apps_a", dir: "apps/a", targets: {}} | to json | save ($dir | path join apps/a bayt.json)
+	'module: "example.com/tmpl@v0"' | save ($dir | path join exp/tmpl/cue.mod module.cue)
+	"" | save ($dir | path join exp/tmpl bayt.cue)
+	{name: "tmpl", dir: ".", targets: {}} | to json | save ($dir | path join exp/tmpl bayt.json)
+	"" | save ($dir | path join exp/tmpl/sub bayt.cue)
+	{name: "sub", dir: "sub", targets: {}} | to json | save ($dir | path join exp/tmpl/sub bayt.json)
+
+	let rows = (try { scan-projects $dir } catch {|e| rm -rf $dir; error make {msg: $e.msg} })
+	rm -rf $dir
+	assert equal ($rows | get name) ["apps_a"]
 }

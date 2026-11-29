@@ -5,12 +5,11 @@
 //
 // The build graph reaches bayt the way .say.yaml reaches sayt: the
 // program's `build:` seat is authored here as #Build, `cue export` lands
-// the resolved value as concrete bayt.json, and the app's bayt.cue is a
-// thin stub that embeds that file and unifies it back through
-// bayt.#project — bayt's schema stays live at generate time, and stack
-// staleness is bounded by one build cycle (the writer re-exports on every
-// loop turn). Ownership: bayt.json is the do-not-edit artifact; the stub
-// is the human seam — escape-hatch overrides unify there, after the embed.
+// the resolved value directly as concrete bayt.json, and `bayt generate`
+// reads that sibling bayt.json directly and validates it through bayt.#render.
+// The emitted bayt.cue stub declares `_baytJson: true` and redeclares only
+// the escape-hatch seams (`cluster`, `terminal`, `loop`). Ownership: both
+// bayt.json and bayt.cue are do-not-edit artifacts authored from program.cue.
 package bayt
 
 import (
@@ -49,7 +48,7 @@ import (
 
 #Toolchain: {
 	...
-	tools:     {"github:bonisoft3/bayt": "0.73.3", ...}
+	tools:     {"github:bonisoft3/bayt": "0.73.4", ...}
 	hostTools: {"github:F1bonacc1/process-compose": "v1.122.0", ...}
 	say: say: {
 		...
@@ -78,7 +77,7 @@ import (
 		// checkout.
 		dir:         *"apps/\(app)" | string
 		domain:      *"" | string
-		native:      *[] | [...("android" | "ios")]
+		native:      *[] | [...("android" | "ios" | "macos" | "windows" | "linux")]
 		generateCmd: string
 		testCmd:     string
 		targets:     *[] | [...string]
@@ -332,6 +331,7 @@ import (
 		  BAYT_LOCAL_SERVED_DIR: $served_dir
 		  BAYT_LOCAL_MOCK_AI: ($env.BAYT_LOCAL_MOCK_AI? | default "1")
 		  SAYT_PLATFORM: "host"
+		  PC_DISABLE_TUI: "true"
 		  DENO_NO_PROMPT: "1"
 		  DENO_CERT: $cert_p
 		} | insert $path_key $val_p)
@@ -398,6 +398,7 @@ import (
 		  BAYT_LOCAL_SERVED_DIR: $served_dir
 		  BAYT_LOCAL_MOCK_AI: ($env.BAYT_LOCAL_MOCK_AI? | default "1")
 		  SAYT_PLATFORM: "host"
+		  PC_DISABLE_TUI: "true"
 		  DENO_NO_PROMPT: "1"
 		  DENO_CERT: $cert_p
 		}
@@ -639,7 +640,7 @@ import (
 		// cross-project dep includes a tree the mirror lacks.
 		_nativeDistribution: distribution.#Project & {domain: B.meta.domain}
 		_bundleGates: {
-			build:     {default: true, platforms: B.meta.native}
+			build:     {default: true, platforms: [for p in B.meta.native if p == "android" || p == "ios" {p}]}
 			launch:    {default: true, platforms: ["host", "compose", "cloudflare"]}
 			integrate: {default: true, platforms: ["host"]}
 			release:   {default: false, platforms: [for t in B.meta.targets if t == "pages" || t == "cloudflare" {t}]}
@@ -920,7 +921,7 @@ import (
 					}
 					cmd: builtin: {
 						shell: "sh"
-						do:    "process-compose --no-server -f .bayt/process-compose.yaml run replay"
+						do:    "PC_DISABLE_TUI=true process-compose --no-server -f .bayt/process-compose.yaml run replay"
 					}
 				}
 			}
@@ -1073,8 +1074,8 @@ import (
 					kind:       "Subscription"
 					metadata: name: "\(p.group)-retry"
 					spec: {
-						pubsubname:      "redis-streams"
-						topic:           "\(p.group)-retry"
+						pubsubname: "redis-streams"
+						topic:      "\(p.group)-retry"
 						routes: default: "/\(p.name)/replay"
 						deadLetterTopic: "\(p.group)-dead"
 					}

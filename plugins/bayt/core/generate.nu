@@ -95,15 +95,26 @@ def workspace-files [workspace_root: string]: nothing -> list<string> {
 # One read, not one per consumer: `cue export` costs ~40 ms here but the
 # pass-2 render costs seconds, so keep work out of pass 2, not out of here.
 export def scan-projects [workspace_root: string] {
-	# Drop bayt's own package + stacks files: they share the bayt.cue name
-	# but define schemas, not projects. Anchor repo-relative paths to
-	# workspace_root so the downstream `cue export` works from any cwd.
-	let rel_paths = (workspace-files $workspace_root
-		| where ($it | str ends-with "/bayt.cue") or ($it | str ends-with "\\bayt.cue") or $it == "bayt.cue"
+	# Drop bayt's own package + stacks files and nested standalone CUE modules
+	# (separate cue.mod/module.cue, excluding staged .mirror/cue.mod), which
+	# belong to their own workspace. Anchor repo-relative paths to
+	# workspace_root so downstream `cue export` works from any cwd.
+	let all_files = (workspace-files $workspace_root | each { |p| $p | str replace --all '\' '/' })
+	let nested_mods = ($all_files
+		| where ($it | str ends-with "/cue.mod/module.cue")
+		| where not ($it | str ends-with "/.mirror/cue.mod/module.cue")
+		| where not ($it == ".mirror/cue.mod/module.cue")
+		| each { |p| $p | str replace --regex '/cue\.mod/module\.cue$' '' }
+		| uniq
+	)
+	let rel_paths = ($all_files
+		| where ($it | str ends-with "/bayt.cue") or $it == "bayt.cue"
 		| where not ($it | str starts-with "plugins/bayt/core/")
-		| where not ($it | str starts-with "plugins/bayt/core\\")
 		| where not ($it | str starts-with "plugins/bayt/stacks/")
-		| where not ($it | str starts-with "plugins/bayt/stacks\\")
+		| where { |p|
+			let dir = if $p == "bayt.cue" { "." } else { $p | str replace --regex '/bayt\.cue$' '' }
+			not ($nested_mods | any { |m| $dir == $m or ($dir | str starts-with $"($m)/") })
+		}
 		| each { |p| $workspace_root | path join $p }
 	)
 	# The cue stub installs on its first run; concurrent first runs race that
@@ -153,13 +164,16 @@ export def scan-ancestors [workspace_root: string, here: string] {
 }
 
 # read-project reads the project a bayt.cue declares, or null for one that
-# declares none. A sibling bayt.json is the project value itself (pronto's
-# build seat exports it; the bayt.cue stub only embeds it) — read it
-# directly. File-mode `cue export` has no module context, so the stub's
-# @embed cannot resolve there.
+# declares none. A sibling bayt.json is the project value itself — open it
+# when present. A bayt.cue declaring `_baytJson: true` delegates its project
+# to sibling bayt.json, so a missing bayt.json must fail loudly instead of
+# being skipped as a schema-only file.
 def read-project [path: string]: nothing -> any {
 	let json_path = ($path | path dirname | path join "bayt.json")
 	if ($json_path | path exists) { return (open $json_path) }
+	if (open --raw $path | lines | any {|l| ($l | str trim) == "_baytJson: true" }) {
+		error make {msg: $"bayt: ($path) declares _baytJson: true but sibling ($json_path) is missing"}
+	}
 	let r = (do { run-cue export $path -e '{name: project.name, dir: project.dir, targets: project.targets}' --out json } | complete)
 	if $r.exit_code != 0 {
 		# A bayt.cue with no `project` defines schemas (a stack or a
@@ -505,9 +519,8 @@ def write-render-driver [bayt_cue: string] {
 def pass2 [bayt_cue: string, dep_manifests: record] {
 	write-render-driver $bayt_cue
 	let driver = ($bayt_cue | path dirname | path join ".bayt" "render.cue")
-	# As in scan-projects: a sibling bayt.json is the project value, and
-	# file-mode `cue export` cannot resolve the stub's @embed — inject the
-	# value as `project` and render from the driver alone.
+	# As in scan-projects: a sibling bayt.json is the project value — inject it
+	# as `project` and render from the driver alone.
 	let json_path = ($bayt_cue | path dirname | path join "bayt.json")
 	let base = {depManifestsIn: $dep_manifests, runtimeIn: ($env.BAYT_RUNTIME_DIR? | default ""), moduleIn: (workspace-module ($bayt_cue | path dirname))}
 	let r = if ($json_path | path exists) {

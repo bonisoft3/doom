@@ -117,7 +117,7 @@ _busConvertible: or(_busTypes)
 	_pattern: [if A.i18n != _|_ if A.route.paths != _|_ {A.route.paths[A.tag]}, A.route.path][0]
 	// The bare prefix reads /es rather than /es/, and the default locale's root
 	// keeps the slash it cannot drop.
-	_joined: strings.TrimSuffix(A._prefix + A._pattern, "/")
+	_joined: strings.TrimSuffix(A._prefix+A._pattern, "/")
 	tag:     string | *""
 	out:     [if A._joined == "" {"/"}, A._joined][0]
 }
@@ -146,7 +146,7 @@ _busConvertible: or(_busTypes)
 	_optional: strings.HasPrefix(_last, ":") && strings.HasSuffix(_last, "?")
 	_name:     strings.TrimSuffix(strings.TrimPrefix(_last, ":"), "?")
 	_values:   list.SortStrings([for v, _ in {for e in X.entries if e.params != _|_ if e.params[_name] != _|_ {(e.params[_name]): true}} {v}])
-	_bare:     [if len(_segs) <= 2 {"/"}, strings.Join(list.Slice(_segs, 0, len(_segs) - 1), "/")][0]
+	_bare:     [if len(_segs) <= 2 {"/"}, strings.Join(list.Slice(_segs, 0, len(_segs)-1), "/")][0]
 	out: [
 		if !_optional {X.pattern},
 		if _optional for a in list.Concat([[_bare], [for v in _values {strings.TrimSuffix(_bare, "/") + "/" + v}]]) {a},
@@ -195,29 +195,31 @@ _sqlType: {
 	bigint:      "BIGINT"
 	timestamptz: "TIMESTAMPTZ"
 	tsvector:    "TSVECTOR"
-	for k, c in #Carrier if k != "decimal" {(k): [if c.column == "domain" {c.sql}, c.pg][0]}
+	for k, c in #types if k != "decimal" {(k): [if c.column == "domain" {c.sql}, c.pg][0]}
 }
 
 #colSql: {
 	let C = self
-	f:     #Field
-	table: string
-	_type: [if C.f.type == "decimal" {"portable_decimal_\(C.f.precision)_\(C.f.scale)"}, _sqlType[C.f.type]][0]
+	f:         _
+	table:     string
+	_pk:       [if C.f.pk != _|_ {C.f.pk}, false][0]
+	_required: [if C.f.required != _|_ {C.f.required}, true][0]
+	_type:     [if C.f.type == "decimal" {"portable_decimal_\(C.f.precision)_\(C.f.scale)"}, _sqlType[C.f.type]][0]
 	// The column's derived CHECK body; absent where the field states no cel.
 	check?: string
 	// What a checked type admits beyond its base type, named so a refusal
 	// says which column's type it was.
 	_typeCheck: [
-		if #Carrier[C.f.type] != _|_ if #Carrier[C.f.type].column == "checked" {
+		if #types[C.f.type] != _|_ if #types[C.f.type].column == "checked" {
 			"CONSTRAINT \"\(C.table)_\(C.f.name)_type\" CHECK (\"\(C.f.name)\" IS NULL OR public.portable_\(C.f.type)_valid(\"\(C.f.name)\") IS TRUE)"
 		},
 	]
 	_frags: list.Concat([
 		["\"\(C.f.name)\"", C._type],
 		[if C.f.generated != _|_ {"GENERATED ALWAYS AS (\(C.f.generated)) STORED"}],
-		[if C.f.pk {"PRIMARY KEY"}],
+		[if C._pk {"PRIMARY KEY"}],
 		[if C.f.generated == _|_ if C.f.default != _|_ {"DEFAULT \(C.f.default)"}],
-		[if C.f.generated == _|_ if !C.f.pk && C.f.required {"NOT NULL"}],
+		[if C.f.generated == _|_ if !C._pk && C._required {"NOT NULL"}],
 		[if C.f.unique != _|_ if C.f.unique {"UNIQUE"}],
 		[if C.f.ref != _|_ {"REFERENCES \(C.f.ref)(id) ON DELETE CASCADE"}],
 		C._typeCheck,
@@ -253,27 +255,47 @@ _sqlType: {
 // SQL expressions and payload casts stay with the store; the terminal receives canonical literals.
 #literalDefault: {
 	let D = self
-	sql:   string
-	type:  #Type | #LegacyType
-	_type: [if #typeAlias[D.type] != _|_ {#typeAlias[D.type]}, D.type][0]
-	_expr: strings.TrimSpace(D.sql)
-	if D._expr =~ "^'(?:[^']|'')*'$" if D._type != "bytes" && D._type != "json" && D._type != "geojson" {
-		value: strings.Replace(strings.TrimSuffix(strings.TrimPrefix(D._expr, "'"), "'"), "''", "'", -1)
-	}
-	if D._expr =~ #"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$"# {
-		if D._type == "int64" || D._type == "decimal" {
-			value: (#exactNumericLiteral & {sql: D._expr}).out
+	sql:     string
+	type:    string
+	_type:   [if #typeAlias[D.type] != _|_ {#typeAlias[D.type]}, D.type][0]
+	_expr:   strings.TrimSpace(D.sql)
+	_isFunc: strings.HasSuffix(D._expr, ")")
+	if !_isFunc {
+		if strings.HasPrefix(D._expr, "'") && strings.HasSuffix(D._expr, "'") && D._type != "bytes" && D._type != "json" && D._type != "geojson" {
+			if D._expr == "''" {
+				value: ""
+			}
+			if D._expr != "''" if D._expr =~ "^'(?:[^']|'')*'$" {
+				value: strings.Replace(strings.TrimSuffix(strings.TrimPrefix(D._expr, "'"), "'"), "''", "'", -1)
+			}
 		}
-		if D._type == "int32" {
-			let exact = (#exactNumericLiteral & {sql: D._expr}).out
-			if exact =~ #types.int64.pattern {value: strconv.Atoi(exact)}
+		if D._expr == "true" {value: true}
+		if D._expr == "false" {value: false}
+		if D._expr == "null" {value: null}
+		if D._expr != "true" && D._expr != "false" && D._expr != "null" && !strings.HasPrefix(D._expr, "'") {
+			let _low = strings.ToLower(D._expr)
+			if _low == "true" {value: true}
+			if _low == "false" {value: false}
+			if _low == "null" {value: null}
+			if D._expr =~ #"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$"# {
+				if D._type == "int64" || D._type == "decimal" {
+					value: (#exactNumericLiteral & {sql: D._expr}).out
+				}
+				if D._type == "int32" {
+					let exact = (#exactNumericLiteral & {sql: D._expr}).out
+					if exact =~ #types.int64.pattern {value: strconv.Atoi(exact)}
+				}
+				if D._type != "int64" && D._type != "decimal" && D._type != "int32" {value: strconv.ParseFloat(D._expr, 64)}
+			}
 		}
-		if D._type != "int64" && D._type != "decimal" && D._type != "int32" {value: strconv.ParseFloat(D._expr, 64)}
 	}
-	if strings.ToLower(D._expr) == "true" {value: true}
-	if strings.ToLower(D._expr) == "false" {value: false}
-	if strings.ToLower(D._expr) == "null" {value: null}
-	if D.value != _|_ {admitted: D.value == null || (#TypeConstraint[D._type].valid & D.value) != _|_}
+	if D.value != _|_ {
+		admitted: [
+			if D.value == null {true},
+			if D.value != null if D._type == "geojson" {(#GeoJSON & D.value) != _|_},
+			if D.value != null if D._type != "geojson" {(#ScalarTypeValid[D._type] & D.value) != _|_},
+		][0]
+	}
 }
 
 // String carriers must keep every digit and expand exponents without float64.
@@ -289,7 +311,7 @@ _sqlType: {
 	_point:     len(N._decimal[0]) + N._exponent
 	_expanded: [
 		if N._point <= 0 {"0." + strings.Repeat("0", -N._point) + N._digits},
-		if N._point >= len(N._digits) {N._digits + strings.Repeat("0", N._point - len(N._digits))},
+		if N._point >= len(N._digits) {N._digits + strings.Repeat("0", N._point-len(N._digits))},
 		if N._point > 0 && N._point < len(N._digits) {strings.Join(N._digitList[:N._point], "") + "." + strings.Join(N._digitList[N._point:], "")},
 	][0]
 	_fields:   strings.Split(N._expanded, ".")
@@ -302,7 +324,7 @@ _sqlType: {
 // The column contract owned by a cluster chart; reducers have no state field.
 #machineColumn: {
 	let C = self
-	columns!:   #machineColumns
+	columns!:   _
 	entityName: string
 	fieldName:  string
 	if C.columns[C.entityName][C.fieldName] != _|_ {C.columns[C.entityName][C.fieldName]}
@@ -314,20 +336,20 @@ _sqlType: {
 #tableSql: {
 	let T = self
 	e:        _
-	columns!: #machineColumns
+	columns!: _
 	// Parent lookup, for a composition under a row that names a group.
 	entities: _
 	rls:      *false | bool
 	_lines: list.Concat([
 		[for fld in T.e.fields {
-			let column = #machineColumn & {columns: T.columns, entityName: T.e.name, fieldName: fld.name}
+			let _hasCol = T.columns[T.e.name] != _|_ && T.columns[T.e.name][fld.name] != _|_
 			"  " + (#colSql & {
 				f: fld
-				if fld.default == _|_ if column.initial != _|_ {f: default: (#sqlLit & {v: column.initial}).out}
+				if fld.default == _|_ if _hasCol {f: default: (#sqlLit & {v: T.columns[T.e.name][fld.name].initial}).out}
 				table: T.e.table
 				if T.e.cel.checks[fld.name] != _|_ {check: T.e.cel.checks[fld.name]}
-				if fld.cel == _|_ if column.states != _|_ {
-					check: "\"\(fld.name)\" IN (" + strings.Join([for n in column.states {(#sqlLit & {v: n}).out}], ", ") + ")"
+				if fld.cel == _|_ if _hasCol {
+					check: "\"\(fld.name)\" IN (" + strings.Join([for n in T.columns[T.e.name][fld.name].states {(#sqlLit & {v: n}).out}], ", ") + ")"
 				}
 			}).out
 		}],
@@ -434,10 +456,10 @@ _sqlType: {
 			table: e.table
 			columns: [for f in e.fields {
 				name: f.name
-				if #Carrier[f.type] != _|_ {
+				if #types[f.type] != _|_ {
 					type: f.type
-					if #Carrier[f.type].column == "domain" {
-						from: "public.\([if f.type == "decimal" {"portable_decimal_\(f.precision)_\(f.scale)"}, #Carrier[f.type].sql][0])_from_json"
+					if #types[f.type].column == "domain" {
+						from: "public.\([if f.type == "decimal" {"portable_decimal_\(f.precision)_\(f.scale)"}, #types[f.type].sql][0])_from_json"
 					}
 				}
 			}]
@@ -446,7 +468,7 @@ _sqlType: {
 				name:    mn
 				field:   m.field
 				initial: m.initial
-				starts: [for sn, st in m.states if sn != m.initial if st.after != _|_ || st.invoke != _|_ {sn}]
+				starts:  [for sn, st in m.states if sn != m.initial if st.after != _|_ || st.invoke != _|_ {sn}]
 			}]
 		}]
 	}
@@ -771,7 +793,7 @@ _sqlType: {
 		_exitActions: [if ST.state.exit != _|_ for a in [if (ST.state.exit & [...]) != _|_ {ST.state.exit}, [ST.state.exit]][0] {
 			(#mechaActionSql & {action: a, op: "UPDATE"}).out
 		}]
-		_entryActions: [if ST.states[t.target].entry != _|_ for a in [if (ST.states[t.target].entry & [...]) != _|_ {ST.states[t.target].entry}, [ST.states[t.target].entry]][0] {
+		_entryActions: [for a in [if ST.states[t.target]._entryChecked != _|_ {ST.states[t.target]._entryChecked}, if ST.states[t.target].entry != _|_ {[if (ST.states[t.target].entry & [...]) != _|_ {ST.states[t.target].entry}, [ST.states[t.target].entry]][0]}, []][0] {
 			(#mechaActionSql & {action: a, op: "UPDATE"}).out
 		}]
 		_enterLines: [if ST.invokes[t.target] != _|_ {(#invokeEnterSql & {effect: ST.invokes[t.target], state: t.target, pk: ST.pk, field: ST.field, signalled: ST.signalled[t.target] != _|_}).out}]
@@ -830,7 +852,7 @@ _sqlType: {
 		_guard:   [if t.guard != _|_ {" AND (\(t.guard)) IS TRUE"}, ""][0]
 		_actions: [for a in t.actions {(#mechaActionSql & {action: a, op: "UPDATE"}).out}]
 		_exit:    [if ST.state.exit != _|_ for a in [if (ST.state.exit & [...]) != _|_ {ST.state.exit}, [ST.state.exit]][0] {(#mechaActionSql & {action: a, op: "UPDATE"}).out}]
-		_entry:   [if ST.states[t.target].entry != _|_ for a in [if (ST.states[t.target].entry & [...]) != _|_ {ST.states[t.target].entry}, [ST.states[t.target].entry]][0] {(#mechaActionSql & {action: a, op: "UPDATE"}).out}]
+		_entry:   [for a in [if ST.states[t.target]._entryChecked != _|_ {ST.states[t.target]._entryChecked}, if ST.states[t.target].entry != _|_ {[if (ST.states[t.target].entry & [...]) != _|_ {ST.states[t.target].entry}, [ST.states[t.target].entry]][0]}, []][0] {(#mechaActionSql & {action: a, op: "UPDATE"}).out}]
 		_enter:   [if ST.invokes[t.target] != _|_ {(#invokeEnterSql & {effect: ST.invokes[t.target], state: t.target, pk: ST.pk, field: ST.field, signalled: ST.signalled[t.target] != _|_}).out}]
 		"""
 			      IF NEW."\(ST.field)" = '\(t.delivery)' AND \(_kind)\(_guard) THEN
@@ -968,10 +990,10 @@ _sqlType: {
 		_declare:       [if _hasInvoke || _hasTimers || _cortex {"DECLARE\n" + strings.Join([if _hasInvoke {"  outcome jsonb;\n"}, if len([for _, x in _invokes if x.request != _|_ {x}]) > 0 {"  read_input jsonb;\n"}, if _hasTimers {"  timer_delay text;\n  timer_branch integer;\n"}, if _cortex {"  cortex_event text;\n  cortex_payload jsonb;\n  cortex_rows integer;\n  cortex_changed integer := 0;\n"}], "")}, ""][0]
 		_timerContext:  [if _hasTimers {"  IF TG_OP = 'UPDATE' THEN\n" + (#TimerContextSql & {machine: S.machine.name, field: _field, pk: _pk, rec: "OLD"}).out + "\n  END IF;\n"}, ""][0]
 		_sameStateGate: [if _hasTimers {" AND timer_delay IS NULL"}, ""][0]
-		_pk:            [for e in S.entities if e.table == _table for f in e.fields if f.pk != _|_ if f.pk {f.name}]
+		_entityName:    [if S.entities[S.machine.entity] != _|_ {S.machine.entity}, for en, e in S.entities if e.table == S.machine.entity {en}][0]
+		_pk:            [for f in S.entities[_entityName].fields if f.pk != _|_ if f.pk {f.name}]
 		_initialEnter:  [if _invokes[S.machine.initial] != _|_ {(#invokeEnterSql & {effect: _invokes[S.machine.initial], state: S.machine.initial, pk: _pk, field: _field, signalled: _signalled[S.machine.initial] != _|_}).out + "\n"}, ""][0]
-		_initialActions: [if S.machine.states[S.machine.initial].entry != _|_
-		for a in [if (S.machine.states[S.machine.initial].entry & [...]) != _|_ {S.machine.states[S.machine.initial].entry}, [S.machine.states[S.machine.initial].entry]][0] {
+		_initialActions: [for a in [if S.machine.states[S.machine.initial]._entryChecked != _|_ {S.machine.states[S.machine.initial]._entryChecked}, if S.machine.states[S.machine.initial].entry != _|_ {[if (S.machine.states[S.machine.initial].entry & [...]) != _|_ {S.machine.states[S.machine.initial].entry}, [S.machine.states[S.machine.initial].entry]][0]}, []][0] {
 			(#mechaActionSql & {action: a, op: "INSERT"}).out + "\n"
 		}]
 		// A row in an invoking state is the ledger's instance until its outcome
@@ -1047,7 +1069,7 @@ _sqlType: {
 				"""
 		}, ""][0]
 		_ops:    [if _hasInvoke {"INSERT OR UPDATE OR DELETE"}, "INSERT OR UPDATE"][0]
-		_entity: [for en, e in S.entities if en == S.machine.entity || e.table == S.machine.entity {e}][0]
+		_entity: S.entities[_entityName]
 		_stashes: [for name, _ in {for _, x in _invokes for f in x._fieldSecrets {(f): true}} for f in _entity.fields if f.name == name {
 			(#secretStashSql & {table: _table, pk: _pk, field: f}).out
 		}]
@@ -1060,7 +1082,7 @@ _sqlType: {
 			(name): {
 				if state.type != _|_ {type: state.type}
 				entry: list.Concat([
-					[if state.entry != _|_ for a in [if (state.entry & [...]) != _|_ {state.entry}, [state.entry]][0] {(#mechaActionSql & {action: a, op: "UPDATE", track: true}).out}],
+					[for a in [if state._entryChecked != _|_ {state._entryChecked}, if state.entry != _|_ {[if (state.entry & [...]) != _|_ {state.entry}, [state.entry]][0]}, []][0] {(#mechaActionSql & {action: a, op: "UPDATE", track: true}).out}],
 					[if _invokes[name] != _|_ {(#invokeEnterSql & {effect: _invokes[name], state: name, pk: _pk, field: _field, signalled: _signalled[name] != _|_}).out}],
 				])
 				exit: [if state.exit != _|_ for a in [if (state.exit & [...]) != _|_ {state.exit}, [state.exit]][0] {(#mechaActionSql & {action: a, op: "UPDATE", track: true}).out}]
@@ -1260,7 +1282,7 @@ _sqlType: {
 	let X = self
 	table: string
 	pk:    [...string]
-	field: #Field & {secret: true}
+	field: _
 	_f:    X.field.name
 	_fn:   "trg_\(X.table)_\(_f)_secret"
 	_kept: "trg_\(X.table)_\(_f)_secret_kept"
@@ -2142,15 +2164,15 @@ _sqlType: {
 // one value; the flags it follows are computed here, once.
 #accessModel: {
 	let M = self
-	code!:          _
-	_appMigrations: #appMigrations & {"code": M.code}
-	_timedMachines: (#TimedMachines & {code: M.code}).out
+	code!:              _
+	_appMigrations:     #appMigrations & {"code": M.code}
+	_timedMachineNames: [if M.code.state.mecha.rows != _|_ for mn, m in M.code.state.mecha.rows if m._timed {mn}]
 	// The auth plane switches on as one: declaring #App.auth or any entity
 	// access implies the roles and service-token plumbing.
 	_authOn: M.code.capabilities.auth != _|_ || len(M._appMigrations.accessed) > 0
 	// The `service` role alone also stands where a schedule or an effect is
 	// declared: the ticker writes its ticks as it.
-	_serviceOn: len(M._timedMachines) > 0 || M._authOn || len(M.code.state.schedules) > 0 || [if M.code.state.effects != _|_ {len(M.code.state.effects) > 0}, false][0]
+	_serviceOn: len(M._timedMachineNames) > 0 || M._authOn || len(M.code.state.schedules) > 0 || [if M.code.state.effects != _|_ {len(M.code.state.effects) > 0}, false][0]
 	_serverOn:  (#serverOn & {servers: [for _, e in M.code.state.entities {e.server}], auth: M.code.capabilities.auth != _|_}).out
 	// The roles a token may name beside the cluster's own, in one order
 	// (#TokenRole).
@@ -2580,7 +2602,7 @@ _sqlType: {
 #fieldBehaviorSql: {
 	let F = self
 	e:        _
-	columns!: #machineColumns
+	columns!: _
 	_t:       F.e.table
 	_fn:      "trg_\(F._t)_field_behavior"
 	_outputOnly: [for f in F.e.fields if f.outputOnly != _|_ if f.outputOnly {
@@ -2611,8 +2633,8 @@ _sqlType: {
 		  END IF;
 		\(strings.Join([for f in _outputOnly {"  NEW.\"\(f.name)\" := OLD.\"\(f.name)\";\n"}], ""))\(strings.Join([for f in _immutable {
 			"  IF NEW.\"\(f.name)\"\(f.cast) IS DISTINCT FROM OLD.\"\(f.name)\"\(f.cast) THEN\n" +
-			"    RAISE EXCEPTION '\(F._t).\(f.name) is immutable: it is set when the row is created and never changed' USING ERRCODE = 'invalid_parameter_value';\n" +
-			"  END IF;\n"
+				"    RAISE EXCEPTION '\(F._t).\(f.name) is immutable: it is set when the row is created and never changed' USING ERRCODE = 'invalid_parameter_value';\n" +
+				"  END IF;\n"
 		}], ""))  RETURN NEW;
 		END $$;
 
@@ -2809,7 +2831,7 @@ _traceHeader: include_patterns: ["^traceparent$"]
 							headers: Authorization: "Bearer ${SERVICE_JWT}"
 						}
 					}
-				},
+				}
 				if R.p.key != _|_ {
 					{mapping: """
 						let key = \(json.Marshal(R.p.key))
@@ -2822,7 +2844,7 @@ _traceHeader: include_patterns: ["^traceparent$"]
 				if R.p.key == _|_ {
 					{mapping: "root = this.map_each(r -> {\"data\": r.assign({\"__table\": \(json.Marshal(R.sourceTable))}).format_json(no_indent: true, escape_html: false).string()})"}
 				}
-				{unarchive: format: "json_array"},
+				{unarchive: format: "json_array"}
 			]
 		},
 		{catch: [{crash: "\(R.p.name): startup sweep failed: ${! error() }"}]},
@@ -2832,12 +2854,16 @@ _traceHeader: include_patterns: ["^traceparent$"]
 			// Finish the startup sweep before opening live stream or replay
 			// inputs so slower initial writes never overwrite newer live events.
 			{generate: {count: 1, interval: "", mapping: "root = {\"wake\": \"start\"}"}},
-			{broker: inputs: [{redis_streams: {
-				url:            "${REDIS_URL}"
-				streams:        ["cdc-events"]
-				body_key:       "data"
-				consumer_group: R.p.group
-			}}, #replayInput]},
+			{
+				broker: inputs: [{
+					redis_streams: {
+						url:            "${REDIS_URL}"
+						streams:        ["cdc-events"]
+						body_key:       "data"
+						consumer_group: R.p.group
+					}
+				}, #replayInput]
+			},
 		]
 		input: processors: list.Concat([#retryInput, (#cdcTraceJoin & {consumer: R.p.group}).out])
 		pipeline: processors: [
@@ -2856,10 +2882,12 @@ _traceHeader: include_patterns: ["^traceparent$"]
 			// transform's output in hand instead of the row that refused.
 			{
 				"try": [
-					{switch: [
-						{check: "@cdc_via == \"wake\"", processors: [{branch: {processors: [{cached: {cache: "cdc_sweep", key: "${! @cdc_consumer }", processors: R._fetch.branch.processors}}], result_map: R._fetch.branch.result_map}}]},
-						{processors: [{bloblang: "let carriers = \(json.Marshal(R.carriers))\n" + _cdcTypesAsset}, R._fetch]},
-					]},
+					{
+						switch: [
+							{check: "@cdc_via == \"wake\"", processors: [{branch: {processors: [{cached: {cache: "cdc_sweep", key: "${! @cdc_consumer }", processors: R._fetch.branch.processors}}], result_map: R._fetch.branch.result_map}}]},
+							{processors: [{bloblang: "let carriers = \(json.Marshal(R.carriers))\n" + _cdcTypesAsset}, R._fetch]},
+						]
+					},
 					{bloblang: R.p.transform.bloblang},
 				]
 			},
@@ -2910,26 +2938,28 @@ _traceHeader: include_patterns: ["^traceparent$"]
 				]
 			},
 		]
-		let _main = {retry: {
-			max_retries: 3
-			backoff:     {initial_interval: "2s", max_interval: "30s", max_elapsed_time: "3m"}
-			output: http_client: {
-				// CRUD_URL is PostgREST direct, never the gateway: Caddy's
-				// client-facing Prefer injection would clobber the
-				// merge-duplicates upsert below.
-				url:      "${CRUD_URL}/\(R.sinkTable)?on_conflict=\(R._onConflict)"
-				verb:     "POST"
-				metadata: _traceHeader
-				headers: {
-					"Content-Type": "application/json"
-					Prefer:         "resolution=merge-duplicates"
-					if R.authOn {
-						Authorization: "Bearer ${SERVICE_JWT}"
+		let _main = {
+			retry: {
+				max_retries: 3
+				backoff:     {initial_interval: "2s", max_interval: "30s", max_elapsed_time: "3m"}
+				output: http_client: {
+					// CRUD_URL is PostgREST direct, never the gateway: Caddy's
+					// client-facing Prefer injection would clobber the
+					// merge-duplicates upsert below.
+					url:      "${CRUD_URL}/\(R.sinkTable)?on_conflict=\(R._onConflict)"
+					verb:     "POST"
+					metadata: _traceHeader
+					headers: {
+						"Content-Type": "application/json"
+						Prefer:         "resolution=merge-duplicates"
+						if R.authOn {
+							Authorization: "Bearer ${SERVICE_JWT}"
+						}
 					}
+					successful_on: [200, 201]
 				}
-				successful_on: [200, 201]
 			}
-		}}
+		}
 		output: (#retryOutput & {group: R.p.group, main: _main}).out
 	}
 }
@@ -3018,26 +3048,28 @@ _traceHeader: include_patterns: ["^traceparent$"]
 				root = if $row.exists("wake") || \(json.Marshal(R.d.on)).contains($table) { {"body": \(json.Marshal(R.d.body)), "trace": @traceparent.or("")} } else { deleted() }
 				"""}]
 		}
-		let _main = {http_client: {
-			// PostgREST direct, as every stream reaches it.
-			url:           "${CRUD_URL}/rpc/\(R.d.call)"
-			verb:          "POST"
-			timeout:       R.d.timeout
-			max_in_flight: 1
-			headers: {
-				"Content-Type": "application/json"
-				if R.authOn {
-					Authorization: "Bearer ${SERVICE_JWT}"
+		let _main = {
+			http_client: {
+				// PostgREST direct, as every stream reaches it.
+				url:           "${CRUD_URL}/rpc/\(R.d.call)"
+				verb:          "POST"
+				timeout:       R.d.timeout
+				max_in_flight: 1
+				headers: {
+					"Content-Type": "application/json"
+					if R.authOn {
+						Authorization: "Bearer ${SERVICE_JWT}"
+					}
+				}
+				metadata:      _traceHeader
+				successful_on: [200, 204]
+				batching: {
+					period: "1s"
+					// The bodies are equal, so the batch's is one of them.
+					processors: [{archive: format: "json_array"}, {resource: "cdc_trace_batch"}, {mapping: "root = this.index(0).body"}]
 				}
 			}
-			metadata:      _traceHeader
-			successful_on: [200, 204]
-			batching: {
-				period: "1s"
-				// The bodies are equal, so the batch's is one of them.
-				processors: [{archive: format: "json_array"}, {resource: "cdc_trace_batch"}, {mapping: "root = this.index(0).body"}]
-			}
-		}}
+		}
 		output: (#retryOutput & {group: "\(R.app)-\(R.d.name)", main: _main}).out
 	}
 }
@@ -3083,7 +3115,7 @@ _traceHeader: include_patterns: ["^traceparent$"]
 	// The native hosts the app ships beside the web one, carried into
 	// shell.yaml so project-native.ts projects its screens to DivKit and winio
 	// and a host's bundle is built only for a host the program names.
-	native: [...("android" | "ios")]
+	native: [...("android" | "ios" | "macos" | "windows" | "linux")]
 	// The tables the terminal registers, each with the durability it builds
 	// the collection from (#App.#collections says which).
 	// Development admits declared capabilities before markup first uses them.
@@ -3145,19 +3177,22 @@ _traceHeader: include_patterns: ["^traceparent$"]
 				// Sealed to the airlock's key at the form (omnishell's
 				// screen.js), never written in the clear.
 				if f.secret != _|_ {secret: true}
+
 				// AIP-203's field behaviour, which the store applies to a
 				// client's write before its optimistic row stands (omnishell's
 				// data-sync.js) and the markup check holds a chart's writes to.
 				if f.outputOnly != _|_ if f.outputOnly {outputOnly: true}
 				if f.immutable != _|_ if f.immutable {immutable: true}
-				let column = #machineColumn & {entityName: e.name, fieldName: f.name, columns: S.code._machineColumns}
 				if f.default != _|_ {
 					defaulted: true
 					let literal = #literalDefault & {sql: f.default, type: f.type}
 					if literal.admitted != _|_ if literal.admitted {default: literal.value}
 				}
-				if f.default == _|_ if column.initial != _|_ {defaulted: true, default: column.initial}
-				if f.cel == _|_ if column.states != _|_ {enum: column.states}
+				if S.code._machineColumns[e.name] != _|_ if S.code._machineColumns[e.name][f.name] != _|_ {
+					let column = S.code._machineColumns[e.name][f.name]
+					if f.default == _|_ {defaulted: true, default: column.initial}
+					if f.cel == _|_ {enum: column.states}
+				}
 				if e.cel.enums[f.name] != _|_ {enum: e.cel.enums[f.name]}
 				if e.cel.bounds[f.name] != _|_ {bounds: e.cel.bounds[f.name]}
 			}]
@@ -3178,9 +3213,10 @@ _traceHeader: include_patterns: ["^traceparent$"]
 	}}
 	// The seeds #appMigrations.seeded leaves out: a browser durability has no
 	// migration to render into, so the terminal is told the rows instead.
-	_localSeeds:  {for _, e in S.code.state.entities if S._local[e.table] != _|_ if len(e.seed) > 0 {(e.table): e.seed}}
-	_seededLocal: [for t, _ in S._localSeeds {t}]
-	_unitNames:   [for n, _ in S.code.capabilities.vendored {n}]
+	_localSeeds:   {for _, e in S.code.state.entities if S._local[e.table] != _|_ if len(e.seed) > 0 {(e.table): e.seed}}
+	_seededLocal:  [for t, _ in S._localSeeds {t}]
+	_unitNames:    [for n, _ in S.code.capabilities.vendored {n}]
+	_groupMembers: [for _, m in S.code.state.entities if m.access != _|_ if m.access.scope == "group" {table: m.table, group: m.access.group, user: m.access.user}]
 	_access: {for _, e in S.code.state.entities if S._tables[e.table] != _|_ if e.access != _|_ {
 		(e.table): {
 			scope: e.access.scope
@@ -3191,8 +3227,8 @@ _traceHeader: include_patterns: ["^traceparent$"]
 						e.access.shared
 
 						// The membership list a group's grant is read against.
-						if e.access.shared.group != _|_ for _, m in S.code.state.entities if m.access != _|_ if m.access.scope == "group" {
-							members: {table: m.table, group: m.access.group, user: m.access.user}
+						if e.access.shared.group != _|_ for m in S._groupMembers {
+							members: m
 						}
 					}
 				}
@@ -3202,7 +3238,7 @@ _traceHeader: include_patterns: ["^traceparent$"]
 				// shape is keyed on where that is not the row's key, and the
 				// membership list.
 				if e.access.groups != _|_ {
-					groups: [for g in e.access.groups for _, m in S.code.state.entities if m.access != _|_ if m.access.scope == "group" {
+					groups: [for g in e.access.groups for m in S._groupMembers {
 						group: g.group
 						role:  g.role
 						of:    [if g.of != _|_ {g.of}, for f in e.fields if f.pk {f.name}][0]
@@ -3211,7 +3247,7 @@ _traceHeader: include_patterns: ["^traceparent$"]
 						// The key's type, where the group is named over it: the
 						// terminal tells a row's group from another that ends alike.
 						if g.of == _|_ for f in e.fields if f.pk {key: f.type}
-						members: {table: m.table, group: m.access.group, user: m.access.user}
+						members: m
 					}]
 				}
 			}
@@ -3286,7 +3322,7 @@ _traceHeader: include_patterns: ["^traceparent$"]
 		}
 		if S.code.meta.consent != _|_ {
 			consent: (#consentPlan & {
-				raw: S.code.meta.consent
+				raw:   S.code.meta.consent
 				hosts: [if S.code.meta.googleTag != _|_ {S.code.meta.googleTag.hosts}, []][0]
 			}).terminal
 		}
@@ -3870,6 +3906,18 @@ _traceHeader: include_patterns: ["^traceparent$"]
 					}
 				}
 
+				// The browser tier outside the browser: the page's cluster served
+				// by Deno, so another stack's processes reach the same door.
+				if _targetSet["deno"] != _|_ {
+					deno: {
+						verb:     "release"
+						platform: "deno"
+						note:     "Pronto release@deno"
+						cmds:     [if len(_distribution.derived.tables) > 0 {_distribution.derive}, _distribution.deno]
+						publish:  [_distribution.publishDeno]
+					}
+				}
+
 				// The edge target: mecha's edge cluster in one Durable Object,
 				// where the app's machines step and their deadlines are its alarm.
 				if _targetSet["cloudflare"] != _|_ {
@@ -4057,6 +4105,9 @@ _traceHeader: include_patterns: ["^traceparent$"]
 			}
 		}
 		surface: {
+			if D.code.surface.splash != _|_ {
+				splash: D.code.surface.splash
+			}
 			if D.boot != _|_ {
 				assets: boot: D.boot
 			}
@@ -4138,12 +4189,7 @@ _pgrollDir: "services/database/pgroll"
 		},
 	]
 
-	_envelope: #envelopePlan & {
-		meta:         D.code.meta
-		surface:      D.code.surface
-		state:        D.code.state
-		capabilities: D.code.capabilities
-	}
+	_envelope: D.code._envelope
 
 	out: mecha.#Cluster & {
 		meta: {
@@ -4196,10 +4242,11 @@ _pgrollDir: "services/database/pgroll"
 				if len([if D.code.state.migrations != _|_ for _, m in D.code.state.migrations {m}])+len(_appMigrations.later) > 0 {pgrollDir: _pgrollDir}
 			}
 			reconcile: {
-				let updateOnly = [for _, e in D.code.state.entities if e.access != _|_ if e.access.scope == "public" if e.access["write"] != _|_ if e.access.write == "update" {e}]
-				if len(updateOnly) > 0 {
-					public_access: strings.Join([for e in updateOnly {(#publicUpdateSql & {"e": e}).out}], "\n\n")
+				let updateOnlyNames = [for n, e in D.code.state.entities if e.access != _|_ if e.access.scope == "public" if e.access["write"] != _|_ if e.access.write == "update" {n}]
+				if len(updateOnlyNames) > 0 {
+					public_access: strings.Join([for n in updateOnlyNames {(#publicUpdateSql & {"e": D.code.state.entities[n]}).out}], "\n\n")
 				}
+
 				// Field behaviour, reapplied on every release as the update-only
 				// restrictions are, so a database whose initdb ran before a field
 				// stated it holds it too. Every server entity's, a later one's included:
@@ -4208,14 +4255,17 @@ _pgrollDir: "services/database/pgroll"
 				// agrees with a fresh one; that rides a step the release runs anyway,
 				// as the roles' prune below does.
 				let _behavedMap = {for n, e in D.code.state.entities if e.server {(n): (#behaved & {"e": e}).out}}
-				let behaved = [for n, e in D.code.state.entities if e.server if _behavedMap[n] {e}]
+				let behavedNames = [for n, e in D.code.state.entities if e.server if _behavedMap[n] {n}]
 				let plain = [for n, e in D.code.state.entities if e.server if !_behavedMap[n] {e.table}]
+
 				// Embedded as a struct, as the roles' are below, for the same reason.
-				let fieldBehaviorReconcile = {field_behavior: strings.Join(list.Concat([
-					[for e in behaved {(#fieldBehaviorSql & {"e": e, columns: D.code._machineColumns}).out}],
-					[if len(plain) > 0 {(#fieldBehaviorDropSql & {tables: plain}).out}],
-				]), "\n\n")}
-				if migrating if len(behaved)+len(plain) > 0 {fieldBehaviorReconcile}
+				let fieldBehaviorReconcile = {
+					field_behavior: strings.Join(list.Concat([
+						[for n in behavedNames {(#fieldBehaviorSql & {"e": D.code.state.entities[n], columns: D.code._machineColumns}).out}],
+						[if len(plain) > 0 {(#fieldBehaviorDropSql & {tables: plain}).out}],
+					]), "\n\n")
+				}
+				if migrating if len(behavedNames)+len(plain) > 0 {fieldBehaviorReconcile}
 				let declared = list.SortStrings([if D.code.state.tokenRoles != _|_ for n, _ in D.code.state.tokenRoles {n}])
 
 				// Where none is declared, the prune rides a migrate step the
@@ -4227,7 +4277,7 @@ _pgrollDir: "services/database/pgroll"
 				let isChecked = _model._checked
 				let tokenSql = [if len(declared) > 0 {(#tokenRolesSql & {roles: declared, "checked": isChecked}).out}, (#tokenRolesPrune & {restate: true, "checked": isChecked}).out][0]
 				let rolesReconcile = {roles: [if isChecked {(#accessCheckSql & {access: _model.out}).out}, ""][0] + tokenSql}
-				let migrating = len(declared) > 0 || (_model._serverOn && (isChecked || D.code.state.tokenRoles != _|_ || len(updateOnly) > 0 || len(behaved) > 0 || len([if D.code.state.migrations != _|_ for _, m in D.code.state.migrations {m}])+len(_appMigrations.later) > 0))
+				let migrating = len(declared) > 0 || (_model._serverOn && (isChecked || D.code.state.tokenRoles != _|_ || len(updateOnlyNames) > 0 || len(behavedNames) > 0 || len([if D.code.state.migrations != _|_ for _, m in D.code.state.migrations {m}])+len(_appMigrations.later) > 0))
 				if migrating {rolesReconcile}
 			}
 			if D.code.state.effects != _|_ if len(D.code.state.effects) > 0 {
@@ -4268,7 +4318,7 @@ _pgrollDir: "services/database/pgroll"
 			let _bridges = [if D.code.state.bridges != _|_ {D.code.state.bridges}, {}][0]
 			let _taken = [for _, b in _bridges if b.isolate == _|_ if b.appliance != _|_ {b.appliance.port}]
 			let _hatches = list.SortStrings([for hn, _ in {for _, b in _bridges if b.isolate != _|_ if list.Contains(b.targets, "docker") {(b.isolate): true}} {hn}])
-			let _free = [for p in list.Range(9100, 9100 + len(_taken) + len(_hatches), 1) if !list.Contains(_taken, p) {p}]
+			let _free = [for p in list.Range(9100, 9100+len(_taken)+len(_hatches), 1) if !list.Contains(_taken, p) {p}]
 			bridges: [for _, b in _bridges {
 				b
 				if b.isolate != _|_ if list.Contains(b.targets, "docker") if D.code.capabilities.hatches[b.isolate] != _|_ if D.code.capabilities.hatches[b.isolate].kind == "isolate" {
@@ -4620,10 +4670,10 @@ _pgrollDir: "services/database/pgroll"
 	// clock.ts), so only an effect asks it for one; `edgeClock: "disabled"` is
 	// a frozen archive saying in as many words that its schedules do not run
 	// there.
-	_timedMachines: E._model._timedMachines
+	_timedMachines: E._model._timedMachineNames
 	_clockDeclared: {
 		for t in E.code.meta.targets {
-			if (t != "pages" && t != "cloudflare" && len([for _, s in E.code.state.schedules if !s.suspend {s}]) > 0) || [if E.code.state.effects != _|_ {len(E.code.state.effects) > 0}, false][0] {
+			if (t != "pages" && t != "deno" && t != "cloudflare" && len([for _, s in E.code.state.schedules if !s.suspend {s}]) > 0) || [if E.code.state.effects != _|_ {len(E.code.state.effects) > 0}, false][0] {
 				(t): true & list.Contains(E.code.meta.clocks, t)
 			}
 		}
@@ -4633,12 +4683,33 @@ _pgrollDir: "services/database/pgroll"
 	// the bundled document's shim, so a program with one cannot be bundled yet;
 	// one user shares with nobody, while the client opens a keyed shape per
 	// grant that the page's cluster does not serve; and a validation runs in plv8, which PGlite has none of.
-	// The pages target is refused rather than released broken.
+	// The pages target, and deno serving the same cluster, are refused rather
+	// than released broken.
 	_pagesBundle: {
-		if E._targetSet["pages"] != _|_ {
-			units:       true & (len([for _, v in E.code.capabilities.vendored if v.isolation == "agent" if v.role == "presenter" {v}]) == 0)
-			shared:      true & (len([for _, e in E.code.state.entities if e.access != _|_ if (#isShared & {a: e.access}).out {e}]) == 0)
-			validations: true & (len(E._validated) == 0)
+		for t in ["pages", "deno"] if E._targetSet[t] != _|_ {
+			(t): {
+				units:       true & (len([for _, v in E.code.capabilities.vendored if v.isolation == "agent" if v.role == "presenter" {v}]) == 0)
+				shared:      true & (len([for _, e in E.code.state.entities if e.access != _|_ if (#isShared & {a: e.access}).out {e}]) == 0)
+				validations: true & (len(E._validated) == 0)
+			}
+		}
+	}
+
+	// The deno server boots the cluster alone (bundle/serve.ts): a program
+	// with no server entity has none to serve, and no airlock runs an effect
+	// nor coordinator a computation, so each is refused rather than served
+	// without.
+	_denoServer: {
+		if E._targetSet["deno"] != _|_ {
+			if len([for _, e in E.code.state.entities if e.server {e}]) == 0 {
+				cluster: "deno: a deno release serves a cluster, and this program has no server entity" & true
+			}
+			if E.code.state.effects != _|_ if len(E.code.state.effects) > 0 {
+				effects: "deno: effects need the airlock, which a deno release does not run" & true
+			}
+			if len(E.code.state.computations) > 0 {
+				computations: "deno: computations need their coordinator, which a deno release does not run" & true
+			}
 		}
 	}
 
@@ -4651,6 +4722,7 @@ _pgrollDir: "services/database/pgroll"
 	_rewriteTargets: {
 		if E.code.state.rewrites != _|_ if len(E.code.state.rewrites) > 0 {
 			pages:      true & (E._targetSet["pages"] == _|_)
+			deno:       true & (E._targetSet["deno"] == _|_)
 			cloudflare: true & (E._targetSet["cloudflare"] == _|_)
 		}
 	}
@@ -4658,7 +4730,7 @@ _pgrollDir: "services/database/pgroll"
 	// A declared token role is a role of the container's PostgreSQL, which the
 	// page's and the edge's databases have no counterpart of.
 	_tokenRoleTargets: {
-		if len(E._declaredRoles) > 0 for t in ["pages", "cloudflare"] if E._targetSet[t] != _|_ {
+		if len(E._declaredRoles) > 0 for t in ["pages", "deno", "cloudflare"] if E._targetSet[t] != _|_ {
 			(t): "tokenRoles: the \(t) target has no role a token may switch to" & true
 		}
 	}
@@ -4685,7 +4757,7 @@ _pgrollDir: "services/database/pgroll"
 	loop: prontoloop.#Loop
 
 	// The build graph is the fifth (see #DefaultBuild); its resolved value
-	// is emitted as bayt.json for the bayt.cue stub to embed.
+	// is emitted as bayt.json for bayt generate to read directly.
 	build!: _
 	_integrationPriorities: {for _, c in E.build.checks {
 		let p = [if c.priority != _|_ {c.priority}, 0][0]
@@ -5586,7 +5658,7 @@ _pgrollDir: "services/database/pgroll"
 	// A comprehension rather than `==`, which errors on a field an app without
 	// an auth block never declares instead of reading as false.
 	_public: [
-		if E._shell.auth != _|_ if E._shell.auth.required {false},
+		if E.code.capabilities.auth != _|_ if E.code.capabilities.auth.required {false},
 		true,
 	][0]
 	// The routes rendered on request (#Screen.ssr), each refused where a
@@ -5758,19 +5830,14 @@ _pgrollDir: "services/database/pgroll"
 		</html>
 
 		"""
-	_envelope: #envelopePlan & {
-		meta:         E.code.meta
-		surface:      E.code.surface
-		state:        E.code.state
-		capabilities: E.code.capabilities
-	}
+	_envelope: E.code._envelope
 	_isScreenExcluded: {
 		for r in E._shell.routes {
 			let scr = E.code.surface.screens[r.screen]
 			let route = [if scr != _|_ if scr.route != _|_ {scr.route}, (r.screen)][0]
 			(r.screen): len([
 				for ex in _envelope.sitemap.exclude
-				if route == ex || (ex != "/" && strings.HasPrefix(route, strings.TrimSuffix(ex, "/") + "/")) {ex},
+				if route == ex || (ex != "/" && strings.HasPrefix(route, strings.TrimSuffix(ex, "/")+"/")) {ex},
 			]) > 0
 		}
 	}
@@ -5863,7 +5930,7 @@ _pgrollDir: "services/database/pgroll"
 	// unset, the pinned images need none. `service` is the checkout's own,
 	// as mise.local.toml is: the writer writes it only there, and records
 	// it nowhere a mirror reads.
-	let up = strings.Repeat("../", len(strings.Split(E.build.meta.dir, "/")) + 1)
+	let up = strings.Repeat("../", len(strings.Split(E.build.meta.dir, "/"))+1)
 	checkout: "monorepo/service.yaml": {
 		format: "yaml"
 		data: include: list.Concat([
@@ -5904,6 +5971,7 @@ _pgrollDir: "services/database/pgroll"
 					schema:   E.cluster.surface.schema
 					database: mecha.published.database
 					if len(E.code.state.mecha.reducers) > 0 {actors: E._steps.actors}
+
 					// The row machines, whose authored SQL the replay holds to
 					// machine_clock() as it holds the actors to clock().
 					if E.code.state.mecha.rows != _|_ if len(E.code.state.mecha.rows) > 0 {rowMachines: E.code.state.mecha.rows}
@@ -6259,6 +6327,7 @@ _pgrollDir: "services/database/pgroll"
 					}], "\n\n") + "\n"
 				}
 			}
+
 			// Field behaviour shares the write permissions' prefix: after the
 			// authored schema migrations, before schedules and seeds, and a step
 			// of its own, so no database's applied 799_write_permissions.sql changes.
@@ -6907,8 +6976,8 @@ _pgrollDir: "services/database/pgroll"
 			_tagFrameAt: [if E._envelope.googleTag.enabled {"/\(E._envelope.googleTag.frame)"}]
 			// Door hatches serve upstream responses that carry their own CSP (such as
 			// OAuth /start and /consent pages), so @terminal excludes their routes.
-			_doorPaths:  [for _, h in E.code.capabilities.hatches if h.door != _|_ for r in h.door._allRoutes for p in [r, "\(r)/*"] {p}]
-			_fenced:     list.Concat([_unitPaths, _presenterAt, _buttonsAt, _tagFrameAt, _doorPaths])
+			_doorPaths: [for _, h in E.code.capabilities.hatches if h.door != _|_ for r in h.door._allRoutes for p in [r, "\(r)/*"] {p}]
+			_fenced:    list.Concat([_unitPaths, _presenterAt, _buttonsAt, _tagFrameAt, _doorPaths])
 			_security: [if E.terminal.surface.contentSecurityPolicy != _|_ {
 				// The ladder's pages answer with their own policy (E._ladderPolicy),
 				// so the terminal's names every path but theirs.
@@ -7061,7 +7130,7 @@ _pgrollDir: "services/database/pgroll"
 				"\n\(strings.Join([for h in _doorHosts {"https://\(s).\(h):{$CADDY_DOOR_PORT:8443}"}], ", ")) {\n  tls {$CADDY_TLS:internal}\n  import app\n}\n"
 			}], "")
 			_doorAnchored: true & strings.Contains(_caddyfileAsset, _doorAnchor)
-			text:          resilience.caddySnippets + strings.Replace(strings.Replace(_split[0] + _served + _split[1], "(app) {\n", "(app) {\n" + _security, 1), _doorAnchor, _doors + _rewriteDoors + _doorAnchor, 1) + _subdomainBlocks
+			text:          resilience.caddySnippets + strings.Replace(strings.Replace(_split[0]+_served+_split[1], "(app) {\n", "(app) {\n"+_security, 1), _doorAnchor, _doors+_rewriteDoors+_doorAnchor, 1) + _subdomainBlocks
 		}
 		// The crawler files and the documents are caddy templates. `$o` is the
 		// deployment's origin, which the door holds — see the Caddyfile for why
@@ -7230,6 +7299,9 @@ _pgrollDir: "services/database/pgroll"
 			format: "text"
 			text:   E.terminal.surface.assets.css
 		}
+		if E.code.surface.splash != _|_ {
+			"shell/splash.css": {format: "css", text: E.code.surface.splash.css}
+		}
 		"\(E.terminal.surface.boot)": {
 			format: "text"
 			text:   E.terminal.surface.assets.boot
@@ -7310,28 +7382,23 @@ _pgrollDir: "services/database/pgroll"
 			format: "cue"
 			text: """
 				// The build graph is authored in program.cue (the build seat) and
-				// lands here as bayt.json; unifying it back through bayt.#project
-				// keeps bayt's schema live at generate time.
-				@extern(embed)
-
+				// emitted as bayt.json, which bayt generate reads and validates
+				// through bayt.#render. This file redeclares only the escape-hatch
+				// seams.
 				package \(E._pkg)
 
 				import (
-					bayt "bonisoft.org/plugins/bayt/core:bayt"
 					mecha "bonisoft.org/plugins/pronto/clusters:mecha"
 					omnishell "bonisoft.org/plugins/pronto/terminals:omnishell"
 					prontoloop "bonisoft.org/plugins/pronto/loops:sayt"
 				)
 
+				_baytJson: true
+
 				\(E._hatchSeam)
 				cluster:  mecha.#Cluster
 				terminal: omnishell.#Terminal
 				loop:     prontoloop.#Loop
-
-				_baytData: _ @embed(file="bayt.json")
-
-				project: _\(E._pkg)
-				_\(E._pkg): bayt.#project & _baytData
 
 				"""
 		}
@@ -7347,26 +7414,170 @@ _pgrollDir: "services/database/pgroll"
 			data:   E.loop.surface.tasksJson
 		}
 
-		// The pages, cloudflare and docker ceremonies run release.nu (the
+		// The pages, deno, cloudflare and docker ceremonies run release.nu (the
 		// loop's release rule), which refuses to run without a goreleaser
 		// file: this one is the shim iris uses, builds skipped and the GitHub
 		// release disabled, so there is a file to run and nothing to publish.
 		// Inert here. k8s releases by its own engine and carries none of it.
-		if len([for t in E.code.meta.targets if t == "pages" || t == "cloudflare" || t == "docker" {t}]) > 0 {
+		if len([for t in E.code.meta.targets if t == "pages" || t == "deno" || t == "cloudflare" || t == "docker" {t}]) > 0 {
 			".goreleaser.yaml": {
 				format: "yaml"
 				data:   {version: 2, project_name: E.code.meta.name, dist: "dist/goreleaser", builds: [{builder: "zig", skip: true}], release: {disable: true}, changelog: {disable: true}}
 			}
 		}
 
-		// The mirror release: the workflow bundles and deploys the app on its
-		// mirror, where copybara moves it to the root GitHub reads.
 		let hasPages = E._targetSet["pages"] != _|_
 		let hasCloudflare = E._targetSet["cloudflare"] != _|_
-		if hasPages || hasCloudflare {
+		let hasNative = len(E.code.capabilities.native) > 0
+		let hasAndroid = list.Contains(E.code.capabilities.native, "android")
+		let hasIos = list.Contains(E.code.capabilities.native, "ios")
+		let hasMacos = list.Contains(E.code.capabilities.native, "macos")
+		let hasWindows = list.Contains(E.code.capabilities.native, "windows")
+		let hasLinux = list.Contains(E.code.capabilities.native, "linux")
+		let appDomain = [if E.code.meta.domain != "" {"https://\(E.code.meta.domain)"}, "https://github.com/bonisoft3/\(E.code.meta.name)"][0]
+		let appDescription = [if E.code.meta.description != _|_ && E.code.meta.description != "" {E.code.meta.description}, E.code.meta.name][0]
+
+		let hasDesktopArchive = hasLinux || hasWindows
+		let desktopArchiveIds = [
+			if hasLinux {"\(E.code.meta.name)-linux"},
+			if hasWindows {"\(E.code.meta.name)-windows"},
+		]
+
+		// Dedicated GoReleaser v2 config for native installers and dev-mode mobile
+		// assets. Kept separate from .goreleaser.yaml so sayt release.nu's web
+		// deployments never trip over missing native build artifacts.
+		if hasNative {
+			".goreleaser.native.yaml": {
+				format: "yaml"
+				data: {
+					version:      2
+					project_name: E.code.meta.name
+					dist:         "dist/goreleaser"
+					if hasDesktopArchive {
+						builds: [
+							if hasLinux {
+								id:            "\(E.code.meta.name)-linux"
+								goos: ["linux"]
+								goarch: ["amd64"]
+								binary:        E.code.meta.name
+								no_main_check: true
+								tool:          "sh"
+								command:       "-c"
+								flags: [
+									"for a in \"$@\"; do if [ \"${prev:-}\" = \"-o\" ]; then mkdir -p \"$(dirname \"$a\")\" && cp dist/linux/\(E.code.meta.name) \"$a\" && chmod +x \"$a\"; exit $?; fi; prev=\"$a\"; done; exit 1",
+								]
+							},
+							if hasWindows {
+								id:            "\(E.code.meta.name)-windows"
+								goos: ["windows"]
+								goarch: ["amd64"]
+								binary:        E.code.meta.name
+								no_main_check: true
+								tool:          "sh"
+								command:       "-c"
+								flags: [
+									"for a in \"$@\"; do if [ \"${prev:-}\" = \"-o\" ]; then mkdir -p \"$(dirname \"$a\")\" && cp dist/windows/\(E.code.meta.name).exe \"$a\"; exit $?; fi; prev=\"$a\"; done; exit 1",
+								]
+							},
+						]
+						archives: [{
+							id:            "desktop-archives"
+							ids:           desktopArchiveIds
+							name_template: "{{ .ProjectName }}-{{ .Version }}-{{ .Os }}-{{ .Arch }}"
+							formats: ["tar.gz"]
+							format_overrides: [{
+								goos: "windows"
+								formats: ["zip"]
+							}]
+							files: [{
+								src: "share/**"
+							}]
+						}]
+						nfpms: [
+							if hasLinux {
+								id:                 "\(E.code.meta.name)-linux"
+								ids:                ["\(E.code.meta.name)-linux"]
+								package_name:       E.code.meta.name
+								file_name_template: "{{ .ProjectName }}-{{ .Version }}-linux-{{ .Arch }}"
+								homepage:           appDomain
+								maintainer:         "bonisoft3"
+								description:        appDescription
+								license:            "MIT"
+								bindir:             "/usr/bin"
+								formats: ["deb", "rpm"]
+								contents: [
+									{src: "scripts/\(E.code.meta.name).desktop", dst: "/usr/share/applications/\(E.code.meta.name).desktop"},
+									{src: "share/**", dst: "/usr/share/\(E.code.meta.name)"},
+								]
+							},
+							if hasWindows {
+								id:                 "\(E.code.meta.name)-windows"
+								ids:                ["\(E.code.meta.name)-windows"]
+								package_name:       E.code.meta.name
+								file_name_template: "{{ .ProjectName }}-{{ .Version }}-windows-{{ .Arch }}"
+								homepage:           appDomain
+								maintainer:         "bonisoft3"
+								description:        appDescription
+								license:            "MIT"
+								bindir:             "/"
+								formats: ["msix"]
+								contents: [
+									{src: "share/**", dst: "share"},
+									{src: "scripts/\(E.code.meta.name)-logo.png", dst: "Assets/logo.png"},
+								]
+								msix: {
+									publisher: "CN=bonisoft3"
+									properties: {
+										display_name:           E.code.meta.name
+										publisher_display_name: "bonisoft3"
+										logo:                   "Assets/logo.png"
+									}
+									applications: [{
+										id:          E.code.meta.name
+										executable:  "\(E.code.meta.name).exe"
+										entry_point: "Windows.FullTrustApplication"
+										visual_elements: {
+											display_name:       E.code.meta.name
+											description:        appDescription
+											square150x150_logo: "Assets/logo.png"
+											square44x44_logo:   "Assets/logo.png"
+										}
+									}]
+									capabilities: restricted: ["runFullTrust"]
+								}
+							},
+						]
+					}
+					if !hasDesktopArchive {
+						builds: [{skip: true}]
+					}
+					checksum: {
+						name_template: "checksums.txt"
+						algorithm:     "sha256"
+					}
+					changelog: {
+						use: "git"
+					}
+					release: {
+						disable:    false
+						draft:      false
+						prerelease: "auto"
+						mode:       "replace"
+						extra_files: [
+							{glob: "dist/release/*"},
+						]
+					}
+				}
+			}
+		}
+
+		// The mirror release: the workflow bundles and deploys the app on its
+		// mirror, where copybara moves it to the root GitHub reads.
+		if hasPages || hasCloudflare || hasNative {
 			// An app at the mirror's root releases from there.
 			let pagesDir = [if E.build.project.dir != "" {"\n        working-directory: \(E.build.project.dir)"}, ""][0]
 			let pagesPrefix = [if E.build.project.dir != "" {"\(E.build.project.dir)/"}, ""][0]
+			let releaseWorkdir = [if E.build.project.dir != "" {E.build.project.dir}, "."][0]
 
 			// The app's tools, the runtime among them, are its pinned releases,
 			// which setup installs.
@@ -7438,11 +7649,253 @@ _pgrollDir: "services/database/pgroll"
 				      - run: sayt verify@cloudflare --target="$(cat dist/cloudflare/origin.txt)"\(pagesDir)
 				"""
 
+			let macosJob = """
+				  build-macos:
+				    runs-on: macos-15
+				    steps:
+				      - uses: actions/checkout@v7
+				      - uses: bonisoft3/sayt/.github/actions/sayt/install@v\(distribution.#SaytVersion)
+				        with:
+				          version: v\(distribution.#SaytVersion)\(pagesSetup)
+				      - uses: dtolnay/rust-toolchain@stable
+				      - name: Build macOS installer and archive
+				        run: |
+				          VER="${GITHUB_REF_NAME:-0.0.0-dev}"
+				          VER="${VER#v}"
+				          mkdir -p dist/release
+				          APEXRUN_VERSION="${VER}" ./build-mac-app.sh --version "${VER}" --dmg "dist/release/\(E.code.meta.name)-${VER}-macos-arm64.dmg" --zip "dist/release/\(E.code.meta.name)-${VER}-macos-arm64.zip"\(pagesDir)
+				      - uses: actions/upload-artifact@v7
+				        with:
+				          name: release-macos
+				          path: \(pagesPrefix)dist/release/*
+				"""
+
+			let iosJob = """
+				  build-ios:
+				    runs-on: macos-15
+				    steps:
+				      - uses: actions/checkout@v7
+				      - uses: bonisoft3/sayt/.github/actions/sayt/install@v\(distribution.#SaytVersion)
+				        with:
+				          version: v\(distribution.#SaytVersion)\(pagesSetup)
+				      - uses: dtolnay/rust-toolchain@stable
+				        with:
+				          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+				      - name: Build iOS dev-mode assets
+				        run: |
+				          VER="${GITHUB_REF_NAME:-0.0.0-dev}"
+				          VER="${VER#v}"
+				          mkdir -p dist/release
+				          if [ -x scripts/build-ios-dev.sh ]; then
+				            APEXRUN_VERSION="${VER}" ./scripts/build-ios-dev.sh dist/release
+				          else
+				            sayt build@ios
+				            (cd dist/ios && swift build)
+				            (cd dist/ios && zip -qr "../release/\(E.code.meta.name)-${VER}-ios-dev-project.zip" . -x '.build/*' '*/.build/*' '.swiftpm/*')
+				          fi\(pagesDir)
+				      - uses: actions/upload-artifact@v7
+				        with:
+				          name: release-ios
+				          path: \(pagesPrefix)dist/release/*
+				"""
+
+			let windowsShareBlock = [
+				if !hasLinux {
+					"""
+					          $pronto = if ($env:PRONTO_DIR -and (Test-Path $env:PRONTO_DIR)) { $env:PRONTO_DIR } else { (mise where github:bonisoft3/pronto).Trim() }
+					          deno run -A --config "$pronto/bundle/deno.json" "$pronto/bundle/native.ts" . --platform desktop-share --omnishell $omnishell --out dist/share
+					"""
+				},
+				"",
+			][0]
+			let windowsShareSection = [if windowsShareBlock != "" {"\n\(windowsShareBlock)"}, ""][0]
+			let windowsShareUpload = [
+				if !hasLinux {
+					"""
+					      - uses: actions/upload-artifact@v7
+					        with:
+					          name: release-desktop-share
+					          path: \(pagesPrefix)dist/share
+					"""
+				},
+				"",
+			][0]
+			let windowsShareUploadSection = [if windowsShareUpload != "" {"\n\(windowsShareUpload)"}, ""][0]
+
+			let windowsJob = """
+				  build-windows:
+				    runs-on: windows-latest
+				    steps:
+				      - uses: actions/checkout@v7
+				      - uses: bonisoft3/sayt/.github/actions/sayt/install@v\(distribution.#SaytVersion)
+				        with:
+				          version: v\(distribution.#SaytVersion)\(pagesSetup)
+				      - uses: dtolnay/rust-toolchain@stable
+				      - name: Build Windows binary
+				        shell: pwsh
+				        run: |
+				          if (Test-Path scripts/prepare-native.ts) { deno run -A scripts/prepare-native.ts }
+				          $omnishell = if ($env:OMNISHELL_DIR -and (Test-Path $env:OMNISHELL_DIR)) { $env:OMNISHELL_DIR } elseif (Test-Path ../../plugins/omnishell/desktop) { (Resolve-Path ../../plugins/omnishell).Path } else { (mise where github:bonisoft3/omnishell).Trim() }
+				          $buildDir = (Resolve-Path desktop).Path
+				          $tmpStage = $null
+				          if (-not (Test-Path ../../plugins/omnishell/desktop)) {
+				            $tmpStage = Join-Path ([System.IO.Path]::GetTempPath()) ("desktop-" + [System.Guid]::NewGuid().ToString("N"))
+				            New-Item -ItemType Directory -Force -Path $tmpStage | Out-Null
+				            Copy-Item -Recurse -Force desktop/* $tmpStage
+				            Remove-Item -Recurse -Force (Join-Path $tmpStage "target") -ErrorAction SilentlyContinue
+				            $cargoToml = Join-Path $tmpStage "Cargo.toml"
+				            $omSlash = $omnishell.Replace([string][char]92, "/")
+				            (Get-Content $cargoToml -Raw).Replace("../../../plugins/omnishell/desktop/", "$omSlash/desktop/") | Set-Content $cargoToml -Encoding UTF8
+				            $buildDir = $tmpStage
+				          }
+				          try {
+				            Push-Location $buildDir
+				            cargo build --release --bin \(E.code.meta.name)
+				            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+				          } finally {
+				            Pop-Location
+				          }
+				          New-Item -ItemType Directory -Force -Path dist/windows | Out-Null
+				          Copy-Item -Force (Join-Path $buildDir "target/release/\(E.code.meta.name).exe") "dist/windows/\(E.code.meta.name).exe"
+				          if ($tmpStage) { Remove-Item -Recurse -Force $tmpStage }\(windowsShareSection)\(pagesDir)
+				      - uses: actions/upload-artifact@v7
+				        with:
+				          name: release-windows-bin
+				          path: \(pagesPrefix)dist/windows\(windowsShareUploadSection)
+				"""
+
+			let linuxJob = """
+				  build-linux:
+				    runs-on: ubuntu-24.04
+				    steps:
+				      - uses: actions/checkout@v7
+				      - uses: bonisoft3/sayt/.github/actions/sayt/install@v\(distribution.#SaytVersion)
+				        with:
+				          version: v\(distribution.#SaytVersion)\(pagesSetup)
+				      - uses: dtolnay/rust-toolchain@stable
+				      - name: Build Linux binary and desktop share bundle
+				        run: |
+				          if [ -f scripts/prepare-native.ts ]; then deno run -A scripts/prepare-native.ts; fi
+				          OMNISHELL_DIR="${OMNISHELL_DIR:-$( [ -d ../../plugins/omnishell/desktop ] && (cd ../../plugins/omnishell && pwd) || mise where github:bonisoft3/omnishell )}"
+				          PRONTO_DIR="${PRONTO_DIR:-$( [ -d ../../plugins/pronto/bundle ] && (cd ../../plugins/pronto && pwd) || mise where github:bonisoft3/pronto )}"
+				          BUILD_DIR="desktop"
+				          TMP_STAGE=""
+				          if [ ! -d ../../plugins/omnishell/desktop ]; then
+				            TMP_STAGE="$(mktemp -d)"
+				            trap 'rm -rf "${TMP_STAGE}"' EXIT
+				            cp -R desktop/. "${TMP_STAGE}/"
+				            rm -rf "${TMP_STAGE}/target"
+				            python3 -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]) / "Cargo.toml"; p.write_text(p.read_text().replace("../../../plugins/omnishell/desktop/", sys.argv[2] + "/desktop/"))' "${TMP_STAGE}" "${OMNISHELL_DIR}"
+				            BUILD_DIR="${TMP_STAGE}"
+				          fi
+				          (cd "${BUILD_DIR}" && cargo build --release --bin \(E.code.meta.name))
+				          rm -rf dist/linux dist/share
+				          mkdir -p dist/linux
+				          cp "${BUILD_DIR}/target/release/\(E.code.meta.name)" "dist/linux/\(E.code.meta.name)"
+				          chmod +x "dist/linux/\(E.code.meta.name)"
+				          deno run -A --config "${PRONTO_DIR}/bundle/deno.json" "${PRONTO_DIR}/bundle/native.ts" . --platform desktop-share --omnishell "${OMNISHELL_DIR}" --out dist/share\(pagesDir)
+				      - uses: actions/upload-artifact@v7
+				        with:
+				          name: release-linux-bin
+				          path: \(pagesPrefix)dist/linux
+				      - uses: actions/upload-artifact@v7
+				        with:
+				          name: release-desktop-share
+				          path: \(pagesPrefix)dist/share
+				"""
+
+			let androidJob = """
+				  build-android:
+				    runs-on: ubuntu-24.04
+				    steps:
+				      - uses: actions/checkout@v7
+				      - uses: actions/setup-java@v5
+				        with:
+				          distribution: temurin
+				          java-version: '21'
+				      - uses: bonisoft3/sayt/.github/actions/sayt/install@v\(distribution.#SaytVersion)
+				        with:
+				          version: v\(distribution.#SaytVersion)\(pagesSetup)
+				      - name: Build Android dev-mode APK
+				        run: |
+				          VER="${GITHUB_REF_NAME:-0.0.0-dev}"
+				          VER="${VER#v}"
+				          mkdir -p dist/release
+				          if [ -f scripts/prepare-native.ts ]; then deno run -A scripts/prepare-native.ts; fi
+				          sayt build@android
+				          (cd dist/android && ANDROID_VERSION_NAME="${VER}" ./gradlew :app:assembleDebug --no-daemon)
+				          cp dist/android/app/build/outputs/apk/debug/app-debug.apk "dist/release/\(E.code.meta.name)-${VER}-android-dev.apk"\(pagesDir)
+				      - uses: actions/upload-artifact@v7
+				        with:
+				          name: release-android
+				          path: \(pagesPrefix)dist/release/*
+				"""
+
+			let nativeNeeds = [
+				if hasMacos {"build-macos"},
+				if hasIos {"build-ios"},
+				if hasWindows {"build-windows"},
+				if hasLinux {"build-linux"},
+				if hasAndroid {"build-android"},
+			]
+			let nativeDownloads = strings.Join([
+				for pair in [
+					if hasMacos {{art: "release-macos", dst: "\(pagesPrefix)dist/release"}},
+					if hasIos {{art: "release-ios", dst: "\(pagesPrefix)dist/release"}},
+					if hasAndroid {{art: "release-android", dst: "\(pagesPrefix)dist/release"}},
+					if hasLinux {{art: "release-linux-bin", dst: "\(pagesPrefix)dist/linux"}},
+					if hasWindows {{art: "release-windows-bin", dst: "\(pagesPrefix)dist/windows"}},
+					if hasDesktopArchive {{art: "release-desktop-share", dst: "\(pagesPrefix)share"}},
+				] {
+					"""
+					      - uses: actions/download-artifact@v8
+					        with:
+					          name: \(pair.art)
+					          path: \(pair.dst)
+					"""
+				},
+			], "\n")
+			let linuxChmodStep = [
+				if hasLinux {
+					"""
+					      - run: chmod +x "\(pagesPrefix)dist/linux/\(E.code.meta.name)"
+					"""
+				},
+				"",
+			][0]
+			let linuxChmodSection = [if linuxChmodStep != "" {"\n\(linuxChmodStep)"}, ""][0]
+			let releaseJob = """
+				  github-release:
+				    needs: [\(strings.Join(nativeNeeds, ", "))]
+				    if: startsWith(github.ref, 'refs/tags/v')
+				    runs-on: ubuntu-24.04
+				    steps:
+				      - uses: actions/checkout@v7
+				        with:
+				          fetch-depth: 0
+				\(nativeDownloads)\(linuxChmodSection)
+				      - uses: goreleaser/goreleaser-action@v6
+				        with:
+				          distribution: goreleaser
+				          version: v2.18.3
+				          workdir: \(releaseWorkdir)
+				          args: release --config .goreleaser.native.yaml --clean
+				        env:
+				          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+				"""
+
 			let jobsList = [
 				if hasPages {pagesJob},
 				if hasCloudflare {cloudflareJob},
+				if hasMacos {macosJob},
+				if hasIos {iosJob},
+				if hasWindows {windowsJob},
+				if hasLinux {linuxJob},
+				if hasAndroid {androidJob},
+				if hasNative {releaseJob},
 			]
 			let jobsBody = strings.Join(jobsList, "\n")
+			let contentsPerm = [if hasNative {"write"}, "read"][0]
 
 			".github/workflows/cd.yml": {
 				format: "yaml"
@@ -7468,7 +7921,7 @@ _pgrollDir: "services/database/pgroll"
 					  workflow_dispatch:
 
 					permissions:
-					  contents: read
+					  contents: \(contentsPerm)
 					  pages: write
 					  id-token: write
 

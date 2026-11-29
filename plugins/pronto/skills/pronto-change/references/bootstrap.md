@@ -3,13 +3,13 @@
 Pronto is a CUE module and a source distribution, not a CLI. The agent plugin
 carries installation knowledge; it is not the compiler installation.
 
-Use Pronto **1.17.0** through CUE module **1.17.1**, and Sayt **0.49.2**.
+Use Pronto **1.19.0** through CUE module **1.19.1**, and Sayt **0.49.2**.
 Verify both Pronto releases and the Sayt release exist before installation; do
 not substitute `main` or `latest` for a missing release.
 
-A finish CUE module (for example `v1.17.1`) pins and locks the preceding Pronto
-source distribution (`1.17.0`). Generated `.mise.toml` and `mise.lock` agree on
-every tool version; keep `"github:bonisoft3/pronto" = "1.17.0"` rather than
+A finish CUE module (for example `v1.19.1`) pins and locks the preceding Pronto
+source distribution (`1.19.0`). Generated `.mise.toml` and `mise.lock` agree on
+every tool version; keep `"github:bonisoft3/pronto" = "1.19.0"` rather than
 rewriting it to the CUE module tag.
 
 Bootstrap is the agent's to run, first, in the app's directory: everything it
@@ -25,14 +25,14 @@ replace it; copy from the checkout's idioms and bootstrap from the release.
    ```
 
    On Windows, use `curl.exe` for the downloads and `./saytw.ps1` below. Retain
-   both wrappers as project files; commit only when authorized.
+   both wrappers as project files; they are committed with the first change.
 
 2. From the target repository, run the three CUE commands. Choose the consumer
    module identity; do not reuse Pronto's identity:
 
    ```sh
    ./saytw --script tools.nu cue mod init example.com/my-app@v0
-   ./saytw --script tools.nu cue mod get github.com/bonisoft3/pronto@v1.17.1
+   ./saytw --script tools.nu cue mod get github.com/bonisoft3/pronto@v1.19.1
    ./saytw --script tools.nu cue cmd bootstrap github.com/bonisoft3/pronto/bootstrap@v1
    ```
 
@@ -69,6 +69,14 @@ replace it; copy from the checkout's idioms and bootstrap from the release.
    independent upstream attestation. Retain `mise.lock` with the project. Do
    not disable locked mode to make generation pass.
 
+Two fast paths come with the bootstrapped app; neither is a default or a
+gate. `.mise.host.toml` and `mise.host.lock` are the host tier:
+`mise x -- ./saytw integrate@host` (and `launch@host`) runs the stack as host
+processes under `MISE_ENV=host` rather than containers, which is quicker and
+is what pull-request CI runs. `mise x -- ./saytw launch --watch` is Pronto HMR
+on the compose stack: saved screen HTML and CSS reach the running app without
+a rebuild, and nothing checks them until the next `lint` and `integrate`.
+
 To take another terminal, cluster, or builder, replace the corresponding
 line in `pronto/config.cue` — or split the seats into files, which
 unifies the same way — then run
@@ -93,3 +101,29 @@ host's supported plugin installer, then restart or reload when required by
 that host. Generated project files do not install a plugin into a running
 session. Common role briefs are portable; multi-agent execution uses each
 host's native facilities.
+
+## Stopping a launched stack
+
+`sayt launch` and `sayt launch@host` return once the stack is ready and leave
+it running. Launching again replaces the previous stack, so there is no need to
+stop one between launches; stop it when you are done, because a running stack
+holds its ports and its database.
+
+- Compose: `docker compose down -v --timeout 0 --remove-orphans` in the app's
+  directory.
+- Host tier: the stack is a detached process-compose named for the app's
+  directory, by the first 13 hex digits of the SHA-256 of its path as the shell
+  spells it. From the app's directory, spelled as when it launched:
+
+  ```sh
+  h=$(printf '%s' "$PWD" | sha256sum | cut -c1-13)
+  MISE_ENV=host mise x -- process-compose -U -u "${TMPDIR-/tmp}/bayt-launch-$h.sock" down
+  ```
+
+  On Windows it listens on a port instead of a socket: the `port` in the JSON
+  file `bayt-launch-<h>.work` in the temporary directory, stopped with
+  `process-compose -p <port> down`.
+
+  That stops every process of the stack. The next `launch@host` removes the
+  work directory it leaves under the temporary directory. Do not hunt for and
+  kill the processes one by one.

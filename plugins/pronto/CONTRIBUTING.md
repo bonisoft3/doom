@@ -58,7 +58,7 @@ changed pronto; `cd.yml`'s `propagate-tag` mirrors that commit to
 bonisoft3/pronto and tags it there. The release PR carries:
 
 - **The version**: `#Version` in `distribution/config.cue` and both places
-  [bootstrap](skills/pronto-turn/references/bootstrap.md) names it. Lint's
+  [bootstrap](skills/pronto-change/references/bootstrap.md) names it. Lint's
   `shared` rule holds them equal.
 - **The siblings, each already published**: `#SaytVersion` with bootstrap's
   sayt lines, and the `sayt`, `omnishell` and `mecha` pins in
