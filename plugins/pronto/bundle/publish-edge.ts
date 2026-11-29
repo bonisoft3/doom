@@ -15,18 +15,22 @@ import { hatchEnvironment, refuseMissingHatchSecrets } from './edge-hatches.ts'
 // rollback are reported. The deployment's terminal config is then held to
 // the build's ICE servers. Where the release
 // carries a Cron Trigger, one poke ends the publish, so the object's clock
-// starts now rather than at its first visitor.
+// starts now rather than at its first visitor. A release with events first
+// provisions their Basin stream, R2 sink and pipeline (edge-events.ts), and its
+// Worker's binding names the stream's id; --dry-run passes every refusal,
+// lists what the publish would create, and writes and deploys nothing.
 //
-//   deno run -A --config bundle/deno.json bundle/publish-edge.ts <out> --mecha <dir> [--reset] [--temporary]
+//   deno run -A --config bundle/deno.json bundle/publish-edge.ts <out> --mecha <dir> [--reset] [--temporary] [--dry-run]
 import { Buffer } from 'node:buffer'
 import https from 'node:https'
 import * as path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { gzipSync } from 'node:zlib'
 import { SEED_TYPES } from './edge-blobs.ts'
+import { releaseEvents } from './edge-events.ts'
 import { builtRelease, deployedRelease, holdIceServers, releasedIceServers } from './edge-ice.ts'
 import { migrateKeptDirectory, previousDeployment, rollbackRefusedMigration } from './publish-edge-state.ts'
-import { keptJwtSecrets, selectedRouteKeys, validateJwtMode } from './publish-edge-secrets.ts'
+import { keptJwtSecrets, missingDispatcherSecrets, releaseRefusals, selectedRouteKeys, validateJwtMode } from './publish-edge-secrets.ts'
 import { prepareStorage } from './publish-edge-storage.ts'
 import { releaseJwtSecret } from './edge-jwt.ts'
 import { releaseSealKey } from './edge-seal.ts'
@@ -89,7 +93,7 @@ function fail(msg: string): never {
 }
 
 const args = Deno.args.slice()
-const out = path.resolve(args.shift() ?? fail('usage: publish-edge.ts <out> --mecha <dir> [--reset] [--temporary] [--keep-jwt-secret]'))
+const out = path.resolve(args.shift() ?? fail('usage: publish-edge.ts <out> --mecha <dir> [--reset] [--temporary] [--keep-jwt-secret] [--dry-run]'))
 if (args.shift() !== '--mecha') fail('--mecha names the mecha root')
 const mecha = path.resolve(args.shift() ?? fail('--mecha takes a value'))
 const flag = (name: string) => {
@@ -99,11 +103,14 @@ const flag = (name: string) => {
 }
 const reset = flag('--reset')
 const keepJwtSecret = flag('--keep-jwt-secret')
+const dryRun = flag('--dry-run')
 // A throwaway Cloudflare account wrangler makes when none is logged in; it
 // expires unless claimed.
 const temporary = flag('--temporary') ? ['--temporary'] : []
 if (args.length) fail(`unknown arguments ${args.join(' ')}`)
 validateJwtMode(keepJwtSecret, reset, temporary.length > 0)
+const refused = await releaseRefusals(out)
+if (refused.length) fail(refused.join('\n'))
 const workerd = path.join(mecha, 'packages/pglite-workerd')
 const config = path.join(out, 'wrangler.jsonc')
 const settings = JSON.parse(await Deno.readTextFile(config)) as { name: string; durable_objects?: { bindings: { name: string; script_name?: string }[] }; routes?: { pattern: string }[] }
@@ -113,10 +120,20 @@ catch (error) { if (!(error instanceof Deno.errors.NotFound)) throw error }
 const authConfig = ssr && settings.durable_objects?.bindings.some((binding: { name: string; script_name?: string }) => binding.name === 'CLUSTER' && binding.script_name)
   ? path.join(out, 'database.jsonc') : config
 
-async function run(cmd: string, args: string[], { cwd = out, env }: { cwd?: string; env?: Record<string, string> } = {}): Promise<string> {
-  const r = await new Deno.Command(cmd, { args, cwd, env, stdin: 'null', stdout: 'piped', stderr: 'inherit' }).output()
+/** With `told`, stderr is kept and joins the error, for a caller that reads
+ * why a command failed (edge-events.ts's "not found"); else it streams.
+ * `attended` streams stdout too, for a command that asks the operator to act. */
+async function run(cmd: string, args: string[], { cwd = out, env, told = false, attended = false }: { cwd?: string; env?: Record<string, string>; told?: boolean; attended?: boolean } = {}): Promise<string> {
+  if (attended) {
+    const r = await new Deno.Command(cmd, { args, cwd, env, stdin: 'null', stdout: 'inherit', stderr: 'inherit' }).output()
+    if (!r.success) throw new Error(`${cmd} ${args.join(' ')} exited ${r.code}`)
+    return ''
+  }
+  const r = await new Deno.Command(cmd, { args, cwd, env, stdin: 'null', stdout: 'piped', stderr: told ? 'piped' : 'inherit' }).output()
   const text = new TextDecoder().decode(r.stdout)
-  if (!r.success) throw new Error(`${cmd} ${args.join(' ')} exited ${r.code}:\n${text}`)
+  const said = told ? new TextDecoder().decode(r.stderr) : ''
+  if (!r.success) throw new Error(`${cmd} ${args.join(' ')} exited ${r.code}:\n${text}${said}`)
+  if (said) console.error(said.trimEnd())
   return text
 }
 
@@ -129,6 +146,10 @@ const runWrangler = (args: string[]) => run(wrangler, args, { env })
 const random = () => [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, '0')).join('')
 if (!settings.durable_objects) {
   if (reset) fail('--reset requires a cluster')
+  if (dryRun) {
+    console.log('publish-edge: a release without a cluster provisions nothing')
+    Deno.exit(0)
+  }
   const deployed = await runWrangler(['deploy', '--config', config, ...temporary])
   console.log(deployed)
   const origin = settings.routes?.length ? `https://${settings.routes[0].pattern}` : /https:\/\/\S+\.workers\.dev/.exec(deployed)?.[0] ?? fail('wrangler deploy named no workers.dev URL')
@@ -183,6 +204,29 @@ await refuseMissingHatchSecrets({
   deployedBefore: async configPath => await previousVersion(configPath) !== null,
   wrangler: runWrangler,
 })
+type EdgeContainerSpec = { class_name: string; image: string; image_build_context: string; image_vars?: Record<string, string> }
+
+let dockerChecked = false
+async function prebuildContainers(configPath: string, label: string): Promise<void> {
+  const { containers = [] } = JSON.parse(await Deno.readTextFile(configPath)) as { containers?: EdgeContainerSpec[] }
+  if (!containers.length) return
+  const shipped = containers.map(c => c.class_name).join(', ')
+  if (!dockerChecked) {
+    const info = await new Deno.Command('docker', { args: ['info', '--format', '{{.ServerVersion}}'], cwd: out, stdin: 'null', stdout: 'piped', stderr: 'piped' }).output()
+      .catch((error: Error) => fail(`${label} ships ${shipped} as Cloudflare Containers, and docker cannot be run: ${error.message}`))
+    if (!info.success) fail(`${label} ships ${shipped} as Cloudflare Containers, and Docker is not running: ${new TextDecoder().decode(info.stderr).trim()}`)
+    console.log(`publish-edge: Docker ${new TextDecoder().decode(info.stdout).trim()} builds ${shipped} for linux/amd64; a first deploy provisions each container, which takes minutes`)
+    dockerChecked = true
+  }
+  for (const c of containers) {
+    const args = Object.entries(c.image_vars ?? {}).flatMap(([k, v]) => ['--build-arg', `${k}=${v}`])
+    const built = await new Deno.Command('docker', { args: ['build', '--platform', 'linux/amd64', '--provenance=false', '-f', c.image, ...args, c.image_build_context], cwd: path.dirname(configPath), stdin: 'null', stdout: 'inherit', stderr: 'inherit' }).output()
+    if (!built.success) fail(`the image of ${c.class_name} (${c.image}) does not build, so nothing deploys`)
+  }
+}
+
+await prebuildContainers(config, 'this release')
+
 // The airlock's dispatcher (edge-dispatcher.ts): its queue exists before the
 // object's script names it, and the effects' secrets are the dispatcher's alone.
 let airlock: { queue: string; deployment: string; secrets: string[]; providers: string[][]; routes: Record<string, Record<string, string[][]>>; containers: string[]; isolates?: string[]; seal?: boolean } | undefined
@@ -193,39 +237,16 @@ if (airlock) {
   // A bridge's container is built here by the dispatcher's `wrangler deploy`,
   // for linux/amd64, and pushed to Cloudflare's registry: without a running
   // Docker the publish has no image to ship.
-  if (airlock.containers.length) {
-    const shipped = airlock.containers.join(', ')
-    const info = await new Deno.Command('docker', { args: ['info', '--format', '{{.ServerVersion}}'], cwd: out, stdin: 'null', stdout: 'piped', stderr: 'piped' }).output()
-      .catch((error: Error) => fail(`the dispatcher ships ${shipped} as Cloudflare Containers, and docker cannot be run: ${error.message}`))
-    if (!info.success) fail(`the dispatcher ships ${shipped} as Cloudflare Containers, and Docker is not running: ${new TextDecoder().decode(info.stderr).trim()}`)
-    console.log(`publish-edge: Docker ${new TextDecoder().decode(info.stdout).trim()} builds ${shipped} for linux/amd64 at the dispatcher's deploy; a first deploy provisions each container, which takes minutes, and its effects wait on it`)
-    // Each image is built here first, as wrangler will build it, so a
-    // Dockerfile that does not build fails the publish before the object's
-    // Worker is switched to a release whose dispatcher never deploys.
-    const dispatcher = path.join(out, airlock.deployment)
-    const { containers = [] } = JSON.parse(await Deno.readTextFile(dispatcher)) as { containers?: { class_name: string; image: string; image_build_context: string; image_vars?: Record<string, string> }[] }
-    for (const c of containers) {
-      const args = Object.entries(c.image_vars ?? {}).flatMap(([k, v]) => ['--build-arg', `${k}=${v}`])
-      const built = await new Deno.Command('docker', { args: ['build', '--platform', 'linux/amd64', '--provenance=false', '-f', c.image, ...args, c.image_build_context], cwd: path.dirname(dispatcher), stdin: 'null', stdout: 'inherit', stderr: 'inherit' }).output()
-      if (!built.success) fail(`the image of ${c.class_name} (${c.image}) does not build, so nothing deploys`)
-    }
-  }
+  if (airlock.containers.length) await prebuildContainers(path.join(out, airlock.deployment), 'the dispatcher')
   // A secret the environment does not carry must already be the deployed
   // dispatcher's, as an edge hatch's is (edge-hatches.ts): a release never
   // invents one, and a first deploy without it would run every effect keyless.
   // A provider's key is any one of the names tsbifrost reads for it; a routed
   // one's, only where the AI setting this publish carries selects its route.
-  const absent = airlock.secrets.filter(name => !Deno.env.get(name))
-  const keyed = [...airlock.providers, ...selectedRouteKeys(airlock.routes, name => Deno.env.get(name))]
-  const unkeyed = keyed.filter(names => !names.some(name => Deno.env.get(name)))
-  if (absent.length || unkeyed.length) {
-    const dispatcher = path.join(out, airlock.deployment)
-    const held = await previousVersion(dispatcher) === null ? [] : (JSON.parse(await runWrangler(['secret', 'list', '--config', dispatcher, '--format', 'json'])) as { name: string }[]).map(b => b.name)
-    const missing = [...absent.filter(name => !held.includes(name)), ...unkeyed.filter(names => !names.some(name => held.includes(name))).map(names => names.join(' or '))]
-    if (missing.length) fail(`the dispatcher needs ${missing.join(', ')}: set them in the environment of this publish, or on the deployed ${airlock.queue} Worker`)
-  }
-  const exists = await new Deno.Command(wrangler, { args: ['queues', 'info', airlock.queue], cwd: out, env, stdin: 'null', stdout: 'null', stderr: 'null' }).output()
-  if (!exists.success) console.log(await runWrangler(['queues', 'create', airlock.queue]))
+  const dispatcher = path.join(out, airlock.deployment)
+  const missing = await missingDispatcherSecrets(airlock, name => Deno.env.get(name), async () =>
+    await previousVersion(dispatcher) === null ? [] : (JSON.parse(await runWrangler(['secret', 'list', '--config', dispatcher, '--format', 'json'])) as { name: string }[]).map(b => b.name))
+  if (missing.length) fail(`the dispatcher needs ${missing.join(', ')}: set them in the environment of this publish, or on the deployed ${airlock.queue} Worker`)
 }
 // The seal key a secret field is sealed to: the dispatcher's private half, the
 // object's public half, from this publish's environment or already deployed,
@@ -252,6 +273,17 @@ if (airlock?.seal) {
     sealDispatcher = released.dispatcher
   }
 }
+// Every refusal is above: the airlock's queue and the events' Basin are
+// provisioned here, before the Worker whose bindings name them deploys.
+if (airlock) {
+  const exists = await new Deno.Command(wrangler, { args: ['queues', 'info', airlock.queue], cwd: out, env, stdin: 'null', stdout: 'null', stderr: 'null' }).output()
+  if (!exists.success) {
+    if (dryRun) console.log(`publish-edge: would run: wrangler queues create ${airlock.queue}`)
+    else console.log(await runWrangler(['queues', 'create', airlock.queue]))
+  }
+}
+await releaseEvents(out, config, (args, { attended } = { attended: false }) => run(wrangler, args, { env, told: true, attended }), { dryRun, log: line => console.log(`publish-edge: ${line}`) })
+if (dryRun) Deno.exit(0)
 const secretsDir = await Deno.makeTempDir({ prefix: 'publish-edge-' })
 const secretsFile = path.join(secretsDir, 'secrets.json')
 let deployedText: string

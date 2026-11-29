@@ -380,8 +380,11 @@ other piece is named after it — `<worker>-airlock` and its queue, the R2
 bucket `<worker>-mecha-objects`, `<worker>-database`, the renderer, reader,
 query and compute Workers — so two names are two deployments with their own
 data. `sayt verify@cloudflare --name=<worker>` asks that deployment's airlock
-for its secrets. A name given empty or outside `^[a-z0-9][a-z0-9-]{0,62}$` is
-refused by `edge.ts` and `verify.ts` before they read the app. An app names its
+for its secrets. `--conversions=off` releases and verifies a deployment that
+reports no conversions, a sandbox's
+([[component-contracts#conversions-metaadsbuyconversions|conversions]]). A
+name given empty or outside `^[a-z0-9][a-z0-9-]{0,62}$` is refused by
+`edge.ts` and `verify.ts` before they read the app. An app names its
 deployments as platforms of its own, in a hand-written `.say.cue` beside the
 generated `.say.yaml` that runs the cloudflare rule's commands with these
 flags set (`release@staging`, say). The tree names no realm subdomain's
@@ -453,6 +456,8 @@ The Worker declares `exports.Cluster` with SQLite storage. Cloudflare reconciles
 that declaration with the existing namespace; legacy migration tags are not
 carried forward. Existing data stays in place. The switch from legacy migrations
 to exports is one-way for subsequent deployments.
+
+`capabilities.raster: true` adds Omnishell's single-seat Chromium rasterizer (`server/raster.ts`). On Compose it emits the `raster` service (`#DefaultCluster`); on Cloudflare it requires `meta.cloudflare.workersPaid: true` and binds a `Raster` Container Durable Object (`RASTER`, no egress) on the cluster Worker (`bundle/edge-raster.ts`).
 
 Speculative document requests use cached HTML without starting or refreshing a
 render. A cache miss returns `204` with `no-store`. Actual navigation may render
@@ -780,17 +785,22 @@ What fixes its shape:
   opts in with Docker-managed named volumes (`-v <name>:/var/lib/pgsql/data` and,
   when the program declares computations, `-v <name>:/var/lib/duckstream`, and
   when it declares drains, pipelines or computations, `-v <name>:/var/lib/redis`,
-  never bind mounts). In production, mount `PGDATA`, `COMPUTE_STATE_DIR` and
+  and when it declares `meta.events`, `-v <name>:/var/lib/lake`, never bind
+  mounts). In production, mount `PGDATA`, `COMPUTE_STATE_DIR` and
   `/var/lib/redis`, where the change bus logs every write before it replies, on
   named volumes: an update stops the running container and starts the new image
   on the same volumes, applying pending migrations and reattaching RisingWave to
   its persisted Hummock state and PostgreSQL replication slots without cold
-  re-snapshotting unchanged computations.
+  re-snapshotting unchanged computations. `/var/lib/lake` and `PGDATA` go
+  together, both on named volumes or neither: the lake's catalog is the `lake`
+  database in `PGDATA` and names the Parquet files under `/var/lib/lake`, and
+  the lake writer refuses to start when a file the catalog names is missing.
 - **Configuration knobs.**
   - `COMPUTE_STATE_DIR`: computation state directory (default `/var/lib/duckstream`), storing RisingWave single-node state under `${COMPUTE_STATE_DIR}/risingwave`. Mount a named volume there in production alongside `PGDATA` so unchanged computations reattach across restarts; when unmounted or when a computation's version or SQL changes, RisingWave reconstructs that computation from PostgreSQL on startup.
   - `RISINGWAVE_MEMORY_BYTES` and `RISINGWAVE_PARALLELISM`: optional RisingWave memory budget and compute-node parallelism overrides when unset defaults do not match the host container.
   - `CADDY_DATA_HOME`: Caddy data directory (default `/var/lib/caddy`). Optionally mount a named volume there to retain ACME certificates across container replacement.
   - `PGDATA`: path to PostgreSQL database directory for an opt-in named volume (default `/var/lib/pgsql/data`).
+  - `/var/lib/lake`: the lake writer's Parquet files (`LAKE_DATA`, fixed), for a program declaring `meta.events`. Mount a named volume there whenever `PGDATA` has one, and never without it: the catalog in `PGDATA` names these files, and a writer whose catalog names files that are gone refuses to start.
   - `PORT`: external HTTP ingress port served by Caddy (default `8080`).
   - `ORIGIN`: public base URL of the service (default `http://localhost:8080`).
   - `WEBAUTHN_RP_ID` and `WEBAUTHN_ORIGIN`: WebAuthn relying party identity and origin; automatically inferred from `ORIGIN` when unset.
@@ -1301,6 +1311,47 @@ upgrade and the bridges named for k8s
 - **The AI gateway is not deployed.** Only the daprd calls it, so an effect
   whose sink on k8s is the gateway is refused, and one that names another
   sink for k8s (`sink.targets.k8s`) releases without it.
+- **A simulated environment is the local stack's.** kind states
+  `simulated`: its effects reach the sinks compose reaches, docker's
+  (`endpoints.docker`), not k8s's, and the containers compose runs behind
+  them, its simulators and the AI gateway, run as bridges, each on its
+  compose service's image and environment. The airlock stands on the
+  `local` target, so every simulated bridge is called whatever targets it
+  names, and takes compose's own defaults for the effects' secrets
+  (`simulator` and the ads simulator's fixture key), resolved with the
+  host's values of those variables hidden, so nothing it sends reaches a
+  vendor or an ad platform and no key the host exports reaches the cluster.
+  What every release refuses and the local stack accepts, a conversion's
+  placeholder ids, is accepted. Any other cluster reaches the k8s sinks and
+  is refused them. A simulator's policy differs from a bridge's: it has no
+  way to the world (the AI gateway alone does), and reaches what its compose
+  environment names, the door (`caddy`, for webhooks and the artwork a
+  provider fetches) and its own containers, which run beside it as bridges
+  the daprd never calls (the mail simulator's Mailpit) and admit it alone;
+  naming any other of the release's services is refused. A simulator compose
+  hands `ORIGIN` serves a browser (the checkout's hosted page): the gateway
+  gives it a plain-HTTP listener at `<container>.<app host>`, admitting only
+  the gateway's proxies, and the release sets its `ORIGIN` to that address.
+  The operator reads any of them through `kubectl port-forward`, which no
+  policy holds.
+
+## Events, the lake and Rill
+
+What `meta.events` and `meta.funnels` give each target; the contract is in
+[[component-contracts#events-metaevents|component contracts]] and the argument in
+[[decisions/2026-11-22-telemetry-tags-and-consent#Events reach the lake at `/e`|the record]].
+
+| target | `/e` and the lake | Rill |
+|---|---|---|
+| `pages` | refused: no server to land them | none |
+| `deno` | refused: the server serves the page alone | none |
+| `cloudflare` | the app Worker (the entry Worker on an SSR release) answers `/e` and sends to a Basin stream; a pipeline writes Parquet files under `events/` in `<worker>-events`, by day | `sayt rill@cloudflare` on the operator's machine, over a copy of the files |
+| `docker` | the appliance runs Vector and the lake writer as processes | none |
+| `k8s` | Vector and the lake writer in the app's namespace, the files on the PVC `<app>-lake` | none yet |
+| `gcp` | refused until a Vector sidecar is built | none |
+| `aws` | refused until a Vector sidecar is built | none |
+| `azure` | designed, not built: it is no `#Target` | none |
+| compose (`launch`, `integrate`) | Vector and the lake writer beside the app; a host launch runs the host roster's Vector | the `rill` service on `127.0.0.1:${RILL_HTTP_PORT:-25560}`, reading as `lake_reader` |
 
 ## Rejected
 

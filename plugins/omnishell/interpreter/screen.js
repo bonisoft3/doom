@@ -43,6 +43,14 @@ export class AssetMissing extends Error {
   }
 }
 
+// The HTML invoker commands a browser runs itself (the `command` attribute).
+const BUILTIN_COMMANDS = new Set(["show-modal", "close", "request-close", "show-popover", "hide-popover", "toggle-popover"]);
+
+/** Whether a click on `el` submits the form it sits in. */
+const submitsForm = (el) => el.closest?.("form") != null &&
+  ((el.tagName === "BUTTON" && (el.getAttribute("type") ?? "submit").toLowerCase() === "submit") ||
+    (el.tagName === "INPUT" && (el.getAttribute("type") ?? "").toLowerCase() === "submit"));
+
 export async function fetchText(url, init) {
   const res = await fetch(assetURL(url), init).catch((err) => {
     // fetch rejects with a TypeError when no answer arrived at all.
@@ -590,15 +598,15 @@ const withTemplates = (screen) => {
   return scopes;
 };
 
-// data-text-format names one of two things. plain, datetime, date, time, number, language and money
-// are value formatting — text in, text out, no DOM. Any other name is a
-// renderer: a Jessie module the app declared in files.renderers, resolved by
-// basename exactly as a handler is.
-const TEXT_FORMATS = new Set(["plain", "datetime", "date", "time", "number", "language"]);
+// data-text-format names one of two things. plain, datetime, date, date-medium,
+// time, number, language and money are value formatting — text in, text out, no
+// DOM. Any other name is a renderer: a Jessie module the app declared in
+// files.renderers, resolved by basename exactly as a handler is.
+const TEXT_FORMATS = new Set(["plain", "datetime", "date", "date-medium", "time", "number", "language"]);
 
 // The built-ins that format the looked-up VALUE rather than interpolate a
 // sentence around it. plain is not one: it is the default spelled out.
-const VALUE_FORMATS = new Set(["datetime", "date", "time", "number", "language"]);
+const VALUE_FORMATS = new Set(["datetime", "date", "date-medium", "time", "number", "language"]);
 
 async function loadRenderers(screen, appBase, route, endowmentsMap = {}) {
   const declared = route.files.renderers ?? [];
@@ -752,6 +760,49 @@ function localeOf(ctx) {
   return ctx?.params?.locale || ctx?.locale || ctx?.row?.locale || ctx?.i18n?.default;
 }
 
+const LOCALE_TAGS = new Map();
+function parseLocaleTag(tag) {
+  if (typeof tag !== "string") return null;
+  const trimmed = tag.trim();
+  if (trimmed === "") return null;
+  let parsed = LOCALE_TAGS.get(trimmed);
+  if (parsed !== undefined) return parsed;
+  try {
+    const loc = new Intl.Locale(trimmed);
+    parsed = {
+      language: loc.language,
+      script: loc.script,
+      maxScript: loc.maximize().script,
+      region: loc.region,
+      baseName: loc.baseName,
+    };
+  } catch (err) {
+    if (err instanceof RangeError) parsed = null;
+    else throw err;
+  }
+  LOCALE_TAGS.set(trimmed, parsed);
+  return parsed;
+}
+
+/** Refines a bare language tag (e.g. `en`, `pt`) with the reader's own
+ * browser region when a same-language entry in `ctx.preferredLocales` carries
+ * one; explicit regional declarations (`pt-BR`, `en-US`) and SSR/harness contexts
+ * without `preferredLocales` stay unchanged. */
+export function formatLocaleOf(ctx, base = localeOf(ctx)) {
+  if (!base) return "en-US";
+  if (!Array.isArray(ctx?.preferredLocales) || ctx.preferredLocales.length === 0) return base;
+  const parsedBase = parseLocaleTag(base);
+  if (!parsedBase || parsedBase.region !== undefined) return base;
+  for (const cand of ctx.preferredLocales) {
+    const parsedCand = parseLocaleTag(cand);
+    if (!parsedCand || parsedCand.region === undefined) continue;
+    if (parsedCand.language !== parsedBase.language) continue;
+    if (parsedBase.script !== undefined && parsedCand.maxScript !== parsedBase.script) continue;
+    return parsedCand.baseName;
+  }
+  return base;
+}
+
 // A binding the row does not carry: its own type so a row's message can tell
 // it from every other failure, which still stops the screen.
 class MissingBinding extends Error {}
@@ -878,7 +929,7 @@ export function evaluateAst(ast, ctx, locale, pound) {
         const category = pr.select(n);
         const opt = node.options?.[exact] ?? node.options?.[category] ?? node.options?.other;
         if (opt?.value !== undefined) {
-          const formattedPound = numberFormatFor(loc).format(n);
+          const formattedPound = numberFormatFor(formatLocaleOf(ctx, loc)).format(n);
           out += evaluateAst(opt.value, ctx, loc, formattedPound);
         }
         break;
@@ -932,6 +983,7 @@ function formattersFor(locale, timeZone) {
   if (pair === undefined) {
     pair = {
       numericDate: new Intl.DateTimeFormat(locale, { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }),
+      mediumDate: new Intl.DateTimeFormat(locale, { timeZone, year: "numeric", month: "short", day: "numeric" }),
       civilDate: new Intl.DateTimeFormat("en-US-u-ca-iso8601-nu-latn", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }),
       date: new Intl.DateTimeFormat(locale, { timeZone, month: "short", day: "numeric" }),
       // h23, because the adjacent h24 cycle renders midnight "24:00" and
@@ -959,7 +1011,7 @@ export function formatDatetime(value, ctx) {
   // before a declared locale reached here at all, which is the change this is
   // deliberately not making: an app wanting its dates in its own language says
   // so by declaring one.
-  const { date, time } = formattersFor(localeOf(ctx) ?? "en-US", ctx?.timeZone);
+  const { date, time } = formattersFor(formatLocaleOf(ctx), ctx?.timeZone);
   return `${date.format(d)}, ${time.format(d)}`;
 }
 
@@ -981,14 +1033,22 @@ export function formatTime(value, ctx) {
   const parsed = calendarValue(value);
   if (parsed === undefined) return String(value);
   if (parsed.civil) return "";
-  return formattersFor(localeOf(ctx) ?? "en-US", ctx?.timeZone).time.format(parsed.date);
+  return formattersFor(formatLocaleOf(ctx), ctx?.timeZone).time.format(parsed.date);
 }
 
-export function formatDate(value, ctx) {
+function formatCalendarDate(value, ctx, field) {
   if (value == null || value === "") return "";
   const parsed = calendarValue(value);
   if (parsed === undefined) return String(value);
-  return formattersFor(localeOf(ctx) ?? "en-US", parsed.civil ? "UTC" : ctx?.timeZone).numericDate.format(parsed.date);
+  return formattersFor(formatLocaleOf(ctx), parsed.civil ? "UTC" : ctx?.timeZone)[field].format(parsed.date);
+}
+
+export function formatDate(value, ctx) {
+  return formatCalendarDate(value, ctx, "numericDate");
+}
+
+export function formatDateMedium(value, ctx) {
+  return formatCalendarDate(value, ctx, "mediumDate");
 }
 
 /** Civil dates are labels; only instants cross the reader's timezone. */
@@ -1035,7 +1095,7 @@ export function formatNumber(value, ctx) {
   if (!Number.isFinite(Number(text))) return text;
   // The string, not Number(text): a value wider than a double survives to the
   // formatter, which reads a decimal literal exactly.
-  return numberFormatFor(localeOf(ctx) ?? "en-US").format(text);
+  return numberFormatFor(formatLocaleOf(ctx)).format(text);
 }
 
 const LANGUAGE_NAMES = new Map();
@@ -1043,7 +1103,7 @@ const LANGUAGE_NAMES = new Map();
 export function formatLanguage(value, ctx) {
   const text = String(value ?? "").trim();
   if (!/^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/i.test(text)) return text;
-  const locale = localeOf(ctx) ?? "en-US";
+  const locale = formatLocaleOf(ctx);
   let names = LANGUAGE_NAMES.get(locale);
   if (!names) {
     names = new Intl.DisplayNames([locale], { type: "language" });
@@ -1633,7 +1693,7 @@ function bindText(el, ctx, renderers) {
   };
   if (VALUE_FORMATS.has(format)) {
     write(textAttr.replace(PLACEHOLDERS, (_, expr) =>
-      ({ datetime: formatDatetime, date: formatDate, time: formatTime, number: formatNumber, language: formatLanguage })[format](lookup(expr, ctx), ctx),
+      ({ datetime: formatDatetime, date: formatDate, "date-medium": formatDateMedium, time: formatTime, number: formatNumber, language: formatLanguage })[format](lookup(expr, ctx), ctx),
     ));
   } else if (format !== undefined && format !== "plain") {
     const render = renderers[format];
@@ -2129,6 +2189,13 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
     // adapter takes the zone as data and may read none for itself, and because
     // one render answers from one zone throughout.
     timeZone: opts.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
+    preferredLocales: opts.preferredLocales ?? (
+      typeof globalThis.navigator !== "undefined"
+        ? (globalThis.navigator.languages?.length
+            ? [...globalThis.navigator.languages]
+            : (globalThis.navigator.language ? [globalThis.navigator.language] : []))
+        : []
+    ),
     get adapters() {
       return adapters;
     },
@@ -2651,6 +2718,12 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
         if (target !== undefined) screenOpts.navigate(target);
         return;
       }
+      // The terminal's measurement hears the action's name and the fields it
+      // declares, never their values.
+      form.dispatchEvent(new form.ownerDocument.defaultView.CustomEvent("pronto:action", {
+        bubbles: true,
+        detail: { screen: route.screen, action, fields: [...new Set([...form.querySelectorAll("[name]")].map((input) => input.name))], params },
+      }));
       setState("form-submit");
       // form-submit is a SCREEN state, so a rule keyed on it alone dims every
       // submit button in view — favouriting a piece flashed its author's
@@ -3172,6 +3245,7 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
             if (el.hasAttribute?.("commandfor") || el.hasAttribute?.("data-commandfor")) {
               fired.commandfor = el.getAttribute("commandfor") || el.getAttribute("data-commandfor");
             }
+            if (event === "click") announceCommand(e, el);
             if ((event === "input" || event === "change" || event === "keydown") && typeof el.value === "string") {
               fired.value = el.value;
             }
@@ -3202,6 +3276,21 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
         });
       }
     };
+    // An app's own command is an action as a submitted form is (wireForm):
+    // the terminal's measurement hears its name, without a custom command's
+    // `--`, and no field rides along. A built-in invoker works the page's
+    // furniture, and a submit button's action is its form's, announced by
+    // the submit. A click a handler and a machine both hear is announced once.
+    const announced = new WeakSet();
+    function announceCommand(e, el) {
+      const command = el.getAttribute?.("command") || el.getAttribute?.("data-command");
+      if (!command || BUILTIN_COMMANDS.has(command) || submitsForm(el) || announced.has(e)) return;
+      announced.add(e);
+      el.dispatchEvent(new el.ownerDocument.defaultView.CustomEvent("pronto:action", {
+        bubbles: true,
+        detail: { screen: route.screen, action: command.replace(/^--/, ""), fields: [], params },
+      }));
+    }
     // Down the tree, not just at its root: an affordance is rarely the element
     // that declares the read. Inside an item it acts on that row and carries
     // its id; outside one it acts on what the region read. The walk stops at
@@ -3811,6 +3900,10 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
           try {
             if (!enabled()) return;
             const fired = { type };
+            if (type === "click") {
+              const invoker = e.target?.closest?.("[command], [data-command]");
+              if (invoker && region.contains(invoker)) announceCommand(e, invoker);
+            }
             const src = e.target?.closest?.("[id]");
             if (src && src.id !== "" && region.contains(src)) fired.from = src.id;
             // The affordance, not whatever child the pointer landed on: a
@@ -4162,6 +4255,7 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
       i18n: ctx.i18n,
       cfg: ctx.cfg,
       timeZone: ctx.timeZone,
+      preferredLocales: ctx.preferredLocales,
       adapters: ctx.adapters,
       // The entity a bound column belongs to, for the formats that resolve a
       // declaration rather than render the value as it stands.
@@ -4533,6 +4627,7 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
                   i18n: ctx.i18n,
                   cfg: ctx.cfg,
                   timeZone: ctx.timeZone,
+                  preferredLocales: ctx.preferredLocales,
                   adapters: ctx.adapters,
                   table,
                   get locale() {

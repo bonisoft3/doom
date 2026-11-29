@@ -6,7 +6,7 @@ import (
 	saycfg "bonisoft.org/plugins/sayt:say"
 )
 
-#Version:     "1.19.8"
+#Version:     "1.20.0"
 #SaytVersion: "0.49.2"
 
 // Checkout-only modules: the compiler's test fixtures read omnishell beside
@@ -186,13 +186,16 @@ import (
 	// an archive built elsewhere instead of the migrations and derived rows;
 	// derive then has nothing to do.
 	_edgeData:  "let data = if ($env.SAY_RELEASE_ARGS_FROM? | is-not-empty) { ['--from' $env.SAY_RELEASE_ARGS_FROM] } else { [\([if len(P.derived.tables) > 0 {"'--derived' '\(P._derivedOut)'"}, ""][0])] }"
-	edge:          (_run & {args: "\(P._edgeData); run-mise exec -- deno run -A --config ($pronto | path join bundle deno.json) ($pronto | path join bundle edge.ts) . --omnishell \(P._omnishell) --mecha \(P._mecha) --out dist/cloudflare ...$data --ice-servers '\(json.Marshal(#IceServers.cloudflare))'\([if P.edgeClock == "disabled" {" --clock disabled"}, ""][0]) \((#DeploymentFlag & {verb: "RELEASE", name: "DOMAIN", flag: "--domain", default: P.domain}).out) \((#DeploymentFlag & {verb: "RELEASE", name: "SSR_ORIGIN", flag: "--ssr-origin", default: P.ssrOrigin}).out) \((#DeploymentFlag & {verb: "RELEASE", name: "NAME", flag: "--name", default: P.workerName}).out)"}).out
+	edge:          (_run & {args: "\(P._edgeData); run-mise exec -- deno run -A --config ($pronto | path join bundle deno.json) ($pronto | path join bundle edge.ts) . --omnishell \(P._omnishell) --mecha \(P._mecha) --out dist/cloudflare ...$data --ice-servers '\(json.Marshal(#IceServers.cloudflare))'\([if P.edgeClock == "disabled" {" --clock disabled"}, ""][0]) \((#DeploymentFlag & {verb: "RELEASE", name: "DOMAIN", flag: "--domain", default: P.domain}).out) \((#DeploymentFlag & {verb: "RELEASE", name: "SSR_ORIGIN", flag: "--ssr-origin", default: P.ssrOrigin}).out) \((#DeploymentFlag & {verb: "RELEASE", name: "NAME", flag: "--name", default: P.workerName}).out) \((#DeploymentFlag & {verb: "RELEASE", name: "CONVERSIONS", flag: "--conversions", default: ""}).out)"}).out
 	nativeAndroid: (_run & {args: "run-mise exec -- deno run -A --config ($pronto | path join bundle deno.json) ($pronto | path join bundle native.ts) . --platform android --omnishell \(P._omnishell) --mecha \(P._mecha) --out dist/android \((#DeploymentFlag & {verb: "BUILD", name: "DOMAIN", flag: "--domain", default: P.domain}).out)"}).out
 	nativeIos:     (_run & {args: "run-mise exec -- deno run -A --config ($pronto | path join bundle deno.json) ($pronto | path join bundle native.ts) . --platform ios --omnishell \(P._omnishell) --mecha \(P._mecha) --out dist/ios \((#DeploymentFlag & {verb: "BUILD", name: "DOMAIN", flag: "--domain", default: P.domain}).out)"}).out
 	edgeDerive: "if ($env.SAY_RELEASE_ARGS_FROM? | is-empty) { \(P.derive) }"
 	// `--reset` replaces the object's data with this release's; `--temporary`
 	// deploys to a throwaway account when none is logged in.
 	publishEdge: (_run & {args: "run-mise exec -- deno run -A --config ($pronto | path join bundle deno.json) ($pronto | path join bundle publish-edge.ts) dist/cloudflare --mecha \(P._mecha) ...(if ($env.SAY_RELEASE_ARGS_RESET? | is-empty) { [] } else { ['--reset'] }) ...(if ($env.SAY_RELEASE_ARGS_TEMPORARY? | is-empty) { [] } else { ['--temporary'] })"}).out
+	// An operator's Rill over the events an edge release lands in Basin
+	// (bundle/rill-cloudflare.ts): a local copy, served on loopback.
+	rillEdge: (_run & {args: "run-mise exec -- deno run -A --config ($pronto | path join bundle deno.json) ($pronto | path join bundle rill-cloudflare.ts) . --mecha \(P._mecha) \((#DeploymentFlag & {verb: "RILL", name: "NAME", flag: "--name", default: P.workerName}).out) ...(if ($env.SAY_RILL_ARGS_PORT? | is-empty) { [] } else { ['--port' $env.SAY_RILL_ARGS_PORT] })"}).out
 	// The browser tier served by Deno (bundle/deno.ts): dist/deno, and the image
 	// built from it under the app directory's name. Publishing names the image:
 	// a fake's registry is its consumer's, so there is no default.
@@ -209,7 +212,7 @@ import (
 	let _verifyDomain = (#DeploymentFlag & {verb: "VERIFY", name: "DOMAIN", flag: "--default-domain", default: P.domain, form: "joined"}).out
 	let _verifyArgs = "...(if ($env.SAY_VERIFY_ARGS_TARGET? | is-empty) { [] } else { ['--target', $env.SAY_VERIFY_ARGS_TARGET] }) ...(if ($env.SAY_VERIFY_ARGS_TIER? | is-empty) { [] } else { ['--tier', $env.SAY_VERIFY_ARGS_TIER] }) ...(if ($env.SAY_VERIFY_ARGS_HEADLESS? | is-empty) { [] } else { ['--headless', $env.SAY_VERIFY_ARGS_HEADLESS] }) ...(if ($env.SAY_VERIFY_ARGS_SESSION? | is-empty) { [] } else { ['--session', $env.SAY_VERIFY_ARGS_SESSION] })"
 	verifyPages: (_run & {args: "run-mise exec -- deno run -A --config ($pronto | path join deno.json) ($pronto | path join verify verify.ts) . --platform pages \(_verifyDomain) \(_verifyArgs)"}).out
-	verifyEdge:  (_run & {args: "run-mise exec -- deno run -A --config ($pronto | path join deno.json) ($pronto | path join verify verify.ts) . --platform cloudflare --mecha \(P._mecha) \(_verifyDomain) \((#DeploymentFlag & {verb: "VERIFY", name: "NAME", flag: "--name", default: P.workerName, form: "joined"}).out) \(_verifyArgs)"}).out
+	verifyEdge:  (_run & {args: "run-mise exec -- deno run -A --config ($pronto | path join deno.json) ($pronto | path join verify verify.ts) . --platform cloudflare --mecha \(P._mecha) \(_verifyDomain) \((#DeploymentFlag & {verb: "VERIFY", name: "NAME", flag: "--name", default: P.workerName, form: "joined"}).out) \((#DeploymentFlag & {verb: "VERIFY", name: "CONVERSIONS", flag: "--conversions", default: "", form: "joined"}).out) \(_verifyArgs)"}).out
 	verifyK8s:   (_run & {args: "run-mise exec -- deno run -A --config ($pronto | path join deno.json) ($pronto | path join verify verify.ts) . --platform k8s \(_verifyDomain) \(_verifyArgs)"}).out
 	verifyGcp:   (_run & {args: "if ('SAY_VERIFY_ARGS_DOMAIN' in $env) or ([$env.SAY_VERIFY_ARGS_TARGET? $env.SAY_VERIFY_ARGS_TIER? $env.SAY_VERIFY_ARGS_HEADLESS? $env.SAY_VERIFY_ARGS_SESSION? $env.APP_URL?] | compact | any {|v| $v != \"\"}) { run-mise exec -- deno run -A --config ($pronto | path join deno.json) ($pronto | path join verify verify.ts) . --platform gcp \(_verifyDomain) \(_verifyArgs) } else { run-mise exec -- nu ($pronto | path join gcp verify.nu) }"}).out
 	checks: {
@@ -234,7 +237,7 @@ import (
 	}
 	say: say: {
 		...
-		self: version: "v\(#SaytVersion)"
+		self: {version: "v\(#SaytVersion)", verbs?: [...string]}
 		doctor: do:    "use tools.nu [run-mise]; run-mise exec -- cue version; run-mise exec -- deno --version; run-mise where github:bonisoft3/pronto"
 		generate: rulemap: {
 			...

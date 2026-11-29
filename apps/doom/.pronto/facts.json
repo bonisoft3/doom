@@ -139,7 +139,7 @@
     {"path":"program_derived.cue","sha256":"aa2eefbe59feb867bef478445b359afb4b3fa5c5bb0f1f49cb2beadd4eb270a6","derived":true},
     {"path":"shell/screens/arena.css","sha256":"6ab8aefbcb21b064c53cb1e60e0623f2f3e66251184ddb5580875a9bd185a9e0","derived":false},
     {"path":"shell/screens/lobby.css","sha256":"9ebd0c4e90c50491dcec6bdcc635455f0976bb46bc1b45b909026fbaac8eb35e","derived":false},
-    {"path":"shell/design.css","sha256":"61d3af4c7efbdb3268bb86b56a8a4c7bee082570b504c21e45c694a0bf320ad8","derived":true}
+    {"path":"shell/design.css","sha256":"10bcb5fb273d66460cb64f188f83c6321fa6efaf10f599110e49a8a73e7551d3","derived":true}
   ],
   "cel_ir": [
     {"cel":"this >= 0"},

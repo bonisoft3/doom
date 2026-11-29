@@ -23,6 +23,9 @@ import (
 		if release.gateway.host != _|_ {release.gateway.host},
 		"\(release.name).\(targetEnv.domainSuffix)",
 	][0]
+	// The app's host and each realm subdomain's under it, all answered by
+	// caddy's door, which tells a realm's documents by their Host.
+	let appHosts = list.Concat([[{realm: "", host: gatewayHostname}], [for r in release.realms {realm: r, host: "\(r).\(gatewayHostname)"}]])
 
 	let namespaceObj = [
 		if release.namespace != "default" {
@@ -151,6 +154,13 @@ import (
 					inherit: false
 					inRoles: release.database.tokenRoles
 					passwordSecret: name: "\(release.name)-authenticator-db"
+				}, if release.events != _|_ {
+					// The lake writer's, which the migrate Job's `databases`
+					// reconcile gives the lake database.
+					name:   "lake"
+					ensure: "present"
+					login:  true
+					passwordSecret: name: "\(release.name)-lake-db"
 				}]
 				bootstrap: initdb: {
 					database:       release.name
@@ -240,6 +250,7 @@ import (
 					  # machines' code run again, keeping every row; that step is found by its
 					  # suffix, wherever the program places it.
 					  for f in /docker-entrypoint-initdb.d/005_create_tables.sql /docker-entrypoint-initdb.d/006_policies.sql /docker-entrypoint-initdb.d/007_txid.sql /docker-entrypoint-initdb.d/008_publication.sql /docker-entrypoint-initdb.d/[0-7][0-9][0-9]_mecha_actors.sql; do
+					    case " \(strings.Join(release.database.applied, " ")) " in *" ${f##*/} "*) continue ;; esac
 					    if [ -f "$f" ]; then psql -v ON_ERROR_STOP=1 -Xq -f "$f"; fi
 					  done
 					  # The queue and the ledger are built with the database, which
@@ -276,6 +287,7 @@ import (
 				env: list.Concat([schemaEnv, [
 					{name: "DATABASE_URL", value: "postgres://postgres:$(PGPASSWORD)@database:5432/\(release.name)?sslmode=disable"},
 					for k, v in release.migrate.env {name: k, value: v},
+					if release.events != _|_ {{name: "LAKE_PASSWORD", valueFrom: secretKeyRef: {name: "\(release.name)-lake-db", key: "password"}}},
 				]])
 			}).out
 		},
@@ -316,6 +328,8 @@ import (
 		{key: "ELECTRIC_PASSWORD", length: 32, target: "\(release.name)-electric-db", role: "electric"},
 		{key: "AUTHENTICATOR_PASSWORD", length: 32, target: "\(release.name)-authenticator-db", role: "authenticator"},
 		{key: "POSTGRES_PASSWORD", length: 32, target: "\(release.name)-db-postgres", role: "postgres"},
+		// The lake writer's login (meta.events), which owns the lake database alone.
+		if release.events != _|_ {{key: "LAKE_PASSWORD", length: 32, target: "\(release.name)-lake-db", role: "lake"}},
 	]
 
 	let prontoSecretGeneratorObj = [
@@ -434,11 +448,14 @@ import (
 		}
 		spec: {
 			policies: {
-				timeouts: {for id, s in bounds.mesh {(id): "\(s)s"}}
+				timeouts: {for id, s in bounds.mesh if id != "events" || release.events != _|_ {(id): "\(s)s"}}
 			}
 			targets: apps: {
-				for id, _ in bounds.mesh if id != "hatch" {
+				for id, _ in bounds.mesh if id != "hatch" && id != "events" {
 					(id): timeout: id
+				}
+				if release.events != _|_ {
+					vector: timeout: "events"
 				}
 				for id in release.doors {
 					(id): timeout: "hatch"
@@ -824,8 +841,11 @@ import (
 								name:  "ORIGIN"
 								value: originValue
 							},
-							for up in list.Concat([["CRUD", "AUTH", "ELECTRIC", "TICKER", "RCLONE_S3", "IMGPROXY", "RENDER"], [for id in release.doors {strings.ToUpper(strings.Replace(id, "-", "_", -1))}]]) {name: "PRONTO_UPSTREAM_\(up)", value: "localhost:3500"},
+							for up in list.Concat([["CRUD", "AUTH", "ELECTRIC", "TICKER", "RCLONE_S3", "IMGPROXY", "RENDER"], [for id in release.doors {strings.ToUpper(strings.Replace(id, "-", "_", -1))}], [if release.events != _|_ {"EVENTS"}]]) {name: "PRONTO_UPSTREAM_\(up)", value: "localhost:3500"},
 							{name: "PRONTO_TRACING", value: "on"},
+							// The Gateway, in the cluster's private addresses, is the
+							// proxy whose X-Forwarded-For names the reader.
+							{name: "PRONTO_TRUSTED_PROXIES", value: "private_ranges"},
 							for e in (#otelExport & {service: "caddy", port: 4317}).env {e},
 							{
 								name: "ELECTRIC_SECRET"
@@ -917,27 +937,38 @@ import (
 						env: [
 							{name: "DOOR", value: "http://localhost:3500/v1.0/invoke/caddy/method"},
 							{name: "DOOR_TIMEOUT_MS", value: "\(bounds.renderDoor*1000)"},
+							{name: "DOOR_START_MS", value: "\(bounds.renderStart*1000)"},
 							{name: "ENTRY", value: "/render/entry.html"},
 							{name: "ORIGIN", value: originValue},
 							{name: "PORT", value: "\(release.render.port)"},
 							for e in (#denoTelemetry & {service: "render"}).env {e},
 						]
 						resources: release.resources
+						// /health answers 503 until the renderer has read the app
+						// and synced, which waits on the door: the start probe
+						// outlasts the renderer's own bound on that wait, so a door
+						// that never answers ends the renderer with its reason.
+						startupProbe: {
+							httpGet: {
+								path: "/health"
+								port: release.render.port
+							}
+							periodSeconds:    2
+							failureThreshold: bounds.renderStart
+						}
 						livenessProbe: {
 							httpGet: {
 								path: "/health"
 								port: release.render.port
 							}
-							initialDelaySeconds: 5
-							periodSeconds:       10
+							periodSeconds: 10
 						}
 						readinessProbe: {
 							httpGet: {
 								path: "/health"
 								port: release.render.port
 							}
-							initialDelaySeconds: 2
-							periodSeconds:       5
+							periodSeconds: 5
 						}
 					}]
 				}
@@ -978,23 +1009,28 @@ import (
 			spec: {
 				gatewayClassName: targetEnv.gatewayClassName
 				listeners: [
-					{
-						name:     "http"
+					for h in appHosts {
+						name:     [if h.realm == "" {"http"}, "realm-\(h.realm)-http"][0]
 						protocol: "HTTP"
 						port:     80
-						hostname: gatewayHostname
+						hostname: h.host
 						allowedRoutes: namespaces: from: "Same"
 					},
-					if release.gateway.tls.enabled {
+					if release.gateway.tls.enabled for h in appHosts {
 						{
-							name:     "https"
+							name:     [if h.realm == "" {"https"}, "realm-\(h.realm)-https"][0]
 							protocol: "HTTPS"
 							port:     443
-							hostname: gatewayHostname
+							hostname: h.host
+							// A certificate per host: a browser sends a request for
+							// any name its connection's certificate covers down that
+							// connection (HTTP/2 coalescing), and a listener answers
+							// only its own host, so the realm's frame was a 404.
 							tls: {
 								mode: "Terminate"
 								certificateRefs: [{
 									name: [
+										if h.realm != "" {"\(release.name)-\(h.realm)-tls"},
 										if release.gateway.tls.secretName != _|_ {release.gateway.tls.secretName},
 										"\(release.name)-tls",
 									][0]
@@ -1002,6 +1038,15 @@ import (
 							}
 							allowedRoutes: namespaces: from: "Same"
 						}
+					},
+					// An exposed bridge's own host (a simulator's hosted page),
+					// plain HTTP as the local stack serves it.
+					if release.airlock != _|_ for c, b in release.airlock.bridges if b.exposed {
+						name:     "bridge-\(c)"
+						protocol: "HTTP"
+						port:     80
+						hostname: "\(c).\(gatewayHostname)"
+						allowedRoutes: namespaces: from: "Same"
 					},
 				]
 			}
@@ -1021,7 +1066,7 @@ import (
 				parentRefs: [{
 					name: "\(release.name)-gateway"
 				}]
-				hostnames: [gatewayHostname]
+				hostnames: [for h in appHosts {h.host}]
 				// Envoy's own default is 15s, under Electric's 20s live hold.
 				rules: [for prefix, s in {"/": bounds.gateway.default, "/electric/": bounds.gateway.electric} {
 					matches: [{path: {type: "PathPrefix", value: prefix}}]
@@ -1372,12 +1417,19 @@ import (
 		app:         release
 		environment: targetEnv
 		origin:      originValue
+		hostname:    gatewayHostname
 		images: {
 			if release.airlock != _|_ {
 				for svc in ["airlock", "airlock-mesh"] {(svc): (#appImage & {"svc": svc}).out}
 				for _, b in release.airlock.bridges {(b.build): (#appImage & {svc: b.build}).out}
 			}
 		}
+	}).objects
+
+	let eventsObjects = (#Events & {
+		app:         release
+		environment: targetEnv
+		images: {for svc in ["vector", "lake"] {(svc): (#appImage & {"svc": svc}).out}}
 	}).objects
 
 	// objects collects all generated Kubernetes API definitions in standard order
@@ -1403,6 +1455,7 @@ import (
 			prontoRenderServiceObj,
 			runtimeObjects,
 			airlockObjects,
+			eventsObjects,
 			gatewayObj,
 			httpRouteObj,
 			backendTrafficPolicyObj,

@@ -74,6 +74,19 @@ _presenterPolicy: _ @embed(file="presenter-security-policy.txt", type=text)
 	health:  "http://127.0.0.1:8090/health"
 }
 
+// The raster terminal (server/raster.ts): one seat's projection drawn in
+// Chromium as a frame — an image, its text and the controls drawn on it.
+#Raster: {
+	playwright: "mcr.microsoft.com/playwright:v1.61.1-noble@sha256:5b8f294aff9041b7191c34a4bab3ac270157a28774d4b0660e9743297b697e48"
+	deno:       #Render.image
+	home:       #Render.home
+	workdir:    "/raster"
+	port:       8091
+	cache:      "deno cache --frozen --config server/deno.json --lock server/deno.lock server/raster.ts"
+	command:    ["deno", "run", "--frozen", "--cached-only", "--config", "server/deno.json", "--lock", "server/deno.lock", "--allow-net", "--allow-env", "--allow-read", "--allow-write=/tmp", "--allow-run", "--allow-sys", "server/raster.ts"]
+	health:     "http://127.0.0.1:8091/health"
+}
+
 // The stage that writes a door's served tree as a release
 // (server/release-addresses.ts): omnishell's tree sits at `home`, every
 // static at its URL's path under `tree`; addressing rewrites `tree` in place
@@ -161,7 +174,8 @@ _presenterPolicy: _ @embed(file="presenter-security-policy.txt", type=text)
 		"text-formats": [string]~(Name,_): {renders: string, note: string}
 		"text-formats": plain:             {renders: "the column's text, placeholders interpolated", note: "the default when data-text-format is absent"}
 		"text-formats": datetime:          {renders: "the moment in the reader's own language and clock (\"Aug 2, 09:00\" to an American, \"2 de ago., 09:00\" to a Brazilian)", note: "raw ISO / postgres timestamptz never reaches a reader; the zone is the reader's, except in the storybook, which pins UTC for the checks and for prerendered documents"}
-		"text-formats": date:              {renders: "numeric year, two-digit month and day in the reader's language and timezone", note: "date-only YYYY-MM-DD is a civil date and never shifts; missing values are blank"}
+		"text-formats": date:              {renders: "numeric year, two-digit month and day in the reader's language and timezone", note: "date-only YYYY-MM-DD is a civil date and never shifts; missing values are blank; bare language tags refine their region from navigator.languages on browser hydration"}
+		"text-formats": "date-medium":     {renders: "abbreviated month, numeric day and year in the reader's language and timezone (\"Oct 1, 2026\" in en-US, \"1 Oct 2026\" in en-GB, \"1 de out. de 2026\" in pt-BR)", note: "date-only YYYY-MM-DD is a civil date and never shifts; missing values are blank; bare language tags refine their region from navigator.languages on browser hydration"}
 		"text-formats": time:              {renders: "HH:mm in the reader's language and timezone", note: "h23 renders midnight as 00:00; missing values are blank"}
 		"text-formats": number:            {renders: "the number in the reader's own digits and grouping (\"1.234,5\" to a Brazilian)", note: "the column's ASCII spelling is nobody's"}
 
@@ -474,7 +488,7 @@ _presenterPolicy: _ @embed(file="presenter-security-policy.txt", type=text)
 		modules: [...#Path]
 		modules: [
 			"shell.js", "cortex-navigation.js", "row-attachments.js", "machine-engine.js", "observe-actor.js", "invoked-actors.js", "chrome.js", "screen.js", "fragment.js", "data-sync.js", "validate.js", "render.js",
-			"release-plan.js", "early-gestures.js", "early-replay.js", "nav-feedback.js", "preloads.js", "link-prefetch.js", "passkey-signals.js", "signin.js", "consent.js", "conversions.js", "markup.js", "script-url.js", "deferred-boot.js",
+			"release-plan.js", "early-gestures.js", "early-replay.js", "nav-feedback.js", "preloads.js", "link-prefetch.js", "passkey-signals.js", "signin.js", "consent.js", "attribution.js", "events.js", "conversions.js", "markup.js", "script-url.js", "deferred-boot.js",
 			"host-dom.js", "hatch.js", "hatch-worker.js", "hatch-presenter.js", "presenter-realm.js", "presenter.js",
 			"storybook.js", "jessie.js", "statechart.js", "kinetic.js", "kinetic-milestones.js", "kinetic-session.js", "kinetic-sound.js", "kinetic-mount.js", "rtc-channel.js", "prng.js",
 			"vendor/mecha-client.js", "vendor/xstate.js", "vendor/js-yaml.js", "vendor/ses.umd.min.js", "vendor/morphlex.js",

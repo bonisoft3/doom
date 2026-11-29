@@ -48,7 +48,7 @@ import (
 
 #Toolchain: {
 	...
-	tools:     {"github:bonisoft3/bayt": "0.73.4", ...}
+	tools:     {"github:bonisoft3/bayt": "0.74.0", ...}
 	hostTools: {"github:F1bonacc1/process-compose": "v1.122.0", ...}
 	say: say: {
 		...
@@ -81,6 +81,14 @@ import (
 		generateCmd: string
 		testCmd:     string
 		targets:     *[] | [...string]
+		hatchDirs:   *[] | [...string]
+		// What the program refuses to every release (#conversionPlan), which
+		// the appliance, built for a release alone, refuses at its build.
+		releaseRefusals: *[] | [...string]
+		// What a launch or integrate on the host sets where its environment
+		// does not, as compose's defaults do in containers: the local stack's
+		// fixtures, which process-compose's file, the appliance's too, never holds.
+		localEnv: *{} | {[string]: string}
 	}
 	// The runtime, as the cluster states it: one bayt target per service,
 	// with bare names, lowered into this project by mecha's own #Runtime.
@@ -113,6 +121,11 @@ import (
 
 	_sayt:     "(^mise where github:bonisoft3/sayt | str trim)"
 	_prontoNu: "(run-mise where github:bonisoft3/pronto | str trim)"
+
+	// A line of its own where there is anything to load, in base64 so no
+	// character of a value meets the quoting it is carried in.
+	_loadLocalEnv: [if len(B.meta.localEnv) > 0 {"\nload-env ('\(base64.Encode(null, json.Marshal(B.meta.localEnv)))' | decode base64 | decode utf-8 | from json | items {|k, v| {k: $k, v: ($env | get -o $k | default $v)} } | reduce -f {} {|it, acc| $acc | insert $it.k $it.v })"}, ""][0]
+
 	_actions: {for verb in ["generate", "build", "lint", "test", "launch", "integrate"] {
 		(verb): [if verb == "lint" {
 			"^nu -I \(B._sayt) -c 'use task-leaf.nu; with-env {PRONTO_PROTO_BASELINE: (open --raw .pronto/proto-baseline.json)} { task-leaf lint }'"
@@ -147,6 +160,11 @@ import (
 		// for a check that grades or seeds what the app stores. Only a cluster
 		// with a database publishes them.
 		database: *false | true
+		// The cluster's lake (meta.events), as a reader attaches it: the
+		// catalog as the database's own role at LAKE_CATALOG, the writer's
+		// data, read-only, at LAKE_DATA, where the catalog names its files,
+		// and the writer's DuckDB extensions at LAKE_EXTENSIONS.
+		lake: *false | true
 		// What the commands read beyond tests/**, which every check carries.
 		srcs: *[] | [...string]
 		// The loop's rule: the check's bkid runner (omnishell.#BkidCheck).
@@ -272,7 +290,7 @@ import (
 		  } catch { }
 		  try { rm -rf $w } catch { }
 		}
-		load-env { MISE_ENV: "host" }
+		load-env { MISE_ENV: "host" }\(B._loadLocalEnv)
 		let pc_bin = (^mise which process-compose | str trim)
 		let arguments = (if (($env.SAYT_TASK_ARGS? | default "") != "") { $env.SAYT_TASK_ARGS | from json } else { [] })
 		if ("--watch" in $arguments) or ("-w" in $arguments) { error make {msg: "Native watch is disabled; use sayt launch --watch for Docker"} }
@@ -375,7 +393,7 @@ import (
 		}
 		"""
 	_localIntegrateDo: """
-		\(B._installBrowser)
+		\(B._installBrowser)\(B._loadLocalEnv)
 		let base_tmp = (if (($env.RUNNER_TEMP? | default "") != "") { $env.RUNNER_TEMP } else { $nu.temp-dir })
 		let work = ($base_tmp | path join $"bayt-host-\(B.meta.app)-($nu.pid)-(random int 100000..999999)")
 		let wbin = ($work | path join "bin")
@@ -469,7 +487,7 @@ import (
 
 		// An image mecha has not published yet builds in the monorepo alone:
 		// elsewhere a build that needs it pulls a reference that names why.
-		for s in mecha.#Images if mecha.published[s] == _|_ {
+		for s in list.Concat([mecha.#Images, [if B.cluster.state.events != _|_ for e in mecha.#EventsImages {e}]]) if mecha.published[s] == _|_ {
 			"libraries_mecha-\(s)-image": "${MONOREPO_COMPOSE_MODE:-docker-image://unpublished.invalid/mecha-publishes-no-\(s)-image-yet}${MONOREPO_COMPOSE_MODE:+:libraries_mecha-\(s)-image}"
 		}
 	}
@@ -511,6 +529,7 @@ import (
 	_imageViews: list.Concat([
 		[for s in mecha.#Images {"libraries_mecha-\(s)-image_bayt"}],
 		[for s in mecha.#Sourced {"libraries_mecha-\(s)-image_srcs"}],
+		[if B.cluster.state.events != _|_ for s in mecha.#EventsImages for v in ["bayt", "srcs"] {"libraries_mecha-\(s)-image_\(v)"}],
 		[for v in ["srcs", "bayt"] {"\(_omnishell)_\(v)"}],
 		["workspaceroot-pronto-sources_bayt"],
 	])
@@ -626,11 +645,11 @@ import (
 		}}
 		// A verb that reads omnishell's tree (OMNISHELL_DIR, else `mise
 		// where`) — build's served tree, launch's and integrate's live tree,
-		// release@pages's interpreter and release@cloudflare's fragment
-		// (bundle/bundle.ts, bundle/edge.ts) — runs this first at each such
-		// platform. sayt keeps a rule without a platform at the verb's default
-		// platform alone, and a platform's own rules alone under
-		// `verb@platform`; it runs rules in ascending priority, and the
+		// release@pages's interpreter, release@cloudflare's fragment
+		// (bundle/bundle.ts, bundle/edge.ts) and release@k8s's baked door —
+		// runs this first at each such platform. sayt keeps a rule without a
+		// platform at the verb's default platform alone, and a platform's own
+		// rules alone under `verb@platform`; it runs rules in ascending priority, and the
 		// builtin (0) and every platform rule stop. omnishell's data-plane
 		// bundle is a build product (omnishell's bayt `bundle`): in the
 		// monorepo, where the switch is set, the verb builds it from the
@@ -643,7 +662,7 @@ import (
 			build:     {default: true, platforms: [for p in B.meta.native if p == "android" || p == "ios" {p}]}
 			launch:    {default: true, platforms: ["host", "compose", "cloudflare"]}
 			integrate: {default: true, platforms: ["host"]}
-			release:   {default: false, platforms: [for t in B.meta.targets if t == "pages" || t == "cloudflare" {t}]}
+			release:   {default: false, platforms: [for t in B.meta.targets if t == "pages" || t == "cloudflare" || t == "k8s" {t}]}
 		}
 		_bundleGate: {priority: -2, cmds: [{do: "\(_omnishellBundle); omnishell-bundle"}]}
 		if len(B.meta.native) > 0 {
@@ -671,6 +690,27 @@ import (
 			}
 		}}
 		_omnishellBundle: "use tools.nu [run-mise]; def --wrapped omnishell-bundle [...args] { let omnishell = (if ($env.OMNISHELL_DIR? | default '') != '' { $env.OMNISHELL_DIR } else { (run-mise where github:bonisoft3/omnishell | str trim) }); if (run-mise env --json | from json | get -o MONOREPO_COMPOSE_MODE | default '') != '' { run-mise tool-stub ((run-mise where github:bonisoft3/sayt | str trim) | path join task.toml) -t ($omnishell | path join .bayt Taskfile.yml) bayt:bundle } else if not ($omnishell | path join interpreter vendor mecha-client.js | path exists) { error make {msg: $\"($omnishell) carries no interpreter/vendor/mecha-client.js, the terminal's data-plane bundle an omnishell release ships\"} } }"
+		if len(B.meta.hatchDirs) > 0 {
+			_hatchBuildCmd: strings.Join([for d in B.meta.hatchDirs {
+				"if ('\(d)/build.ts' | path exists) { run-mise exec -- deno run -A '\(d)/build.ts' }"
+			}], "; ")
+			_hatchGate: {priority: -1, cmds: [{do: "use tools.nu [run-mise]; \(_hatchBuildCmd)"}]}
+			_hatchGates: {
+				generate:  {default: true, platforms: []}
+				build:     {default: true, platforms: []}
+				lint:      {default: true, platforms: []}
+				test:      {default: true, platforms: []}
+				launch:    {default: true, platforms: ["host", "compose", "cloudflare"]}
+				integrate: {default: true, platforms: ["host"]}
+				release:   {default: false, platforms: [for t in B.meta.targets if t == "cloudflare" || t == "docker" || t == "k8s" {t}]}
+			}
+			files: "say.yaml": say: {for verb, g in _hatchGates if g.default || len(g.platforms) > 0 {
+				(verb): rulemap: {
+					if g.default {"hatch-build": _hatchGate}
+					for p in g.platforms {"hatch-build-\(p)": _hatchGate & {platform: p}}
+				}
+			}}
+		}
 		// The app is its repository's root, in its mirror and in the monorepo
 		// alike: the files it commits are its mirror's. Its images take the
 		// monorepo's layout where the switch is on.
@@ -959,6 +999,9 @@ import (
 				// on both paths, the host's process-compose and the image's
 				// compose: a check that runs code of a platform tree finds the
 				// tree with `mise where` (pronto's #Platform).
+				if c.lake if B.cluster.state.events == _|_ {
+					"check-\(name)": error("check \(name) reads the lake, which only an app that declares meta.events keeps")
+				}
 				"check-\(name)": {
 					// The plane is an image-only dep, as visual lint's is.
 					deps: [base, ":launch:outs"]
@@ -966,7 +1009,9 @@ import (
 					"process-compose": activate: "mise x --"
 					entrypoint: {
 						shell: "nu"
-						do:    strings.Replace(strings.Join(c.cmds, "; "), "--unsafely-ignore-certificate-errors=caddy", "--unsafely-ignore-certificate-errors=caddy,localhost,127.0.0.1", -1)
+						// The host writer's data directory (mecha's lake target).
+						let lakeData = [if c.lake {"$env.LAKE_DATA = (($env.BAYT_LOCAL_WORK_DIR? | default $nu.temp-dir) | path join 'lake-data'); $env.LAKE_EXTENSIONS = (($env.BAYT_LOCAL_WORK_DIR? | default $nu.temp-dir) | path join 'lake-extensions'); "}, ""][0]
+						do: lakeData + strings.Replace(strings.Join(c.cmds, "; "), "--unsafely-ignore-certificate-errors=caddy", "--unsafely-ignore-certificate-errors=caddy,localhost,127.0.0.1", -1)
 						env: {
 							APP_URL: {peer: "caddy", port: "door", host: "localhost", prefix: "https://"}
 							DOOR:    {peer: "caddy", port: "http", prefix: "http://"}
@@ -978,6 +1023,9 @@ import (
 							if c.database {
 								DATABASE_URL:     ["postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@", {peer: "database", port: "pg"}, "/${POSTGRES_DB:-\(B.meta.app)}"]
 								PGRST_JWT_SECRET: B.cluster.surface.jwtSecret
+							}
+							if c.lake {
+								LAKE_CATALOG: ["postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@", {peer: "database", port: "pg"}, "/lake"]
 							}
 						}
 						after: {
@@ -1009,7 +1057,15 @@ import (
 								DATABASE_URL:     B.cluster.surface.databaseUrl
 								PGRST_JWT_SECRET: B.cluster.surface.jwtSecret
 							}
+							if c.lake {
+								LAKE_CATALOG:    "postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@database:5432/lake"
+								LAKE_DATA:       "/lake/data"
+								// The writer's installed extensions, which the reader
+								// loads and never fetches.
+								LAKE_EXTENSIONS: mecha.#LakeExtensions
+							}
 						}
+						if c.lake {volumes_from: ["\(B.meta.app)-lake:ro"]}
 						depends_on: "\(B.meta.app)-launch": condition: "service_healthy"
 						// `$$` so compose leaves a variable to the container's shell.
 						command: ["mise", "x", "--", "nu", "-c", strings.Join([for x in c.cmds {strings.Replace(x, "$", "$$", -1)}], "; ")]
@@ -1086,6 +1142,8 @@ import (
 				// long as the appliance does, so nothing wakes it.
 				let _wakes = len(B.cluster.state.schedules) > 0 || len(B.cluster.state.timers) > 0
 				let _timers = len(B.cluster.state.timers) > 0
+				// Vector and the lake writer, each on its image's own binary.
+				let _events = B.cluster.state.events != _|_
 				let _blobs = B.cluster.capabilities.blobs
 
 				// What an effect declares it reads, which compose refuses to start
@@ -1183,6 +1241,24 @@ import (
 							}
 						}
 
+						if _events {
+							lake: {
+								// Its data directory is made at start, as redis's is: without a
+								// volume mounted there, the image holds none.
+								command:     (_command & {literal: true, args: ["sh", "-c", "mkdir -p /var/lib/lake && exec lake-deno run --frozen --allow-ffi --allow-read --allow-write --allow-net --allow-env --allow-sys main.ts"]}).out
+								working_dir: "/lake-app"
+								environment: ["LAKE_CATALOG=postgresql://lake@database:\(mecha.#AppliancePort.database)/lake", "PGPASSWORD=${LAKE_PASSWORD:-\(mecha.#DevLakePassword)}", "LAKE_DATA=/var/lib/lake", "DENO_DIR=/lake-deno-dir"]
+								// Its health reads the catalog, queued behind maintenance.
+								readiness_probe: {period_seconds: 5, timeout_seconds: 30, failure_threshold: 120, exec: command: "httpcheck http://127.0.0.1:\(mecha.#LakePort)/health"}
+								availability: {restart: "on_failure", exit_on_end: true}
+							}
+							vector: {
+								command:         (_command & {args: ["vector", "--config", "/etc/vector/vector.yaml"]}).out
+								readiness_probe: _ready & {exec: command: "portcheck --port \(mecha.#EventsPort)"}
+								availability:    {restart: "on_failure", exit_on_end: true}
+							}
+						}
+
 						// The timers' check from the script the image carries, its
 						// connection the base process's.
 						if _timers {
@@ -1245,7 +1321,9 @@ import (
 						// base env entries whose value contains `=` (such as COMPUTATIONS) when
 						// merging a process across `-f` files, so the epilogue sets
 						// `compute.availability.exit_on_end` directly in process-compose.yaml.
-						for n, t in B.cluster.surface.targets if t.compose != _|_ if t.compose.restart != _|_ if t.compose.restart == "on-failure" && n != "compute" {
+						// Skip a container-only (`host: false`) target too: the base file
+						// has no process for it, and one named here alone has no command.
+						for n, t in B.cluster.surface.targets if t.compose != _|_ if t.compose.restart != _|_ if t.compose.restart == "on-failure" && n != "compute" if t.entrypoint == _|_ || (t.entrypoint.host & false) == _|_ {
 							(n): availability: exit_on_end: true
 						}
 					}
@@ -1266,7 +1344,7 @@ import (
 				// The door's port, which the one starting the appliance may move, is
 				// no port a bridge's process of it listens on.
 				let _portCheck = strings.Join([for c, a in _containers {"'if [ \"$PORT\" = \(a.port) ]; then echo \"appliance: PORT \(a.port) is where the bridge process \(c) listens; set another\" >&2; exit 1; fi' "}], "")
-				let _hosts = strings.Join(list.Concat([["crud", "database", "auth"], if _effects {["airlock-mesh", "airlock"]}, if _wakes {["ticker"]}, if _risingwave {["risingwave"]}, [for c, _ in _containers {c}]]), " ")
+				let _hosts = strings.Join(list.Concat([["crud", "database", "auth"], if _effects {["airlock-mesh", "airlock"]}, if _wakes {["ticker"]}, if _events {["lake", "vector"]}, if _risingwave {["risingwave"]}, [for c, _ in _containers {c}]]), " ")
 				"release-docker": {
 					activate: ""
 					deps: list.Concat([
@@ -1280,6 +1358,7 @@ import (
 						if _capture {[":mesh-events:outs", ":conduit:outs"]},
 						if _streams {[":transform:outs"]},
 						if _wakes {[":ticker:outs"]},
+						if _events {[":lake:outs", ":vector:outs"]},
 						if _timers {[":timer-check:outs"]},
 						if _compute {[":compute:outs"]},
 						if _risingwave {[":risingwave:outs"]},
@@ -1403,6 +1482,15 @@ import (
 								]},
 								[for f in _computed {srcs: [f], dst: f}],
 							])},
+							// The lake writer, with its own Deno, cache and installed
+							// extensions, and Vector with the config its image holds.
+							if _events {[
+								{from: {ref: ":lake"}, srcs: ["/usr/bin/deno"], dst: "/usr/local/bin/lake-deno"},
+								{from: {ref: ":lake"}, srcs: ["/deno-dir"], dst: "/lake-deno-dir"},
+								{from: {ref: ":lake"}, srcs: ["/app"], dst: "/lake-app"},
+								{from: {ref: ":vector"}, srcs: ["/usr/bin/vector"], dst: "/usr/local/bin/vector"},
+								{from: {ref: ":vector"}, srcs: ["/etc/vector/vector.yaml"], dst: "/etc/vector/vector.yaml"},
+							]},
 							// The ticker, with its own Deno and cache.
 							if _wakes {[
 								{from: {ref: ":ticker"}, srcs: ["/usr/bin/deno"], dst: "/usr/local/bin/ticker-deno"},
@@ -1412,6 +1500,7 @@ import (
 							[for c, a in _containers for f in a.srcs {from: {ref: ":\(c)-appliance"}, srcs: [f], dst: f}],
 						])
 						preamble: list.Concat([
+							[for r in B.meta.releaseRefusals {"RUN echo '\(strings.Replace(r, "'", "'\\''", -1))' >&2 && exit 1"}],
 							// The AI gateway is no process of the appliance yet, so an
 							// effect answered through it would never run.
 							if _ai {[
@@ -1469,6 +1558,10 @@ import (
 							if B.cluster.capabilities.auth {[
 								"ENV DENO_DIR=/deno-dir",
 							]},
+							if _events {[
+								"ENV LAKE_HTTP_PORT=\(mecha.#LakePort)",
+								"ENV VECTOR_HTTP_PORT=\(mecha.#EventsPort)",
+							]},
 						])
 						epilogue: [
 							// The temporary server starts with the server's options.
@@ -1524,6 +1617,7 @@ import (
 							[if _effects {"airlock"}],
 							[if _capture {"conduit"}],
 							[if _streams {"transform"}],
+							[if _events {"vector"}],
 							[if _risingwave {"risingwave"}],
 							[if _compute {"compute"}],
 							if _wakes {["ticker", "clock"]},
