@@ -58,7 +58,13 @@ runs:
             export SAYT_VERSION="$INPUT_VERSION"
           fi
           cd "$WRAPPER_PATH"
-          if [ -x ./saytw ]; then
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            if [ -f ./saytw.ps1 ]; then
+              pwsh -NoLogo -NoProfile -NonInteractive -File ./saytw.ps1 --help
+            else
+              pwsh -NoLogo -NoProfile -NonInteractive -Command "irm https://raw.githubusercontent.com/bonisoft3/sayt/refs/heads/main/install | iex"
+            fi
+          elif [ -x ./saytw ]; then
             ./saytw --help
           else
             curl -fsSL https://raw.githubusercontent.com/bonisoft3/sayt/refs/heads/main/install | sh -s -- --help
