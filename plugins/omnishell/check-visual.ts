@@ -16,7 +16,7 @@
 // advisory design findings at major/minor — tap targets below the AAA size,
 // focus-order nits — and a gate that fails on advice is muted within a week,
 // taking the criticals with it.
-import { parse as parseYaml } from "jsr:@std/yaml@1.0.5"
+import { parse as parseYaml } from "jsr:@std/yaml@1.3.0"
 
 import { optionalSegment } from "./interpreter/fragment.js"
 import { checkInteractiveOverlap } from "./src/lint/playwright/checks/interactive-overlap.ts"
@@ -106,7 +106,12 @@ export function parseViewports(spec?: string): Viewport[] {
 
 // Cap live pages across the browser; multiplying this by viewport count
 // makes readiness deadlines depend on how many viewport sizes were requested.
-const LANES = 4
+export function visualLanes(value: string | undefined): number {
+  if (value === undefined) return 4
+  const lanes = Number(value)
+  if (!Number.isSafeInteger(lanes) || lanes < 1) throw new Error(`VISUAL_LANES must be a positive integer, got ${value}`)
+  return lanes
+}
 
 // A screen is ready to measure when it stops changing. This long without a
 // mutation, a moved box or a loading image means it has; past the cap it is
@@ -806,9 +811,10 @@ export async function motion(
 }
 
 async function main(appDir: string, viewports: Viewport[] = DEFAULT_VIEWPORTS): Promise<number> {
+  const lanes = visualLanes(Deno.env.get("VISUAL_LANES"))
   // Lazily, because playwright touches the environment at module scope and
   // --self-test must stay runnable with no permissions.
-  const { chromium } = await import("npm:playwright@1.61.1")
+  const { chromium } = await import("npm:playwright@1.65.1")
   const base = await baseUrl(appDir)
   const shell = shellDoc(await Deno.readTextFile(`${appDir}/shell/shell.yaml`))
   const routes = routesFrom(shell)
@@ -1257,7 +1263,7 @@ async function main(appDir: string, viewports: Viewport[] = DEFAULT_VIEWPORTS): 
             await lintRoute(context, viewport, job.route, job.out)
           }
         }
-        await Promise.all(Array.from({ length: Math.min(LANES, jobs.length) }, lane))
+        await Promise.all(Array.from({ length: Math.min(lanes, jobs.length) }, lane))
       } catch (err) {
         failure.push({
           severity: "critical",

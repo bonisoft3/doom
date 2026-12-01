@@ -79,7 +79,11 @@ Pronto has no money type. An app assembles money from the primitives the
 way it prefers: a `decimal` of the precision and scale its amounts need, or
 an integer of minor units, with a currency column beside it. The rules a
 currency brings, a scale no finer than its minor units and sums only within
-one currency, are the app's to check. Some fields carry physical labels (`text`,
+one currency, are the app's to check. Display formatting with currency symbols
+or fixed fraction digits (such as preserving trailing zeros on a decimal like
+`143,072.70`) belongs in an app renderer under `shell/renderers/` granted
+`Intl` via `surface.endowments` and bound with `data-text-format`, never in a
+handler. Some fields carry physical labels (`text`,
 `int`, `bigint`, `timestamptz`, `tsvector`), which `#typeAlias` maps to their
 types; `tsvector` is an index, not a value anyone states
 ([pending](../PENDING.md#types-and-identity)). A generated column searches
@@ -241,8 +245,8 @@ validations alone ([the lattice](lattice.md#the-validation-ladder)):
 
 | statement | forbids | kept by |
 |---|---|---|
-| `cel` on a field | values a field may not take | a SQL `CHECK` at the cluster rungs and a CUE constraint on seed rows, both rendered from `.pronto/cel.json`; nothing at `tab` or `device` |
-| `invariant` on an entity | rows that may not exist | a SQL `CHECK` at the cluster rungs; nothing at `tab` or `device` |
+| `cel` on a field | values a field may not take | a SQL `CHECK` at the cluster rungs and a CUE constraint on seed rows, both rendered from `.pronto/cel.json`; nothing at `tab` or `device`. Generate holds the rule to its [examples](#examples) |
+| `invariant` on an entity | rows that may not exist | a SQL `CHECK` at the cluster rungs; nothing at `tab` or `device`. Generate holds the rule to its [examples](#examples) |
 | `unique`, `uniques` | rows that may not coexist | a unique index at the cluster rungs, and `reconcile()` when a browser collection loads |
 | a validation | rows inconsistent with those they reference | the store at every rung, and a plv8 trigger at the cluster rungs ([Jessie in the database](decisions/2026-11-05-database-jessie.md#validations)) |
 | a machine | transitions a field may not make | the terminal, for a `tab` or `device` row only ([machines](../../omnishell/docs/machines.md#the-chart)) |
@@ -256,6 +260,47 @@ into `.pronto/cel.json`, and every rendering reads that file.
 
 Every field is a column, and `json` is the way out when a value has no fields
 worth naming.
+
+### Examples
+
+A keeper proves a rule is kept, not that it is the right rule. A field's
+`cel` and an entity's `invariant` carry `admits` and `refuses` beside them:
+values (rows, for an invariant) the rule must admit and refuse. Generate
+evaluates each against `.pronto/cel.json` with the parser's own evaluator
+(`cel-cases.ts`) and fails on any it contradicts, and on a set that pins
+nothing:
+
+- each conjunct of a top-level `&&` is broken alone by some refused example;
+- each comparison over an integer, a length (`size()`, `trim().size()`) or two
+  integer columns has an admitted example on its edge and a refused one just
+  past it: `this >= 0` admits `0` and refuses `-1`, `this.size() > 0` admits
+  `"a"` and refuses `""`, `this.last >= this.first` admits a row with them
+  equal.
+
+```cue
+{name: "flags", type: "int32", cel: "this >= 0 && this <= 81", admits: [0, 81], refuses: [-1, 82]}
+invariant: {cel: "(this.mode == 'focus' && this.left <= 1500) || (this.mode == 'break' && this.left <= 300)",
+	admits: [{mode: "focus", left: 1500}, {mode: "break", left: 300}],
+	refuses: [{mode: "break", left: 301}, {mode: "focus", left: 1501}]}
+```
+
+**A rule cannot be its own oracle.** Cases derived from the rule on every run
+follow it through any edit: `>=` weakened to `>` derives cases the weakened
+rule passes, and so does `&&` turned `||`. So cases are derived once, by mint,
+with the identity of what states the rule: beside a field it stamps an ordinal
+on and beside the invariant of an entity it stamps an id on, the edges above,
+written as CUE (`strings.Repeat` for a long string). From then on they are the
+author's, like the rule, and change only with it; an edit that moves a
+boundary fails generate until both say the same thing.
+
+Mint derives nothing where the edge is not mechanical: a comparison under a
+`||` or a call, over a type with no next value (`double`, `timestamp`), beside
+a conjunct the case does not meet (`matches()`), or an invariant whose
+comparisons share a column. A rule with no comparison (`in`, `==`, `matches()`)
+has no edge to miss. For the rest the author writes the examples: the rows at
+the edges the brief names, and one past each. A `json` column's shape rule
+derives none. What the examples do not reach is
+[pending](../PENDING.md#types-and-identity).
 
 What the statements do not yet cover, a keeper for every statement and the
 shape fingerprint among them, is [pending](../PENDING.md#types-and-identity).

@@ -386,7 +386,13 @@ deno run --allow-read --allow-write --allow-run plugins/pronto/identity.ts mint 
 ```
 
 stamps every entity and field that has none and grows `.pronto/identity.json`;
-`identity.ts check` runs at lint and refuses a program that lost one. To drop a
+`identity.ts check` runs at lint and refuses a program that lost one. With the
+ordinal, generate writes a new field's boundary cases after its `cel`, and
+with the id a new entity's after its `invariant` (`admits: [0], refuses:
+[-1]`; `identity.ts mint` run alone writes none); they are yours from then
+on, and generate fails when the rule and they disagree. Where none derive,
+state them
+([examples](docs/types-and-identity.md#examples)). To drop a
 field, set `retired: true` and leave it in place; to change a field's type or
 name, retire it and add a new one
 ([what pronto admits](docs/schema-change-admission.md#what-pronto-admits)).
@@ -424,9 +430,10 @@ catalogues, `messages/<tag>.json`, are embedded in the app and handed in
 ([catalogues](docs/localization.md#catalogues)). Markup names a message as
 `{msg.key}`, or `{msg[column]}` where a row stores the key, as text content or
 an attribute value, never CSS `content`; an element's `data-msg-plural` or
-`data-msg-select` picks an arm of a message that is a map. Dates, numbers and
-money are the terminal's value formats
-([where locale-dependent code runs](docs/localization.md#where-locale-dependent-code-runs)).
+`data-msg-select` picks an arm of a message that is a map. Dates, times, numbers
+and languages are the terminal's value formats
+([where locale-dependent code runs](docs/localization.md#where-locale-dependent-code-runs));
+currency and fixed-decimal display use an app renderer granted `Intl` via `surface.endowments`.
 
 A screen opts into a localized address with `slug: "<key>"`, localizes its nav
 word with `label: "<key>"`, and, on a route with no `:param` over no rows the

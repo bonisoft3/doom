@@ -61,7 +61,7 @@ const bridged = (bridge: string) =>
   `_cluster: surface: targets: transport: {activate: "", dockerfile: {from: name: "alpine:3.22"}, compose: {}}\n`;
 
 // The appliance's own processes, as process-compose reads the overlay.
-function overlayOf(rd: Target): { processes: Record<string, { command: string; availability?: { restart?: string }; environment?: string[] }> } {
+function overlayOf(rd: Target): { processes: Record<string, { command: string; availability?: { restart?: string }; environment?: string[]; shutdown?: {signal: number; timeout_seconds: number}; readiness_probe?: {failure_threshold: number; exec?: {command: string}} }> } {
   const heredoc = rd.dockerfile.preamble.find((l) => l.includes("/.bayt/process-compose.appliance.yaml"))!;
   return parse(heredoc.split("\n").slice(1, -1).join("\n")) as never;
 }
@@ -78,8 +78,13 @@ Deno.test("the appliance runs the patched Electric with storage on the database 
   assert(rd.dockerfile.copy.some((c) => c.from?.ref === ":electric" && c.srcs[0] === "/app/" && c.dst === "/electric-app/"));
   const electric = overlayOf(rd).processes.electric;
   assertStringIncludes(electric.command, "/electric-app/bin/entrypoint");
-  assertStringIncludes(electric.command, "ELECTRIC_STORAGE_DIR=${PGDATA:-/var/lib/pgsql/data}/electric");
-  assertStringIncludes(electric.command, "DATABASE_URL=postgresql://electric:");
+  // Cold Electric boot on the production appliance exceeds the host probe's 60 attempts.
+  assertEquals(electric.readiness_probe?.failure_threshold, 120);
+  assertEquals(electric.readiness_probe?.exec?.command, "httpcheck http://127.0.0.1:3002/v1/health");
+  assertStringIncludes(electric.command, "PRONTO_ELECTRIC_STORAGE_DIR");
+  assertStringIncludes(electric.command, "PRONTO_ELECTRIC_DB_URL");
+  assertStringIncludes(electric.command, "DATABASE_URL=$$edb");
+  assertStringIncludes(electric.command, "ELECTRIC_STORAGE_DIR=$$edir");
   assertStringIncludes(electric.command, "ELECTRIC_SECRET=${ELECTRIC_SECRET:-dev-electric-secret}");
   assertStringIncludes(electric.command, "ELECTRIC_MANUAL_TABLE_PUBLISHING=true");
   assertStringIncludes(electric.command, "LD_LIBRARY_PATH=/electric-libs");
@@ -88,7 +93,8 @@ Deno.test("the appliance runs the patched Electric with storage on the database 
   assertStringIncludes(electric.command, "pg_drop_replication_slot");
   assert(rd.dockerfile.copy.some((c) => c.from?.ref === ":electric" && c.srcs[0] === "/lib/*-linux-gnu/libtinfo.so.6*" && c.dst === "/electric-libs/"));
   assert(rd.dockerfile.cmd.includes("electric"));
-  assertStringIncludes(rd.dockerfile.preamble.join("\n"), "ENV PRONTO_UPSTREAM_ELECTRIC=127.0.0.1:3002");
+  assertStringIncludes(rd.dockerfile.preamble.join("\n"), "ENV PRONTO_UPSTREAM_ELECTRIC=h2c://127.0.0.1:3002");
+  assert(overlayOf(rd).processes.caddy.environment?.includes("PRONTO_UPSTREAM_ELECTRIC=h2c://127.0.0.1:3002"));
   assert(!rd.dockerfile.epilogue.join("\n").includes("electric-handle stub"));
 });
 
@@ -103,7 +109,7 @@ Deno.test("release-docker runs a program's effects: the airlock, its daprd and t
   }
   const overlay = rd.dockerfile.preamble.find((l) => l.includes("/.bayt/process-compose.appliance.yaml"));
   assert(overlay, "the airlock's processes are not written into the appliance");
-  for (const s of ["airlock-upgrade:", "airlock-mesh:", "airlock:", "main.ts", "DATABASE_URL=postgres://", "process_completed_successfully"]) assertStringIncludes(overlay, s);
+  for (const s of ["airlock-upgrade:", "airlock-mesh:", "airlock:", "main.ts", "DATABASE_URL=${PRONTO_ADMIN_DB_URL}", "PRONTO_AIRLOCK_ALLOW_NET", "process_completed_successfully"]) assertStringIncludes(overlay, s);
   assert(!overlay.includes("AIRLOCK_TARGET"), "a program without bridges names no airlock target");
   assertEquals(rd.dockerfile.cmd.slice(0, 6), ["/usr/local/bin/process-compose", "up", "-f", "/.bayt/process-compose.yaml", "-f", "/.bayt/process-compose.appliance.yaml"]);
   assertEquals(rd.dockerfile.cmd.at(-1), "airlock");
@@ -182,7 +188,9 @@ Deno.test("a program without effects releases the appliance it did before", asyn
   const code = paymentProgram({ machine: "pending: type: \"final\"" }).replace("targets: []", 'targets: ["docker"]').replace(/effects: charge: \{[\s\S]*?\n    \}\n/, "");
   const rd = await releaseDocker(code);
   assert(overlayOf(rd).processes.electric);
-  assertEquals(rd.dockerfile.cmd, ["/usr/local/bin/process-compose", "up", "-f", "/.bayt/process-compose.yaml", "-f", "/.bayt/process-compose.appliance.yaml", "-t=false", "--no-server", "caddy", "electric"]);
+  // A served app's auth plane runs without capabilities.auth: its reader
+  // syncs with the guest the auth service mints.
+  assertEquals(rd.dockerfile.cmd, ["/usr/local/bin/process-compose", "up", "-f", "/.bayt/process-compose.yaml", "-f", "/.bayt/process-compose.appliance.yaml", "-t=false", "--no-server", "caddy", "electric", "auth"]);
   // The names each go in, or the entrypoint dies naming the one it could not
   // add: one swallowed write once left the airlock dialing nothing.
   const epilogue = rd.dockerfile.epilogue.join("\n");
@@ -304,6 +312,7 @@ Deno.test("release-docker runs a program's computations on RisingWave", async ()
   // COMPUTATIONS) when merging a process across `-f` files.
   assertEquals(overlay.compute, undefined);
   assertStringIncludes(overlay.risingwave.command, "/usr/local/bin/appliance-risingwave.sh");
+  assert(rd.dockerfile.preamble.some((line) => line.includes("clean_all_foreground_jobs_on_recovery = false")), "appliance recovery must preserve recoverable foreground backfills");
   assert(!overlay.risingwave.command.includes("$"), "process-compose command must not rely on variable expansion");
   assert(
     rd.dockerfile.preamble.some((l) => l.includes("/usr/local/bin/appliance-risingwave.sh") && l.includes("/risingwave/bin/risingwave standalone")),
@@ -402,7 +411,7 @@ Deno.test("release-docker applies a program's forward migrations before what rea
   const rd = await releaseDocker(code);
   assert(rd.deps.includes(":migrate:outs"), `the migrate image is no dependency: ${rd.deps}`);
   const copied = rd.dockerfile.copy.map((c) => `${c.from?.ref ?? ""}${c.srcs.join(",")}>${c.dst}`);
-  for (const c of [":migrate/pgroll>/pgroll", ":migrate/migrate.sh>/migrate.sh", ":migrate/usr/local/bin/pgroll>/usr/local/bin/pgroll"]) {
+  for (const c of [":migrate/pgroll>/pgroll", ":migrate/migrate.sh>/migrate.sh", ":migrate/pgroll-history.sql>/pgroll-history.sql", ":migrate/usr/local/bin/pgroll>/usr/local/bin/pgroll"]) {
     assert(copied.includes(c), `${c} not copied: ${copied.join(" ")}`);
   }
 });
@@ -412,50 +421,30 @@ Deno.test("a program without forward migrations copies no migrate image", async 
   assert(!rd.deps.some((d) => d.startsWith(":migrate")), `${rd.deps}`);
 });
 
-// The appliance drops the renderer's handler. Cut at the
-// first line that closed any block, both left golaberto's Caddyfile unbalanced:
-// "unrecognized directive: :8080".
-Deno.test("the appliance's Caddyfile edits keep its blocks balanced, and the image validates it", async () => {
-  const rd = await releaseDocker(paymentProgram().replace("targets: []", 'targets: ["docker"]'));
-  const edits = rd.dockerfile.epilogue.filter((l) => l.includes("/etc/caddy/Caddyfile") && l.startsWith("RUN awk"));
-  assertEquals(edits.length, 1, edits.join("\n"));
-  assertStringIncludes(rd.dockerfile.epilogue.join("\n"), "RUN ELECTRIC_SECRET=validation-only caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile");
-  const dir = await Deno.makeTempDir();
-  const nested = [
-    "(app) {",
-    "  route {",
-    "    handle /electric/* {",
-    "      reverse_proxy {$UP:electric:3000} {",
-    "        header_up X-A b",
-    "      }",
-    "    }",
-    "    handle @rendered {",
-    "      reverse_proxy {$R:render:8090} {",
-    "        import bounded-render",
-    "      }",
-    "    }",
-    "    handle {",
-    "      file_server",
-    "    }",
-    "  }",
-    "}",
-    ":{$PORT:8080} {",
-    "  import app",
-    "}",
-    "",
-  ].join("\n");
-  await Deno.writeTextFile(`${dir}/Caddyfile`, nested);
-  for (const e of edits) {
-    const sh = e.slice(4).replaceAll("/etc/caddy/Caddyfile", `${dir}/Caddyfile`).replaceAll("/tmp/Caddyfile", `${dir}/Caddyfile.tmp`).replaceAll("/etc/caddy/", `${dir}/`);
-    const r = await new Deno.Command("sh", { args: ["-c", sh] }).output();
-    assert(r.success, new TextDecoder().decode(r.stderr));
-  }
-  const out = await Deno.readTextFile(`${dir}/Caddyfile`);
-  const depth = [...out].reduce((d, c) => d + (c === "{" ? 1 : c === "}" ? -1 : 0), 0);
-  assertEquals(depth, 0, out);
-  assert(!out.includes("handle @rendered"), out);
-  assertStringIncludes(out, "reverse_proxy {$UP:electric:3000}");
-  assertStringIncludes(out, "    handle {\n      file_server\n    }\n  }\n}\n:{$PORT:8080} {\n  import app\n}");
+Deno.test("appliances preserve SSR routes and package the renderer only when declared", async () => {
+  const code = paymentProgram().replace("targets: []", 'targets: ["docker"]');
+  const plain = await releaseDocker(code);
+  assert(!plain.deps.includes(":render:outs"));
+  assert(!plain.dockerfile.cmd.includes("render"));
+  const rd = await releaseDocker(code + '\n_cluster: surface: targets: render: {activate: "", dockerfile: {from: name: "fixture"}, compose: {}}\n');
+  assert(rd.deps.includes(":render:outs"));
+  assert(rd.dockerfile.cmd.includes("render"));
+  assert(rd.dockerfile.copy.some((c) => c.from?.ref === ":served-release" && c.dst === "/render/entry.html"));
+  assert(!rd.dockerfile.epilogue.some((l) => l.includes("RUN awk")));
+  assertStringIncludes(rd.dockerfile.epilogue.join("\n"), "caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile");
+  const processes = overlayOf(rd).processes;
+  assert(processes.caddy.environment?.includes("PRONTO_UPSTREAM_RENDER=127.0.0.1:8090"));
+  const render = processes.render;
+  assertStringIncludes(render.command, "render-deno");
+  assertStringIncludes(render.command, "--cached-only");
+  assertStringIncludes(render.command, "--parallel");
+  assertEquals(render.shutdown, {signal: 15, timeout_seconds: 3});
+  assertStringIncludes(render.command, "parallel.ts");
+  assert(!render.environment?.some((value) => value.startsWith("DENO_JOBS=")));
+  assert(!processes["render-1"]);
+  assert(!rd.dockerfile.cmd.includes("render-1"));
+  assert(render.environment?.includes("DOOR=http://127.0.0.1:${PORT:-8080}"));
+  assert(render.environment?.includes("PORT=8090"));
 });
 
 // A restarted appliance starts a temporary server to apply pending steps. Started
@@ -726,4 +715,242 @@ Deno.test("the appliance turns on the providers the program offers, which the de
   const without = await releaseDocker(paymentProgram().replace("targets: []", 'targets: ["docker"]'));
   assertEquals("auth" in overlayOf(without).processes, false);
   assert(!without.dockerfile.epilogue.some((l) => l.includes("processes.auth.environment")));
+});
+
+function extractHeredoc(epilogue: string[], marker: string): string {
+  const line = epilogue.find((l) => l.startsWith("COPY <<") && l.includes(marker))!;
+  assert(line, `missing heredoc for ${marker}`);
+  const lines = line.split("\n");
+  return lines.slice(1, -1).join("\n");
+}
+
+async function extractEntrypoint(epilogue: string[], dir: string, hostsPath: string): Promise<string> {
+  const line = epilogue.find((l) => l.startsWith("RUN ") && l.includes("> /usr/local/bin/appliance-entrypoint.sh"))!;
+  assert(line, "missing appliance-entrypoint.sh line");
+  const script = `${dir}/entrypoint.sh`;
+  const write = line.replace(/^RUN /, "").replace(/ > \/usr\/local\/bin\/appliance-entrypoint\.sh && chmod 755 \/usr\/local\/bin\/appliance-entrypoint\.sh$/, ` > ${script}`);
+  const wrote = await new Deno.Command("sh", { args: ["-c", write] }).output();
+  assert(wrote.success, new TextDecoder().decode(wrote.stderr));
+  await Deno.writeTextFile(script, (await Deno.readTextFile(script)).replaceAll("/etc/hosts", hostsPath));
+  return script;
+}
+
+Deno.test("appliance-entrypoint resolves embedded and external TCP/Unix-socket DB URLs, enforces secrets, and skips database in hosts", async () => {
+  const rd = await releaseDocker(paymentProgram({ effect: 'secrets: ["ACQUIRER_KEY"]' }).replace("targets: []", 'targets: ["docker"]'));
+  const dir = await Deno.makeTempDir();
+  try {
+    const hosts = `${dir}/hosts`;
+    const script = await extractEntrypoint(rd.dockerfile.epilogue, dir, hosts);
+    const runEntry = async (env: Record<string, string>, cmd = ["sh", "-c", "env"]) => {
+      await Deno.writeTextFile(hosts, "127.0.0.1 localhost\n");
+      const out = await new Deno.Command("sh", { args: [script, ...cmd], env: { ACQUIRER_KEY: "k", ...env } }).output();
+      return {
+        ok: out.success,
+        stdout: new TextDecoder().decode(out.stdout),
+        stderr: new TextDecoder().decode(out.stderr),
+        hosts: await Deno.readTextFile(hosts),
+      };
+    };
+    const parseEnv = (stdout: string) => Object.fromEntries(stdout.trim().split("\n").filter((l) => l.includes("=")).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+
+    // 1. Embedded mode (PGHOST unset).
+    const embedded = await runEntry({});
+    assert(embedded.ok, embedded.stderr);
+    const eEnv = parseEnv(embedded.stdout);
+    assertEquals(eEnv.PRONTO_PGHOST, "127.0.0.1");
+    assertEquals(eEnv.PRONTO_PGPORT, "5432");
+    assertEquals(eEnv.PRONTO_ADMIN_DB_URL, "postgres://postgres:postgres@127.0.0.1:5432/test-effects?sslmode=disable");
+    assertEquals(eEnv.PRONTO_CRUD_DB_URI, "postgres://authenticator:dev-authenticator-password@127.0.0.1:5432/test-effects");
+    assertEquals(eEnv.PRONTO_ELECTRIC_DB_URL, "postgresql://electric:dev-electric-password@127.0.0.1:5432/test-effects?sslmode=disable");
+    assertEquals(eEnv.PRONTO_ELECTRIC_STORAGE_DIR, "/var/lib/pgsql/data/electric");
+    assertStringIncludes(eEnv.PRONTO_AIRLOCK_ALLOW_NET, "database:5432");
+    assertStringIncludes(embedded.hosts, "127.0.0.1 database\n");
+
+    // 2. External TCP mode with URL-encoded special characters in credentials.
+    const tcp = await runEntry({
+      PGHOST: "127.0.0.1",
+      PGPORT: "5433",
+      PGDATABASE: "appdb",
+      PGUSER: "admin+ops",
+      PGPASSWORD: "p@ss/w+rd:1=2?a&b#c",
+      AUTHENTICATOR_PASSWORD: "a/b+c=d@1",
+      ELECTRIC_PASSWORD: "e:f/g?h#i",
+      PGSSLMODE: "require",
+    });
+    assert(tcp.ok, tcp.stderr);
+    const tEnv = parseEnv(tcp.stdout);
+    assertEquals(tEnv.PRONTO_PGHOST, "127.0.0.1");
+    assertEquals(tEnv.PRONTO_PGPORT, "5433");
+    assertEquals(tEnv.POSTGRES_DB, "appdb");
+    assertEquals(tEnv.POSTGRES_USER, "admin+ops");
+    assertEquals(tEnv.PRONTO_ADMIN_DB_URL, "postgres://admin%2Bops:p%40ss%2Fw%2Brd%3A1%3D2%3Fa%26b%23c@127.0.0.1:5433/appdb?sslmode=require");
+    assertEquals(tEnv.PRONTO_CRUD_DB_URI, "postgres://authenticator:a%2Fb%2Bc%3Dd%401@127.0.0.1:5433/appdb?sslmode=require");
+    assertEquals(tEnv.PRONTO_ELECTRIC_DB_URL, "postgresql://electric:e%3Af%2Fg%3Fh%23i@127.0.0.1:5433/appdb?sslmode=require");
+    assertEquals(tEnv.PRONTO_ELECTRIC_STORAGE_DIR, "/tmp/electric");
+    assertEquals(tEnv.PRONTO_AIRLOCK_ALLOW_NET, "127.0.0.1:5433,airlock-mesh:3500,0.0.0.0:9997");
+    assert(!tcp.hosts.includes("127.0.0.1 database"), tcp.hosts);
+    assertStringIncludes(tcp.hosts, "127.0.0.1 crud\n");
+
+    // 3. External Unix socket mode.
+    const sock = await runEntry({
+      PGHOST: "/cloudsql/my-project:us-central1:app-db",
+      PGPASSWORD: "pw",
+      AUTHENTICATOR_PASSWORD: "auth",
+      ELECTRIC_PASSWORD: "elec",
+    });
+    assert(sock.ok, sock.stderr);
+    const sEnv = parseEnv(sock.stdout);
+    assertEquals(sEnv.PRONTO_ADMIN_DB_URL, "postgres://postgres:pw@/test-effects?host=%2Fcloudsql%2Fmy-project%3Aus-central1%3Aapp-db&port=5432&sslmode=disable");
+    assertEquals(sEnv.PRONTO_CRUD_DB_URI, "postgres://authenticator:auth@/test-effects?host=%2Fcloudsql%2Fmy-project%3Aus-central1%3Aapp-db&port=5432&sslmode=disable");
+    assertEquals(sEnv.PRONTO_ELECTRIC_DB_URL, "postgresql://electric:elec@/test-effects?host=%2Fcloudsql%2Fmy-project%3Aus-central1%3Aapp-db&port=5432&sslmode=disable");
+    assertEquals(sEnv.PRONTO_AIRLOCK_ALLOW_NET, "airlock-mesh:3500,0.0.0.0:9997");
+
+    // 4. Missing passwords fail loudly when PGHOST is set.
+    for (const [missingKey, env] of [
+      ["PGPASSWORD", { PGHOST: "127.0.0.1", AUTHENTICATOR_PASSWORD: "a", ELECTRIC_PASSWORD: "e" }],
+      ["AUTHENTICATOR_PASSWORD", { PGHOST: "127.0.0.1", PGPASSWORD: "p", ELECTRIC_PASSWORD: "e" }],
+      ["ELECTRIC_PASSWORD", { PGHOST: "127.0.0.1", PGPASSWORD: "p", AUTHENTICATOR_PASSWORD: "a" }],
+    ] as [string, Record<string, string>][]) {
+      const bad = await runEntry(env);
+      assert(!bad.ok, `expected failure when ${missingKey} is missing`);
+      assertStringIncludes(bad.stderr, missingKey);
+    }
+
+    // 5. Standalone initdb job invocation bypasses effect secret checks.
+    const job = await new Deno.Command("sh", {
+      args: [script, "/usr/local/bin/appliance-initdb.sh"],
+      env: { PGHOST: "/cloudsql/p:r:i", PGPASSWORD: "p", AUTHENTICATOR_PASSWORD: "a", ELECTRIC_PASSWORD: "e", ACQUIRER_KEY: "" },
+    }).output();
+    // sh tries to exec /usr/local/bin/appliance-initdb.sh (not present on host), which proves
+    // entrypoint bypassed ACQUIRER_KEY and /etc/hosts and reached `exec "$@"`.
+    const jobErr = new TextDecoder().decode(job.stderr);
+    assert(!jobErr.includes("ACQUIRER_KEY is required"), jobErr);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("epilogue rewrites base process-compose.yaml DB vars without dropping =-valued entries", async () => {
+  const rd = await releaseDocker(paymentProgram().replace("targets: []", 'targets: ["docker"]'));
+  const rewrite = rd.dockerfile.epilogue.find((l) => l.startsWith("RUN nu -c") && l.includes("PRONTO_ADMIN_DB_URL"))!;
+  assert(rewrite, "missing process-compose.yaml DB rewrite");
+  assert(!rewrite.includes("processes.auth.environment"), "must not shadow auth OIDC rewrite selector");
+  const dir = await Deno.makeTempDir();
+  try {
+    const pc = `${dir}/process-compose.yaml`;
+    await Deno.writeTextFile(
+      pc,
+      [
+        "processes:",
+        "  auth:",
+        "    environment:",
+        "    - OIDC_GOOGLE_AUTHORIZE_PARAMS=${OIDC_GOOGLE_AUTHORIZE_PARAMS:-provider=google}",
+        "    - DATABASE_URL=postgres://old",
+        "  crud:",
+        "    environment:",
+        "    - PGRST_DB_URI=postgres://old",
+        "    - PGRST_SERVER_PORT=3000",
+        "  migrate:",
+        "    environment:",
+        "    - DATABASE_URL=postgres://old",
+        "  conduit:",
+        "    environment:",
+        "    - DATABASE_URL=postgres://old",
+        "  compute:",
+        "    environment:",
+        "    - 'COMPUTATIONS=[{\"pattern\":\"^a==$\"}]'",
+        "    - DATABASE_URL=postgresql://old",
+        "  electric:",
+        "    environment:",
+        "    - ADMIN_DATABASE_URL=postgres://old",
+        "    - DATABASE_URL=postgresql://old",
+        "  timer-check:",
+        "    environment:",
+        "    - PGHOST=127.0.0.1",
+        "    - PGPORT=5432",
+        "    - PGDATABASE=old",
+        "    - PGUSER=postgres",
+        "    - PGPASSWORD=postgres",
+        "  airlock-upgrade:",
+        "    environment:",
+        "    - PGHOST=127.0.0.1",
+        "    - PGPORT=5432",
+        "    - PGDATABASE=old",
+        "    - PGUSER=postgres",
+        "    - PGPASSWORD=postgres",
+        "",
+      ].join("\n"),
+    );
+    const cmd = rewrite.slice(4).replaceAll("/.bayt/process-compose.yaml", pc);
+    const ran = await new Deno.Command("sh", { args: ["-c", cmd] }).output();
+    assert(ran.success, new TextDecoder().decode(ran.stderr));
+    const parsed = parse(await Deno.readTextFile(pc)) as {
+      processes: Record<string, { environment: string[] }>;
+    };
+    assertEquals(parsed.processes.auth.environment, [
+      "OIDC_GOOGLE_AUTHORIZE_PARAMS=${OIDC_GOOGLE_AUTHORIZE_PARAMS:-provider=google}",
+      "DATABASE_URL=${PRONTO_ADMIN_DB_URL}",
+    ]);
+    assertEquals(parsed.processes.crud.environment, [
+      "PGRST_SERVER_PORT=3000",
+      "PGRST_DB_URI=${PRONTO_CRUD_DB_URI}",
+    ]);
+    assertEquals(parsed.processes.migrate.environment, ["DATABASE_URL=${PRONTO_ADMIN_DB_URL}"]);
+    assertEquals(parsed.processes.conduit.environment, ["DATABASE_URL=${PRONTO_ADMIN_DB_URL}"]);
+    assertEquals(parsed.processes.compute.environment, [
+      'COMPUTATIONS=[{"pattern":"^a==$"}]',
+      "DATABASE_URL=${PRONTO_ADMIN_DB_URL}",
+    ]);
+    assertEquals(parsed.processes.electric.environment, [
+      "ADMIN_DATABASE_URL=${PRONTO_ADMIN_DB_URL}",
+      "DATABASE_URL=${PRONTO_ELECTRIC_DB_URL}",
+    ]);
+    for (const p of ["timer-check", "airlock-upgrade"]) {
+      assertEquals(parsed.processes[p].environment, [
+        "PGHOST=${PRONTO_PGHOST}",
+        "PGPORT=${PRONTO_PGPORT}",
+        "PGDATABASE=${POSTGRES_DB}",
+        "PGUSER=${POSTGRES_USER}",
+        "PGPASSWORD=${POSTGRES_PASSWORD}",
+      ]);
+    }
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("appliance scripts handle Cloud SQL external initdb, readiness gate, and electric TCP guard", async () => {
+  const rd = await releaseDocker(paymentProgram().replace("targets: []", 'targets: ["docker"]'));
+  const overlay = overlayOf(rd).processes;
+  assertStringIncludes(overlay.database.readiness_probe!.exec!.command, "/tmp/pronto-db-ready");
+  assertStringIncludes(overlay.database.readiness_probe!.exec!.command, "PRONTO_PGHOST");
+  assertStringIncludes(overlay.electric.command, "Electric requires TCP");
+
+  const dockerEntry = rd.dockerfile.epilogue.find((l) => l.includes("/usr/local/bin/docker-entrypoint.sh"))!;
+  assertStringIncludes(dockerEntry, "/usr/local/bin/appliance-external-initdb.sh");
+  assertStringIncludes(dockerEntry, "touch /tmp/pronto-db-ready");
+  assertStringIncludes(dockerEntry, "trap");
+
+  const extInitdb = extractHeredoc(rd.dockerfile.epilogue, "/usr/local/bin/appliance-external-initdb.sh");
+  assertStringIncludes(extInitdb, "ALTER ROLE %I BYPASSRLS");
+  assert(!extInitdb.includes("ALTER ROLE authenticator BYPASSRLS"));
+  assertStringIncludes(extInitdb, "GRANT %I TO %I WITH INHERIT FALSE, SET TRUE");
+  assertStringIncludes(extInitdb, "pronto initdb");
+  assertStringIncludes(extInitdb, "PRONTO_INITDB");
+  assertStringIncludes(extInitdb, "005_create_tables.sql");
+  assertStringIncludes(extInitdb, "899_role_passwords.sh");
+
+  const jobInitdb = extractHeredoc(rd.dockerfile.epilogue, "/usr/local/bin/appliance-initdb.sh");
+  assertStringIncludes(jobInitdb, "/usr/local/bin/appliance-external-initdb.sh");
+  assertStringIncludes(jobInitdb, "/airlock-upgrade.sql");
+  assertStringIncludes(jobInitdb, "/migrate.sh");
+  assertStringIncludes(jobInitdb, "/timer-check.sql");
+});
+
+Deno.test("integrate host action installs playwright without sudo --with-deps", async () => {
+  const res = await exportJson("_build.project.targets.integrate.cmd.builtin.do", paymentProgram());
+  assertEquals(res.success, true, res.stderr);
+  const text = JSON.stringify(res.value);
+  assert(!text.includes("--with-deps"), "integrate host action must not pass --with-deps to playwright install");
+  assertStringIncludes(text, "install chromium");
 });

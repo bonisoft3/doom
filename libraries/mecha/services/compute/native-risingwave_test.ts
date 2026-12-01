@@ -497,7 +497,7 @@ Deno.test({
       file,
       `services:
   postgres:
-    image: bonitao/mecha-database:0.37.0@sha256:40a92d385259c82108de4c56d819b3846eedc6047f135e6d20add650468c42e5
+    image: bonitao/mecha-database:0.41.0@sha256:06e8a0f3775cd1417f8cb7b79d2dd8b1636934344ea13efd92ca106e9b943a5c
     command: [postgres, -c, wal_level=logical, -c, max_replication_slots=20]
     environment: {POSTGRES_PASSWORD: spike, POSTGRES_DB: spike}
     ports: ["127.0.0.1::5432"]
@@ -740,6 +740,8 @@ Deno.test({
       await batches.close();
       batches = undefined;
       await full.close();
+      await compose("restart", "risingwave");
+      await compose("up", "-d", "--wait");
 
       // Persisted COMPUTE_STATE_DIR across restarts reattaches without dropping
       // the replication slot or recomputing unchanged partitions, while still
@@ -755,6 +757,7 @@ Deno.test({
       );
       batches = await openBatches(connectionString, [reattached.spec], options);
       await reattached.initialize();
+      assertEquals(reattached.initialization, { mode: "attached" });
       const { rows: [reattachedEpoch] } = await db.query(
         "SELECT slots, publications FROM compute.native_epoch WHERE name=$1",
         [computation.name],

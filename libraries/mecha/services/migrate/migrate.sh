@@ -58,7 +58,15 @@ if [ -f "$dir/roles.sql" ]; then
 	ask --single-transaction -c "SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '60s'; SET LOCAL pgroll.no_inferred_migrations = 'TRUE';" --file="$dir/roles.sql"
 fi
 
-pgroll init
+# Explicit init rewrites pgroll 0.16.3's history; normal commands upgrade only older state.
+if [ "$(ask <<< "SELECT to_regclass('pgroll.migrations') IS NOT NULL;")" = t ]; then
+	ask --file="$(dirname "$0")/pgroll-history.sql"
+	pgroll status >/dev/null
+else
+	pgroll init
+fi
+
+ask --file="$(dirname "$0")/pgroll-history.sql"
 
 if [ "$(ask <<< "SELECT count(*) FROM pgroll.migrations WHERE schema = 'public' AND migration_type = 'baseline';")" = 0 ]; then
 	scratch=$(mktemp -d)
@@ -71,7 +79,12 @@ fi
 # into the schema initdb builds leaves it. Each is checked against the ledger
 # after pgroll returns, because pgroll exits 0 having applied nothing when it
 # finds a schema without a baseline.
-latest=$(ask <<< "SELECT coalesce(max(name COLLATE \"C\"), '') FROM pgroll.migrations WHERE schema = 'public' AND migration_type = 'pgroll';")
+# The latest applied migration the set still carries: one the set has dropped
+# never reaches a fresh volume, so it orders nothing.
+latest=""
+for name in $(ask <<< "SELECT name FROM pgroll.migrations WHERE schema = 'public' AND migration_type = 'pgroll' AND done ORDER BY name COLLATE \"C\";"); do
+	[ -f "$dir/$name.json" ] && latest=$name
+done
 for file in "$dir"/*.json; do
 	name=$(basename "$file" .json)
 	if [ "$(applied "$name")" = 1 ]; then

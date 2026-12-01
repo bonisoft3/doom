@@ -246,11 +246,37 @@ An account's ways in — its passkeys and provider links — are listed, added a
 removed on the strength of this device's session cookie, from the door's own
 origin (403 otherwise), never a bearer token, which outlives its sign-out. A
 guest has none to change (403): its ways are signing in. Adding or removing
-one needs the session signed in within the last ten minutes (`since`), else
+one needs the session signed in within the last ten minutes (`since`). Once
+a passkey is enrolled, it also requires a fresh, user-verified passkey proof
+(`acr: phr`, `amr: mfa`, `auth_time` within ten minutes), else
 401 `{"error": "insufficient_user_authentication", "max_age": 600}`, RFC
 9470's answer: NIST SP 800-63B's reauthentication before an authenticator is
 bound.
 
+- `POST /auth/step-up/start` accepts the device's account session, however
+  stale its authentication, and returns WebAuthn options limited to that
+  account's passkeys with user verification required. No enrolled passkey
+  returns 409. Its five-minute challenge is bound to this exact device
+  session, not just its account.
+- `POST /auth/step-up/verify {state, response}` accepts a single-use assertion
+  from that account with the UV flag set, rechecks the authorizing way under
+  the account lock, and returns the upgraded session and device cookie.
+  Signing out, switching accounts or signing in again invalidates the
+  pending ceremony's session binding. Session renewal preserves the proof's
+  original `auth_time`. The verified passkey becomes this device session's
+  current sign-in way, replacing its provider or earlier passkey. Ordinary
+  login remains a separate ceremony.
+- `POST /auth/step-up/check {level, maxAge?}` checks the device cookie's
+  existing proof and returns `{token, user}` without advancing `auth_time`.
+  `recent` requires fresh `amr: mfa`; `strong` also requires `acr: phr`.
+  `maxAge` defaults to `10m`, with positive whole seconds or minutes accepted.
+  Insufficient proof returns 401 with `error: insufficient_user_authentication`
+  and the requested `level` and `maxAge`. The browser checks again after its
+  passkey ceremony. This endpoint checks the caller-supplied policy; generated
+  effect guards independently enforce the app-declared policy.
+- The terminal resumes a refused credential change once after step-up. A
+  cancellation leaves the change unapplied; other failures are not retried.
+  It updates the current account's token without rebuilding its screens.
 - `POST /auth/ways` answers `{ways, recent, recovery}`: each way (`kind`
   `passkey` with its `id`, or `provider` with `provider`, `issuer`, `sub`,
   `name`, `email`; `added` when known), `current` on the one this device came
@@ -258,7 +284,10 @@ bound.
   recovery, below.
 - `POST /auth/ways/passkey` answers the creation options, the account's own
   passkeys excluded, and `POST /auth/ways/passkey/verify {state, response}`
-  adds the passkey, the device still signed in to that account.
+  adds a user-verified passkey, the device still signed in to that account.
+  A recent provider session may enroll the first passkey. The stronger proof
+  requirement is checked again under the account lock at completion: once
+  the first passkey exists, a second pending enrollment cannot bypass it.
 - A provider's way is added through its own sign-in, with `add` ([Provider
   sign-in](#provider-sign-in)).
 - Every change is made under the account's lock while the way that
@@ -350,3 +379,25 @@ subjects or browser sessions. Removing a provider also ends cookie adoption.
 For an existing link table without issuers, add an `issuer text` column and
 populate it with each row's original issuer before starting auth; startup
 refuses unassigned rows because the provider label cannot identify their issuer.
+
+## Admin authorization
+
+`AuthCoreConfig.admin` opts in to `POST /auth/admin`, with an `AdminPolicy`
+containing `emails` and `membership: {table, group, user}` for the app's existing
+service-written membership table. The endpoint accepts the current HttpOnly
+device session, never an asserted browser identity. It requires membership in
+`pronto/app/admin`, a verified email linked through the currently configured
+email provider and issuer in `mecha_auth.identity_link` and still in the allowlist, and fresh passkey proof within ten minutes. It returns
+`{user: {id}, asOf}`, where `asOf` is the authorization server’s UTC time. Missing policy returns 404, missing session 401, absent
+membership or allowed email 403, and insufficient proof the step-up 401.
+Database errors fail the request; no membership decision is cached.
+
+`POST /auth/admin/status` reports `{enrolled, passkey, recent, setupRecent}` after checking
+eligibility. `setupRecent` reports whether the current sign-in is recent enough
+for first-time setup without a passkey. `POST /auth/admin/enter` requires a recent authorized sign-in
+(and step-up if a passkey exists), takes the account's credential-change lock,
+and writes membership once. A sealed `admin_enrollment` record prevents later
+entry from restoring a deleted membership. Status and read authorization
+never provision. The compiler supplies the policy through `ADMIN_POLICY` in
+containers and the bound cluster configuration at the edge. See
+[[../../../../plugins/pronto/docs/admin|Admin]].

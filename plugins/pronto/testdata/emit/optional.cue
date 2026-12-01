@@ -9,7 +9,7 @@ import (
 	pronto "bonisoft.org/plugins/pronto"
 )
 
-_code: pronto.#App & {
+_code: pronto.#App & _appUser & {
 	state: {
 		entities: {
 			Game: {

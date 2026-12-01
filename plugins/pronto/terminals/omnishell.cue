@@ -14,7 +14,7 @@ import (
 	toolchain "bonisoft.org/plugins/omnishell/toolchain"
 )
 
-#Version: "0.39.0"
+#Version: "0.43.0"
 
 #Tools: {
 	...
@@ -40,7 +40,7 @@ import (
 // as pronto pins it: the consumer pins what it builds on, as with mecha's
 // images (clusters/mecha.cue). From the pin line an omnishell release prints.
 published: runtime: =~"^bonitao/omnishell:[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.]+)?@sha256:[0-9a-f]{64}$"
-published: runtime: "bonitao/omnishell:0.39.0@sha256:c9657d52ad90166e8cd20adc7491e46288dc30e92b0af35d1525bc787ab80e95"
+published: runtime: "bonitao/omnishell:0.43.0@sha256:859b5b3a4ebcd966a67561025a5383b51c67e2229ae4d546cbe5bc6234f36d3c"
 
 // The build context an app's images copy omnishell's runtime tree from: that
 // image, or in the monorepo the target building it.
@@ -56,6 +56,7 @@ published: runtime: "bonitao/omnishell:0.39.0@sha256:c9657d52ad90166e8cd20adc749
 #Render:  impl.#Render
 #Raster:  impl.#Raster
 #Address: impl.#Address
+#PreparationRequest: impl.#PreparationRequest
 
 #BkidCheck: impl.#BkidCheck
 
@@ -63,6 +64,7 @@ published: runtime: "bonitao/omnishell:0.39.0@sha256:c9657d52ad90166e8cd20adc749
 // grammar is defined where the author-facing chart lives, and a form's
 // action, a write and mecha's relational effect each narrow it.
 #MutationOp: impl.#Machine.#MutationOp
+#StepUp: impl.#StepUp
 
 #Terminal: impl.#Terminal & {
 	surface: {

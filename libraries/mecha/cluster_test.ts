@@ -625,6 +625,7 @@ Deno.test("electric's password reaches the role and its URL from one variable", 
     got.value.crud.compose.environment.PGRST_DB_URI,
     `postgres://authenticator:${authenticator}@database:5432/\${POSTGRES_DB:-t}`,
   );
+  assert.equal(got.value.crud.compose.environment.PGRST_DB_AGGREGATES_ENABLED, "true");
 });
 
 Deno.test("initdb guards receive the HMAC secret independently of CRUD verification mode", async () => {
@@ -776,15 +777,24 @@ Deno.test("the blob store runs rclone's own image", async () => {
   assert.match(got.value.entrypoint.join(" "), /mkdir -p .*RCLONE_LOCAL_BUCKET.* && exec rclone serve s3/);
 });
 
-Deno.test("a cluster requires the core published images; Activepieces is selected by its container recipe", async () => {
+Deno.test("a cluster requires the core published images; Activepieces and pglite-workerd stay outside #Cluster.meta.images", async () => {
   const out = await new Deno.Command("cue", {
     args: ["export", ".:cluster", "-e", "{images: [for k, _ in #Cluster.meta.images {k}], published: #Images}"],
     cwd: MECHA, stdout: "piped", stderr: "piped",
   }).output();
   assert.equal(out.success, true, new TextDecoder().decode(out.stderr));
   const { images, published } = JSON.parse(new TextDecoder().decode(out.stdout));
-  assert.deepEqual([...images].sort(), published.filter((s: string) => s !== "activepieces").sort());
-  assert.deepEqual([...published].sort(), ["activepieces", "airlock", "auth", "clock", "compute", "conduit", "database", "extensions", "mesh", "ticker"]);
+  assert.deepEqual([...images].sort(), published.filter((s: string) => s !== "activepieces" && s !== "pglite-workerd").sort());
+  assert.deepEqual([...published].sort(), ["activepieces", "airlock", "auth", "clock", "compute", "conduit", "database", "extensions", "mesh", "pglite-workerd", "ticker"]);
+});
+
+Deno.test("#PgliteWorkerd is a valid pinned release image", async () => {
+  const out = await new Deno.Command("cue", {
+    args: ["export", ".:cluster", "-e", "#PgliteWorkerd", "--out", "text"],
+    cwd: MECHA, stdout: "piped", stderr: "piped",
+  }).output();
+  assert.equal(out.success, true, new TextDecoder().decode(out.stderr));
+  assert.match(new TextDecoder().decode(out.stdout).trim(), /^bonitao\/mecha-pglite-workerd:[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?@sha256:[0-9a-f]{64}$/);
 });
 
 // A provider's settings are the deployment's, over defaults the program may
@@ -846,8 +856,11 @@ Deno.test("RisingWave deployment selects its pinned internal service and ships t
     assert.match(transform.entrypoint.do, /\$cdir \| path join 'events.yaml'/);
     assert.deepEqual(JSON.parse(transform["process-compose"].env.CDC_GROUPS), ["t-compute"]);
     assert.deepEqual(JSON.parse(transform.entrypoint.env.CDC_GROUPS), duckstreamEngine === "risingwave" ? [] : ["t-compute"]);
-    assert.equal(compute.compose.volumes, undefined);
     assert.equal(compute.compose.environment.DUCKSTREAM_ENGINE, "${DUCKSTREAM_ENGINE:-" + duckstreamEngine + "}");
+    // A host bind becomes /monorepo inside nested CI and Docker Desktop refuses it.
+    assert.deepEqual(compute.compose.volumes, ["/state"]);
+    assert.equal(compute.compose.environment.COMPUTE_STATE_DIR, "/state");
+    assert.equal(compute.entrypoint.env.COMPUTE_STATE_DIR, undefined);
     assert.equal(JSON.parse(compute.compose.environment.COMPUTATIONS)[0].risingwave, "/app/computations/analytics.risingwave.json");
     assert.ok(compute.srcs.globs.includes("duckstream/risingwave.json"));
     assert.ok(compute.dockerfile.copy.some((copy: { srcs: string[]; dst: string }) => copy.srcs[0] === "duckstream/risingwave.json" && copy.dst === "/app/computations/analytics.risingwave.json"));
@@ -856,6 +869,7 @@ Deno.test("RisingWave deployment selects its pinned internal service and ships t
     if (duckstreamEngine === "risingwave") {
       assert.equal(risingwave.dockerfile.from.name, "risingwavelabs/risingwave:v3.1.1@sha256:b869358fa704250d25045d3575145ca59cfb67a558a08fa4f8fd375874c24d63");
       assert.deepEqual(risingwave.dockerfile.cmd, ["single_node"]);
+      assert.ok(risingwave.dockerfile.epilogue.some((line: string) => line.includes("clean_all_foreground_jobs_on_recovery = false")), "recovery must not discard recoverable foreground backfills");
       assert.ok(!risingwave.dockerfile.epilogue.some((line: string) => line.includes("min_sst_retention_time_sec")), "short SST GC grace rejects long-running compactions; retain RisingWave's default");
       assert.deepEqual(risingwave.compose.healthcheck.test, ["CMD", "portcheck", "--port", "4566"]);
       assert.equal(risingwave.compose.ports, undefined);

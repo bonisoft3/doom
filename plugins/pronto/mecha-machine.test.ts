@@ -1,5 +1,5 @@
 import { assertEquals, assertStringIncludes } from "jsr:@std/assert@1.0.11";
-import { cue, emitFiles, paymentProgram } from "./effects-fixtures.ts";
+import { APP_USER, cue, emitFiles, paymentProgram } from "./effects-fixtures.ts";
 import { PGlite } from "npm:@electric-sql/pglite@0.5.17";
 
 Deno.test("SQL calls require a named SQL hatch and derive the machine's hatch references", async () => {
@@ -150,6 +150,7 @@ app: pronto.#App & {
   }
   state: {
     entities: {
+      ${APP_USER}
       Challenge: {
         table: "challenge"
         durability: "server"
@@ -284,6 +285,7 @@ app: pronto.#App & {
   }
   state: {
     entities: {
+      ${APP_USER}
       Expense: {
         table: "expense"
         durability: "server"
@@ -384,6 +386,7 @@ app: pronto.#App & {
   }
   state: {
     entities: {
+      ${APP_USER}
       Expense: {
         table: "expense"
         durability: "server"
@@ -500,8 +503,10 @@ Deno.test("a signal is one machine's event over a counted row, and nothing refus
   const sql = files["services/database/migrations/802_signals.sql"].text;
   assertStringIncludes(sql, `row_key := body #>> '{data,object,client_reference_id}';`);
   assertStringIncludes(sql, `UPDATE "payment" SET "status" = 'charging', "checks" = "checks" + 1 WHERE "id" = row_key;`);
-  // Only a move into a read's state is named to the interpreter.
-  assertEquals(sql.includes("set_config"), false);
+  // Signals authorize their exact invoking transition, including claims
+  // protected by a declared step-up policy.
+  assertStringIncludes(sql, "PERFORM set_config('airlock.signal', jsonb_build_array('payment', 'status', row_key::text, 'charging')::text, true);");
+  assertStringIncludes(sql, "PERFORM set_config('airlock.signal', '', true);");
   assertStringIncludes(sql, `IF state_now IN ('charging') THEN RAISE EXCEPTION`);
   assertStringIncludes(sql, `GRANT EXECUTE ON FUNCTION public.signal_in(json) TO anon;`);
   for (const bad of [`event: "absent"`, `count: "absent"`]) {
@@ -636,13 +641,13 @@ Deno.test("an effect's cluster keeps the wake's names, and the service role the 
     await refusal(program.replace("mecha: rows: PaymentMachine:", `schedules: airlock: {cron: "0 3 * * *", emits: {entity: "Payment", values: status: "pending"}}\n    mecha: rows: PaymentMachine:`)),
     "schedule airlock is the airlock's own wake",
   );
-  // No auth plane, yet the service role, its bypass and its grants: the
-  // ticker's writes land as it.
+  // No auth declared, yet the service role, its bypass and its grants: the
+  // ticker's writes land as it, beside the app_user a served app's auth plane
+  // brings.
   const roles = (await emitFiles(program))["services/database/migrations/001_roles.sql"].text;
   assertStringIncludes(roles, "CREATE ROLE service NOLOGIN;");
   assertStringIncludes(roles, "ALTER ROLE service BYPASSRLS;");
-  assertEquals(roles.includes("app_user"), false);
-  assertStringIncludes((await emitFiles(program))["services/database/migrations/002_grants.sql"].text, "ON ALL TABLES IN SCHEMA public TO anon, service;");
+  assertStringIncludes((await emitFiles(program))["services/database/migrations/002_grants.sql"].text, "ON ALL TABLES IN SCHEMA public TO app_user, service;");
 });
 
 // The schema states electric's attributes and never its password: on
@@ -1032,6 +1037,7 @@ app: pronto.#App & {
   }
   state: {
     entities: {
+      ${APP_USER}
       Order: {
         table: "orders"
         durability: "offline"
@@ -1108,6 +1114,7 @@ app: pronto.#App & {
   }
   state: {
     entities: {
+      ${APP_USER}
       Item: {
         table: "item"
         durability: "server"
@@ -1528,3 +1535,32 @@ app: state: mecha: rows: OtherMachine: {
     assertEquals((await db.query("SELECT table_name FROM mecha.rls_exempt WHERE table_name LIKE 'cortex_runtime.%' ORDER BY table_name")).rows.length, 2);
   } finally { await db.close(); }
 }});
+
+// Regression: copying arrow action lists across many invoking states caused exponential CUE 0.18 memory growth.
+Deno.test("multi-state invoking machines evaluate reject rules via boolean flags and still refuse outcome rejects", async () => {
+  const states = Array.from({ length: 10 }, (_, idx) => ({ state: `step_${idx}`, eff: idx === 0 ? "charge" : `eff-${idx}` }));
+  const branchList = Array.from({ length: 19 }, (_, b) =>
+    `{guard: "outcome->'data'->>'branch' = '${b}'", target: "settled", actions: [{raise: {notify: "trace", payload: "b${b}"}}]}`
+  ).concat(`{target: "settled", actions: [{raise: {notify: "trace", payload: "fallback"}}]}`).join(", ");
+  const buildProgram = (step0OnError = '"settled"', settledEntry = '[{raise: {notify: "trace", payload: "entered"}}]') => paymentProgram({
+    machine: `
+      pending: on: pay: "step_0"
+      settled: {entry: ${settledEntry}}
+      ${states.map(({ state, eff }, idx) => `${state}: {exit: {raise: {notify: "trace", payload: "left"}}, invoke: {src: "${eff}", onDone: [${branchList}], onError: ${idx === 0 ? step0OnError : '"settled"'}}}`).join("\n      ")}
+    `,
+  }) + `
+app: state: effects: {
+  ${states.slice(1).map(({ eff }) => `"${eff}": {input: {amount: "NEW.total"}, sink: {origin: "https://api.acquirer.example", idempotent: true}, note: "step ${eff}"}`).join("\n  ")}
+}
+`;
+  const okRes = await cue(["export", "-", "-e", "app.meta.name"], buildProgram());
+  assertEquals(okRes.success, true, okRes.stderr);
+
+  const actionReject = await cue(["export", "-", "-e", "app"], buildProgram('{target: "settled", actions: [{reject: "blocked"}]}'));
+  assertEquals(actionReject.success, false);
+  assertStringIncludes(actionReject.stderr, "outcome's actions reject");
+
+  const entryReject = await cue(["export", "-", "-e", "app"], buildProgram('"settled"', '[{reject: "blocked"}]'));
+  assertEquals(entryReject.success, false);
+  assertStringIncludes(entryReject.stderr, "outcome's entry or exit actions reject");
+});

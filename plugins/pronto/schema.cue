@@ -511,6 +511,16 @@ import (
 	// value. Its SQL CHECK body and its CUE constraint are derived from the
 	// parsed expression (program_cel.cue), never written beside it.
 	cel?: string
+	// Values the cel admits and refuses, which generate holds it to: the rule's
+	// oracle, since cases derived from the rule itself follow every edit of it.
+	// Mint writes a new field's boundary cases here once; afterwards they are
+	// the author's (cel-cases.ts, docs/types-and-identity.md#examples).
+	admits?: [...]
+	refuses?: [...]
+	if cel == _|_ {
+		admits?:  _|_
+		refuses?: _|_
+	}
 	// A value the reader types once for an external effect, a PIN, kept as
 	// Kubernetes keeps a sealed secret: the screen seals it to the airlock's
 	// public key, so only ciphertext travels and is stored, and the airlock
@@ -690,7 +700,8 @@ import (
 	// Row-level constraint, `this` bound to the row. Its CHECK body is derived
 	// like a field's, but only its CHECK: a predicate over several columns is
 	// not a constraint on any one field's value, so no CUE rendering exists.
-	invariant?: {cel: string, check?: string}
+	// `admits` and `refuses` are rows, as a field's are values (#Field).
+	invariant?: {cel: string, check?: string, admits?: [...{...}], refuses?: [...{...}]}
 	// What the parsed `cel` of each field says, in the languages its readers
 	// speak, all written by one derivation (program_cel.cue, derive-cel.ts)
 	// so no reader parses a cel itself: `checks` are the SQL CHECK bodies by
@@ -1221,6 +1232,7 @@ import (
 }
 
 #ExternalEffect: {
+	_stepUp?: omnishell.#StepUp
 	// Also the sink's Dapr binding name, so a DNS label.
 	name: =~"^[a-z][a-z0-9-]*$"
 	ir:   *name | string
@@ -1676,6 +1688,7 @@ import (
 	//        terminal's renderer, held until a read that drew it changes
 	//   spa: client-side single page app shell
 	ssr: "spa" | "ssg" | "ssr"
+	streamMutationPrefix?: bool
 	if S.prerender {ssr: "ssg"}
 
 	// A slugged route's authored pattern is what the default locale's
@@ -2353,7 +2366,12 @@ import (
 
 		// Each also a Dapr output binding of the airlock's, and a handler the
 		// program ships at effects/<name>.js (libraries/mecha/services/airlock).
-		effects?: [string]~(Name,_): #ExternalEffect & {name: Name}
+		effects?: [string]~(Name,_): #ExternalEffect & {
+			name: Name
+			if A.capabilities.auth != _|_ if A.capabilities.auth.stepUp != _|_ {
+				_stepUp: A.capabilities.auth.stepUp.external
+			}
+		}
 		// An Airlock-facing endpoint of a declared container hatch, or of an
 		// isolate hatch by `isolate`, whose container, port and appliance form
 		// pronto derives ([[docs/isolate-hatches]]).
@@ -2379,6 +2397,42 @@ import (
 		seed?: {src: string}
 	}
 
+	if A.capabilities.admin != _|_ {
+		if A.capabilities.admin.membership == "AdminMember" {
+			state: entities: AdminMember: {
+				table:      "pronto_admin_member"
+				uniques:    [{name: "pronto_admin_member_group_user", cols: ["group_id", "user_id"]}]
+				durability: "server"
+				access:     {scope: "group", group: "group_id", user: "user_id"}
+				fields: [
+					{name: "id", type: "uuid", pk: true, default: "gen_random_uuid()"},
+					{name: "group_id", type: "string"},
+					{name: "user_id", type: "uuid", ref: "app_user"},
+				]
+			}
+		}
+		state: entities: (A.capabilities.admin.membership): {
+			access: scope: "group"
+			table:  =~"^[a-z_][a-z0-9_]*$"
+			access: {group: =~"^[a-z_][a-z0-9_]*$", user: =~"^[a-z_][a-z0-9_]*$"}
+		}
+		let _adminMember = A.state.entities[A.capabilities.admin.membership]
+		_adminRefusal: [
+			for f in _adminMember.fields
+			if f.name == _adminMember.access.user if f.type != "uuid" {"Admin membership user must be uuid"},
+			if A.capabilities.auth == _|_ {"Admin needs the app's auth declaration"},
+			if A.capabilities.auth != _|_ if A.capabilities.auth.providers == _|_ {"Admin needs email-code sign-in"},
+			if A.capabilities.auth != _|_ if A.capabilities.auth.providers != _|_ if !list.Contains(A.capabilities.auth.providers, "email") {"Admin needs email-code sign-in"},
+			if A.meta.events == _|_ {"Admin Analytics needs meta.events"},
+			for f in _adminMember.fields
+			if f.name != _adminMember.access.group if f.name != _adminMember.access.user
+			if f.required if f.default == _|_ if f.generated == _|_ {
+				"Admin membership field \(f.name) needs a default for provisioning"
+			},
+			true,
+		][0] & true
+	}
+
 	// What state.seed.src must satisfy, for `cue vet -d`: a server entity's
 	// rows under every constraint its own `seed` carries. Closed, so a row of
 	// an entity that is not a server one, or of none, is refused — a tab
@@ -2399,6 +2453,7 @@ import (
 	}
 
 	capabilities: {
+		admin?: #Admin
 		// Browser fetches outside the app are authored authority. Script sources
 		// remain the terminal's; only reader-supplied images may name a scheme.
 		resources?: [string]: {
@@ -2409,7 +2464,8 @@ import (
 		}
 		// Passed through to shell.yaml verbatim: the terminal owns the login
 		// chrome, keyed on `required`, and calls the auth service at `service`.
-		// Presence also switches the cluster's auth plane on (#emit), and puts
+		// Presence also switches the cluster's auth plane on (#emit), as any
+		// server entity does without it (#accessModel._authOn), and puts
 		// one Sign in in the nav for anyone not signed in as a person, opening
 		// in place onto the ways in (omnishell's GUIDE.md#signing-in).
 		// `self` names the signed-in person's own page for the strip the
@@ -2423,6 +2479,7 @@ import (
 			required: bool
 			service:  string
 			mode:     *"passkey" | string
+			stepUp?: external: omnishell.#StepUp
 			self?:    {route: string, name?: {table: string, column: string}}
 			// The providers a person may sign in through besides a passkey,
 			// each one the terminal offers (#emit): a way in at the gate and
@@ -2533,8 +2590,8 @@ import (
 			kind: "container" | "isolate" | "sql" | "proto" | "host-dom"
 			note: string
 			edge?: {
-				kind:  *"worker" | "worker"
-				src:   string & =~"^[A-Za-z0-9_-]+(/[A-Za-z0-9_.-]+)*\\.js$"
+				let E = self
+				kind:  *"worker" | "container"
 				route: string & =~"^/[A-Za-z][A-Za-z0-9_-]*$" & !~"^/(auth|crud|electric|import|poke|blobs|img|rtc-ice)$"
 				// Plain settings, which the release supplies and uploads.
 				environment: *[] | [...(string & =~"^[A-Z][A-Z0-9_]*$")]
@@ -2542,7 +2599,17 @@ import (
 				// reads or uploads them ([[docs/release-targets#Keys]]).
 				secrets:          *[] | [...(string & =~"^[A-Z][A-Z0-9_]*$")]
 				publicAttributes: *{} | {[string & =~"^data-[a-z][a-z0-9-]*$"]: string}
-				email?:           {name: string & =~"^[A-Z][A-Z0-9_]*$", recipients: [string & =~"^[^@ ]+@[^@ ]+\\.[^@ ]+$", ...string]}
+				if E.kind == "worker" {
+					src!:   string & =~"^[A-Za-z0-9_-]+(/[A-Za-z0-9_.-]+)*\\.js$"
+					email?: {name: string & =~"^[A-Z][A-Z0-9_]*$", recipients: [string & =~"^[^@ ]+@[^@ ]+\\.[^@ ]+$", ...string]}
+				}
+				if E.kind == "container" {
+					port!:        int & >0 & <65536
+					instanceType: *"lite" | "basic" | "standard-1" | "standard-2" | "standard-3" | "standard-4"
+					sleepAfter:   *"10m" | (string & =~"^[1-9][0-9]*[smh]$")
+					internet:     *false | bool
+					vars:         *{} | {[string & =~"^[A-Z][A-Z0-9_]*$"]: string}
+				}
 			}
 			if H.edge != _|_ {kind: "container"}
 
@@ -3238,6 +3305,25 @@ import (
 	])
 	_authTargetRefusal: [if len(_authTargetViolations) == 0 {true}, _authTargetViolations[0]][0] & true
 
+	// The auth service keys every passkey, link and session on a row of
+	// public.app_user (mecha's services/auth/schema.ts) and writes its id and
+	// handle; the program declares that table. Without it the service exits at
+	// its first migration and every /auth call answers 502. The service runs
+	// for capabilities.auth and for any server or accessed entity, whose
+	// readers hold a guest session (emit.cue _authOn).
+	_authPlane: [if (A.capabilities & null) == _|_ if A.capabilities.auth != _|_ {true}, false][0] ||
+		len([for _, e in A.state.entities if e.server || e.access != _|_ {e}]) > 0
+	_appUsers: [if _authPlane for _, e in A.state.entities if e.table == "app_user" {e}]
+	_authUserViolations: list.Concat([
+		[if _authPlane if len(_appUsers) == 0 {
+			"the auth plane (capabilities.auth, or any server entity) signs people and guests in as rows of app_user, which no entity declares: add one with table \"app_user\", access {scope: \"internal\"} and fields id (uuid, pk) and handle (string, unique)"
+		}],
+		[for u in _appUsers for n in ["id", "handle"] if !list.Contains([for f in u.fields {f.name}], n) {
+			"app_user has no \(n) field, which the auth service writes"
+		}],
+	])
+	_authUserRefusal: [if len(_authUserViolations) == 0 {true}, _authUserViolations[0]][0] & true
+
 	_unitViolations: list.Concat([
 		[for un, u in A.capabilities.vendored for r in u.ports.reads if A.state.entities[r] == _|_ {
 			"unit \(un) reads \(r), which is no declared entity"
@@ -3554,15 +3640,17 @@ import (
 			src:     st.invoke.src
 			others:  st.on != _|_ || st.after != _|_
 			final:   [if st.type != _|_ {st.type == "final"}, false][0]
-			states:  [for n, _ in m.states {n}]
+			states:      [for n, _ in m.states {n}]
+			exitRejects: len([if st.exit != _|_ for a in [if (st.exit & [...]) != _|_ {st.exit}, [st.exit]][0] if a.reject != _|_ {true}]) > 0
 			fallbacks: [for tr in [st.invoke.onDone, st.invoke.onError] {
 				let choices = [if (tr & string) != _|_ {[{target: tr}]}, if (tr & [...]) != _|_ {tr}, [tr]][0]
 				guarded: choices[len(choices)-1].guard != _|_
 			}]
 			arrows: [for tr in [st.invoke.onDone, st.invoke.onError]
 			for t in [if (tr & string) != _|_ {[{target: tr}]}, if (tr & [...]) != _|_ {tr}, [tr]][0] {
-				target:  t.target
-				actions: [if t.actions != _|_ {[if (t.actions & [...]) != _|_ {t.actions}, [t.actions]][0]}, []][0]
+				target:       t.target
+				rejects:      len([if t.actions != _|_ for a in [if (t.actions & [...]) != _|_ {t.actions}, [t.actions]][0] if a.reject != _|_ {true}]) > 0
+				entryRejects: len([if m.states[t.target] != _|_ for a in m.states[t.target]._entryChecked if a.reject != _|_ {true}]) > 0
 			}]
 
 		},
@@ -3613,14 +3701,10 @@ import (
 			"machine \(i.machine) state \(i.state) invokes \(i.src) with an outcome targeting itself: the row would never leave"
 		}],
 
-		[for i in _invokes for ar in i.arrows for a in ar.actions if a.reject != _|_ {
+		[for i in _invokes for ar in i.arrows if ar.rejects {
 			"machine \(i.machine) state \(i.state): an outcome's actions reject, which would refuse the recorded outcome's delivery"
 		}],
-		[for i in _invokes let m = A.state.mecha.rows[i.machine]
-		for actions in list.Concat([
-			[if m.states[i.state].exit != _|_ {m.states[i.state].exit}],
-			[for ar in i.arrows if m.states[ar.target] != _|_ {m.states[ar.target]._entryChecked}],
-		]) for a in [if (actions & [...]) != _|_ {actions}, [actions]][0] if a.reject != _|_ {
+		[for i in _invokes if i.exitRejects || len([for ar in i.arrows if ar.entryRejects {true}]) > 0 {
 			"machine \(i.machine) state \(i.state): an outcome's entry or exit actions reject, which would refuse the recorded outcome's delivery"
 		}],
 		[for n, ens in _effectEntityNames if _effects[n] != _|_ for en in ens for k, v in _effects[n].input if (v & string) != _|_ if strings.HasPrefix(v, "NEW.") || strings.HasPrefix(v, "OLD.") if A._entityFieldNames[en][strings.SplitN(v, ".", 2)[1]] == _|_ {
@@ -3994,6 +4078,13 @@ import (
 		},
 	]
 	_rasterRefusal: [if len(_rasterViolations) == 0 {true}, _rasterViolations[0]][0] & true
+
+	_containerEdgeViolations: [
+		for hn, h in A.capabilities.hatches if h.edge != _|_ if h.edge.kind == "container" if A._targetSet["cloudflare"] != _|_ && !A.meta.cloudflare.workersPaid {
+			"edge container hatch \(hn) on cloudflare requires meta.cloudflare.workersPaid: true"
+		},
+	]
+	_containerEdgeRefusal: [if len(_containerEdgeViolations) == 0 {true}, _containerEdgeViolations[0]][0] & true
 }
 
 #faviconMime: {
@@ -5193,7 +5284,7 @@ import (
 		if P.favicon.svgFile != "" {
 			"shell/favicon.svg": {
 				format: "text"
-				text:   P.favicon.svgFile
+				text:   "<!-- @generated by pronto from program.cue — do not edit -->\n" + P.favicon.svgFile
 			}
 		}
 		if P.manifest.enabled {
@@ -5205,7 +5296,7 @@ import (
 		if P.googleTag.enabled {
 			(P.googleTag.frame): {
 				format: "text"
-				text:   P.googleTag.frameHtml
+				text:   "<!-- @generated by pronto from program.cue — do not edit -->\n" + P.googleTag.frameHtml
 			}
 		}
 		for k, f in P.llms.files {

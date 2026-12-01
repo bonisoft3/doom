@@ -3,13 +3,13 @@
 Pronto is a CUE module and a source distribution, not a CLI. The agent plugin
 carries installation knowledge; it is not the compiler installation.
 
-Use Pronto **1.20.0** through CUE module **1.20.1**, and Sayt **0.49.2**.
+Use Pronto **1.25.0** through CUE module **1.25.1**, and Sayt **0.49.3**.
 Verify both Pronto releases and the Sayt release exist before installation; do
 not substitute `main` or `latest` for a missing release.
 
-A finish CUE module (for example `v1.20.1`) pins and locks the preceding Pronto
-source distribution (`1.20.0`). Generated `.mise.toml` and `mise.lock` agree on
-every tool version; keep `"github:bonisoft3/pronto" = "1.20.0"` rather than
+A finish CUE module (for example `v1.25.1`) pins and locks the preceding Pronto
+source distribution (`1.25.0`). Generated `.mise.toml` and `mise.lock` agree on
+every tool version; keep `"github:bonisoft3/pronto" = "1.25.0"` rather than
 rewriting it to the CUE module tag.
 
 Bootstrap is the agent's to run, first, in the app's directory: everything it
@@ -19,8 +19,8 @@ replace it; copy from the checkout's idioms and bootstrap from the release.
 1. Download both project wrappers from the same pinned Sayt tag:
 
    ```sh
-   curl -fsSL https://raw.githubusercontent.com/bonisoft3/sayt/v0.49.2/saytw -o saytw
-   curl -fsSL https://raw.githubusercontent.com/bonisoft3/sayt/v0.49.2/saytw.ps1 -o saytw.ps1
+   curl -fsSL https://raw.githubusercontent.com/bonisoft3/sayt/v0.49.3/saytw -o saytw
+   curl -fsSL https://raw.githubusercontent.com/bonisoft3/sayt/v0.49.3/saytw.ps1 -o saytw.ps1
    chmod +x saytw
    ```
 
@@ -32,7 +32,7 @@ replace it; copy from the checkout's idioms and bootstrap from the release.
 
    ```sh
    ./saytw --script tools.nu cue mod init example.com/my-app@v0
-   ./saytw --script tools.nu cue mod get github.com/bonisoft3/pronto@v1.20.1
+   ./saytw --script tools.nu cue mod get github.com/bonisoft3/pronto@v1.25.1
    ./saytw --script tools.nu cue cmd bootstrap github.com/bonisoft3/pronto/bootstrap@v1
    ```
 
@@ -66,8 +66,8 @@ replace it; copy from the checkout's idioms and bootstrap from the release.
    ```
 
    Every step stays locked. The checksums pin the downloaded bytes, not an
-   independent upstream attestation. Retain `mise.lock` with the project. Do
-   not disable locked mode to make generation pass.
+   independent upstream attestation. Retain `mise.lock` and `mise.host.lock`
+   with the project. Do not disable locked mode to make generation pass.
 
 Two fast paths come with the bootstrapped app; neither is a default or a
 gate. `.mise.host.toml` and `mise.host.lock` are the host tier:
@@ -77,20 +77,26 @@ is what pull-request CI runs. `mise x -- ./saytw launch --watch` is Pronto HMR
 on the compose stack: saved screen HTML and CSS reach the running app without
 a rebuild, and nothing checks them until the next `lint` and `integrate`.
 
-To take another terminal, cluster, or builder, replace the corresponding
-line in `pronto/config.cue` — or split the seats into files, which
-unifies the same way — then run
-`./saytw --script tools.nu cue cmd generate ./pronto`. Inspect the
-generated configuration, then lock the new tools before step 4:
+To upgrade Pronto, run `./saytw --script tools.nu cue cmd generate ./pronto`
+after `cue mod get`: `generate` updates `.mise.toml` and `.mise.host.toml`, and
+refreshes `mise.lock` and `mise.host.lock` automatically for every roster file
+that still matches Pronto's defaults.
+
+When customizing a terminal, cluster, builder, or extra tool in
+`pronto/config.cue` (or split seat files, which unify the same way), run
+`./saytw --script tools.nu cue cmd generate ./pronto`, inspect the generated
+configuration, then lock the customized configuration before step 4:
 
 ```sh
 ./saytw --script tools.nu mise lock
 ```
 
-`mise lock` resolves release metadata through mise's versions host and
-downloads each HTTP artifact once to record its checksum, for every platform
-the lock already lists. Installs stay locked: an unlocked install would
-rewrite the lock and fail on `mise.local.toml`'s `path:` pins.
+If custom `hostTools` were added as well, also run
+`MISE_ENV=host ./saytw --script tools.nu mise lock`. `mise lock` resolves
+release metadata through mise's versions host and downloads each HTTP artifact
+once to record its checksum, for every platform the lock already lists. Installs
+stay locked: an unlocked install would rewrite the lock and fail on
+`mise.local.toml`'s `path:` pins.
 
 Once the app has a `program.cue`, that command rewrites only `.mise.toml` and
 `.mise.host.toml`; the seat's Sayt rules reach `.say.yaml` on the next
@@ -111,19 +117,31 @@ holds its ports and its database.
 
 - Compose: `docker compose down -v --timeout 0 --remove-orphans` in the app's
   directory.
-- Host tier: the stack is a detached process-compose named for the app's
-  directory, by the first 13 hex digits of the SHA-256 of its path as the shell
-  spells it. From the app's directory, spelled as when it launched:
+- Host tier: a ready `launch@host` prints the URL the door serves and the
+  commands that reach its detached process-compose. Copy them; do not look for
+  Caddy with `ss`:
 
-  ```sh
-  h=$(printf '%s' "$PWD" | sha256sum | cut -c1-13)
-  MISE_ENV=host mise x -- process-compose -U -u "${TMPDIR-/tmp}/bayt-launch-$h.sock" down
+  ```text
+  launch@host: serving https://localhost:<port>/
+  launch@host: processes: MISE_ENV=host mise x -- process-compose -U -u <socket> process list
+  launch@host: logs: MISE_ENV=host mise x -- process-compose -U -u <socket> process logs <process> -n 100
+  launch@host: stop: MISE_ENV=host mise x -- process-compose -U -u <socket> down
   ```
 
-  On Windows it listens on a port instead of a socket: the `port` in the JSON
-  file `bayt-launch-<h>.work` in the temporary directory, stopped with
-  `process-compose -p <port> down`.
+  The socket is `bayt-launch-<h>.sock` in the temporary directory (`TMPDIR`,
+  else `/tmp`), where `<h>` is the first 13 hex digits of the SHA-256 of the
+  app's path as the shell spells it:
+  `printf '%s' "$PWD" | sha256sum | cut -c1-13`. On Windows the stack listens
+  on a port instead, and the printed commands carry `-p <port>`.
 
-  That stops every process of the stack. The next `launch@host` removes the
+  The socket exists only while the stack runs. A `launch@host` that fails stops
+  the whole stack before it exits, so no command can reach it: read the logs it
+  printed instead, each process's own tail under `--- <process>`; the process
+  that exited first is the cause, and the ones that kept restarting after it are
+  its symptoms. `failed to connect to unix: … no such file or directory` means no
+  stack is running there. process-compose's `Path not found for process compose
+  config home` lines are debug noise.
+
+  `down` stops every process of the stack. The next `launch@host` removes the
   work directory it leaves under the temporary directory. Do not hunt for and
   kill the processes one by one.

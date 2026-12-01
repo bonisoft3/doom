@@ -174,6 +174,7 @@ export async function upgradeEarlierGuest(cfg) {
 export async function adoptGuest(cfg, s) {
   if (!cfg.auth?.service) return;
   const res = await fetch(`${cfg.auth.service}/session/adopt`, { method: "POST", credentials: "same-origin", headers: { Authorization: `Bearer ${s.token}` } });
+  await res.text();
   if (!res.ok && res.status !== 409) throw new Error(`${res.status} POST ${cfg.auth.service}/session/adopt`);
 }
 
@@ -293,6 +294,12 @@ export async function registerCeremony(service, token, name) {
   signalName(session, nameOf(session.user.handle));
   rememberAccount(session, cred.id);
   return session;
+}
+
+export async function enrollPasskey(service) {
+  const { state, ...options } = await postJson(`${service}/ways/passkey`, {});
+  const { response } = await createPasskey(options);
+  return postJson(`${service}/ways/passkey/verify`, { state, response });
 }
 
 /** A passkey the authenticator makes from a start's options, and the answer
@@ -425,9 +432,30 @@ export async function challenge(service) {
 // challenge already in hand; one still on its way is waited for, and the
 // device is then asked as usual, which needs no activation and offers a
 // phone besides — never read as a device with nothing saved.
-export async function loginCeremony(service, how, hint = null) {
+export const loginCeremony = (service, how, hint = null) => assertionCeremony(service, how, hint, false);
+export const stepUpCeremony = (service) => assertionCeremony(service, undefined, null, true);
+
+/** Retry only a refusal made before the operation ran, and only once. */
+export async function withStepUp(service, operation, upgraded) {
+  try {
+    return await operation();
+  } catch (error) {
+    if (error?.status !== 401 || error.body?.error !== "insufficient_user_authentication") throw error;
+  }
+  const session = await stepUpCeremony(service);
+  await upgraded(session);
+  return operation();
+}
+
+export async function requireIdentity(service, policy, upgraded) {
+  const required = { maxAge: "10m", ...policy };
+  const session = await withStepUp(service, () => postJson(`${service}/step-up/check`, required), upgraded);
+  await upgraded(session);
+}
+
+async function assertionCeremony(service, how, hint, stepUp) {
   const immediate = how === "device" && deviceAlone && challengeInHand();
-  const { state, ...options } = await challenge(service);
+  const { state, ...options } = stepUp ? await postJson(`${service}/step-up/start`, {}) : await challenge(service);
   const rpId = rpIdOf(options);
   let cred;
   try {
@@ -451,7 +479,7 @@ export async function loginCeremony(service, how, hint = null) {
     throw err;
   }
   try {
-    const session = await postJson(`${service}/login/verify`, {
+    const session = await postJson(`${service}/${stepUp ? "step-up" : "login"}/verify`, {
       state,
       response: {
         id: cred.id,
@@ -819,7 +847,7 @@ function wirePanel(box, opened = () => {}, closed = () => {}) {
  * Set up recovery above when the auth service asks it, which opens the
  * panel once (mecha's services/auth/README.md#ways-in). A device with no
  * session cookie (a native host) has nothing here to change. */
-function waysSection(cfg, chrome, show) {
+function waysSection(cfg, chrome, show, upgraded) {
   const service = cfg.auth.service;
   const word = (key) => chrome(key, document.documentElement.lang || cfg.i18n?.default);
   // Worded as made, and again by the strip's own pass on every navigation.
@@ -857,12 +885,35 @@ function waysSection(cfg, chrome, show) {
   const at = (what, body = {}) =>
     fetch(`${service}/ways${what}`, { method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 
+  let changing = false;
+  const change = async (operation) => {
+    if (changing) return;
+    changing = true;
+    section.setAttribute("aria-busy", "true");
+    note.hidden = true;
+    try {
+      await withStepUp(service, operation, upgraded);
+      await load();
+    } catch (error) {
+      if (error?.name === "NotAllowedError" || error?.name === "AbortError") return;
+      if (error?.status === 401 || error?.status === 409) {
+        say("chrome_ways_stale");
+        return;
+      }
+      throw error;
+    } finally {
+      changing = false;
+      section.removeAttribute("aria-busy");
+    }
+  };
+
   const addOverlays = new Map();
   const addFallbacks = new Map();
   function paint({ ways, recent, recovery: ask }) {
     section.hidden = false;
     recovery.hidden = !ask;
     note.hidden = true;
+    const canStepUp = supportsPasskeys() && ways.some((way) => way.kind === "passkey");
     const when = new Intl.DateTimeFormat(document.documentElement.lang || undefined, { dateStyle: "medium" });
     list.replaceChildren(...ways.map((way) => {
       const item = document.createElement("li");
@@ -875,31 +926,28 @@ function waysSection(cfg, chrome, show) {
       detail.className = "shell-way-detail";
       detail.textContent = way.current ? word("chrome_this_device") : (way.email ?? way.name ?? (way.added ? when.format(new Date(way.added)) : ""));
       item.append(name, detail);
-      if (recent && !way.current && ways.length > 1) {
+      if ((recent || canStepUp) && !way.current && ways.length > 1) {
         const remove = document.createElement("button");
         remove.type = "button";
         remove.className = "shell-way-remove";
         remove.textContent = word("chrome_way_remove");
         remove.setAttribute("aria-label", `${word("chrome_way_remove")} ${name.textContent} ${detail.textContent}`.trim());
         const { kind, id, provider, issuer, sub } = way;
-        remove.addEventListener("click", async () => changed(await at("/remove", { kind, id, provider, issuer, sub }), "/remove"));
+        remove.addEventListener("click", () => change(() => postJson(`${service}/ways/remove`, { kind, id, provider, issuer, sub })));
         item.append(remove);
       }
       return item;
     }));
-    add.hidden = !recent;
+    add.hidden = !recent && !canStepUp;
     if (!recent) say("chrome_ways_stale");
     const linked = new Set(ways.filter((w) => w.kind === "provider").map((w) => w.provider));
     const options = [];
     if (supportsPasskeys()) {
       const passkey = said("button", "shell-way-passkey", "chrome_device");
       passkey.type = "button";
-      passkey.addEventListener("click", async () => {
-        const { state, ...start } = await postJson(`${service}/ways/passkey`, {});
-        const { response } = await createPasskey(start);
-        await postJson(`${service}/ways/passkey/verify`, { state, response });
-        await load();
-      });
+      passkey.addEventListener("click", () => change(async () => {
+        await enrollPasskey(service);
+      }));
       options.push(passkey);
     }
     addOverlays.clear();
@@ -916,10 +964,15 @@ function waysSection(cfg, chrome, show) {
           headers: { accept: "application/json" },
           body: new URLSearchParams({ add: "", return: here }),
         });
-        if (!res.ok) throw new Error(`${res.status} POST ${service}/oidc/${provider}/start`);
+        if (!res.ok) {
+          const error = new Error(`${res.status} POST ${service}/oidc/${provider}/start`);
+          error.status = res.status;
+          error.body = await res.json();
+          throw error;
+        }
         location.href = (await res.json()).to;
       };
-      go.addEventListener("click", startAdd);
+      go.addEventListener("click", () => change(startAdd));
       if (cfg.auth.credential?.[provider] !== undefined && "IdentityCredential" in globalThis) {
         const container = document.createElement("span");
         container.className = "shell-provider-wrap";
@@ -927,7 +980,7 @@ function waysSection(cfg, chrome, show) {
         const frame = providerFrame(cfg, provider, "add", go.textContent);
         container.append(go, frame);
         addOverlays.set(provider, { control: go, frame });
-        addFallbacks.set(provider, startAdd);
+        addFallbacks.set(provider, () => change(startAdd));
         options.push(container);
         continue;
       }
@@ -986,7 +1039,7 @@ function waysSection(cfg, chrome, show) {
   return { section, load };
 }
 
-export function renderSession(session, cfg, store, chrome, served = null) {
+export function renderSession(session, cfg, store, chrome, served = null, upgraded) {
   // A guest is shown once it has written — before that it is a visitor's
   // Sign in — and only where the app declares a way in: without one there is
   // nothing to keep it with, and signing out only mints another.
@@ -1012,7 +1065,7 @@ export function renderSession(session, cfg, store, chrome, served = null) {
   let ways = null;
   const show = wirePanel(box, () => ways?.load());
   if (cfg.auth?.service) {
-    ways = waysSection(cfg, chrome, show);
+    ways = waysSection(cfg, chrome, show, upgraded);
     box.querySelector(":scope > .shell-signin-panel > .shell-signout").before(ways.section);
   }
   for (const el of box.querySelectorAll("[data-key]")) el.textContent = chrome(el.getAttribute("data-key"), cfg.i18n?.default);

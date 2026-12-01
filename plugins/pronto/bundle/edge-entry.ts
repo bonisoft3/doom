@@ -3,7 +3,7 @@
 // release replaces it with edge-ssr.ts's).
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { EdgeHatchSpec } from './edge-hatches.ts'
+import { containerHatchClass, type EdgeContainerHatchSpec, type EdgeHatchSpec, isWorkerHatch } from './edge-hatches.ts'
 import { rasterBridgeClass, type ClusterRaster } from './edge-raster.ts'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -14,7 +14,7 @@ export const entrySpecifier = (out: string, p: string): string => {
   return rel.startsWith('.') ? rel : `./${rel}`
 }
 
-export function clusterEntry({ out, name, mecha, omnishell, app, blobs, eventsCode, compute, reader, hatches, raster, clock, shell, drains, realmDocuments, subdomainArgs, iceServers, machines, functions, effects }: {
+export function clusterEntry({ out, name, mecha, omnishell, app, blobs, eventsCode, admin, compute, reader, hatches, containerHatches = [], raster, clock, shell, drains, realmDocuments, subdomainArgs, iceServers, machines, functions, effects }: {
   out: string
   name: string
   mecha: string
@@ -22,9 +22,11 @@ export function clusterEntry({ out, name, mecha, omnishell, app, blobs, eventsCo
   app: string
   blobs: boolean
   eventsCode: { imports: string; route: string }
+  admin?: { emails: string[]; membership: {table: string; group: string; user: string} }
   compute?: { paged?: unknown[]; services: { service: string }[]; definitions: unknown }
   reader?: { script_name: string }
   hatches: EdgeHatchSpec[]
+  containerHatches?: EdgeContainerHatchSpec[]
   raster?: ClusterRaster
   clock: string
   shell: { tables: string[]; schema?: Record<string, unknown>; presenter?: { scripted: string[] } }
@@ -37,16 +39,18 @@ export function clusterEntry({ out, name, mecha, omnishell, app, blobs, eventsCo
   effects: boolean
 }): string {
   const from = (p: string) => entrySpecifier(out, p)
+  const workerHatches = hatches.filter(isWorkerHatch)
+  const needsBridge = Boolean(raster || containerHatches.length > 0)
   return `// Written by pronto's edge.ts for ${name}.
 import { edgeObject } from '${from(path.join(mecha, 'packages/mecha-edge/src/object.ts'))}'
 import { edgeWorker } from '${from(path.join(mecha, 'packages/mecha-edge/src/worker.ts'))}'
-${raster ? `import { Bridge } from '${from(path.join(mecha, 'packages/mecha-edge/src/bridge.ts'))}'\n` : ''}import { edgeHints } from '${from(path.join(here, 'edge-hints.ts'))}'
+${needsBridge ? `import { Bridge } from '${from(path.join(mecha, 'packages/mecha-edge/src/bridge.ts'))}'\n` : ''}import { edgeHints } from '${from(path.join(here, 'edge-hints.ts'))}'
 import { originAssets } from '${from(path.join(here, 'edge-templates.ts'))}'
 ${blobs ? `import { edgeImage } from '${from(path.join(here, 'edge-images.ts'))}'\n` : ''}import { acceptedLanguages, IMAGE_WIDTHS, routeAt } from '${from(path.join(omnishell, 'interpreter/fragment.js'))}'
 import hints from './hints.json'
-${eventsCode.imports}${compute ? `import { computeCoordinator } from '${from(path.join(mecha, "packages/mecha-edge/src/compute-coordinator.ts"))}'\nexport class ComputeCoordinator extends computeCoordinator(undefined, ${JSON.stringify(compute.paged ?? [])}, ${JSON.stringify(compute.services[0].service)}) {}\n` : ''}
+${admin ? `import { adminEventReads, adminEventAuthorization } from '${from(path.join(here, "edge-admin-events.ts"))}'\n` : ''}${eventsCode.imports}${compute ? `import { computeCoordinator } from '${from(path.join(mecha, "packages/mecha-edge/src/compute-coordinator.ts"))}'\nexport class ComputeCoordinator extends computeCoordinator(undefined, ${JSON.stringify(compute.paged ?? [])}, ${JSON.stringify(compute.services[0].service)}) {}\n` : ''}
 ${compute ? "import computeMachines from './compute-machine.js'\n" : ''}
-${hatches.map((h, i) => `import { createHatch as hatch${i} } from '${from(path.join(app, h.edge.src))}'`).join('\n')}
+${workerHatches.map((h, i) => `import { createHatch as hatch${i} } from '${from(path.join(app, h.edge.src))}'`).join('\n')}
 ${machines ? "import machines from './machines.js'\n" : ''}${functions ? "import functions from './functions.js'\n" : ''}${effects ? "import effects from './effect-declarations.js'\n" : ''}import pgliteWasm from '../pglite/pglite.wasm'
 import initdbWasm from '../pglite/initdb.wasm'
 import pgliteData from '../pglite/pglite.data'
@@ -54,7 +58,8 @@ import icu from '../pglite/icu-root.tgz'
 
 export const Cluster = edgeObject({
   clock: ${JSON.stringify(clock)},
-  hatches: [${hatches.map((h, i) => `{ route: ${JSON.stringify(h.edge.route)}, create: hatch${i} }`).join(',')}],
+  ${admin ? `admin: ${JSON.stringify(admin)},` : ''}
+  hatches: [${workerHatches.map((h, i) => `{ route: ${JSON.stringify(h.edge.route)}, create: hatch${i} }`).join(',')}],
   assets: { pgliteWasm, initdbWasm, pgliteData, icu },
   tables: ${JSON.stringify(shell.tables)},
   schema: ${JSON.stringify(shell.schema ?? {})},
@@ -65,8 +70,8 @@ export default {
   scheduled: edgeWorker.scheduled,
   async fetch(req, env, ctx) {
     env = { ...env, ASSETS: originAssets(env.ASSETS, ${JSON.stringify(realmDocuments)}${subdomainArgs}) }
-    if (${JSON.stringify(hatches.map(h => h.edge.route))}.some(route => new URL(req.url).pathname === route || new URL(req.url).pathname.startsWith(route + '/'))) return env.CLUSTER.get(env.CLUSTER.idFromName('cluster')).fetch(req)
-${blobs ? '    const image = await edgeImage(req, env, caches.default, ctx, IMAGE_WIDTHS)\n    if (image) return image\n' : ''}
+    const reqPath = new URL(req.url).pathname
+${workerHatches.length ? `    if (${JSON.stringify(workerHatches.map(h => h.edge.route))}.some(route => reqPath === route || reqPath.startsWith(route + '/'))) return env.CLUSTER.get(env.CLUSTER.idFromName('cluster')).fetch(req)\n` : ''}${containerHatches.map(h => `    if (reqPath === ${JSON.stringify(h.route)} || reqPath.startsWith(${JSON.stringify(h.route + '/')})) return env.${h.binding}.get(env.${h.binding}.idFromName(${JSON.stringify(h.name)})).fetch(req)\n`).join('')}${blobs ? '    const image = await edgeImage(req, env, caches.default, ctx, IMAGE_WIDTHS)\n    if (image) return image\n' : ''}
 ${shell.presenter ? `    // A presenter's module import of this origin is answered by a static
     // asset, which never reaches upstream dynamic handlers, or not at all: the cluster's
     // GET may act (omnishell's terminal.cue \`presenter.scripted\`).
@@ -88,7 +93,11 @@ ${shell.presenter ? `    // A presenter's module import of this origin is answer
       return new Response(null, { status: 403 })
     }
 ` : ''}    const url = new URL(req.url)
-${eventsCode.route}    if (req.method === 'GET' && url.pathname === '/rtc-ice') {
+${admin ? `    if (url.pathname === '/admin/events' || url.pathname === '/admin/events/object') {
+      const cluster = env.CLUSTER.get(env.CLUSTER.idFromName('cluster'))
+      return adminEventReads(env.ADMIN_EVENTS, 'events', adminEventAuthorization(request => cluster.fetch(request)))(req)
+    }
+` : ''}${eventsCode.route}    if (req.method === 'GET' && url.pathname === '/rtc-ice') {
       const baseIce = ${JSON.stringify(iceServers)}
       const keyId = env.CLOUDFLARE_TURN_KEY_ID
       const token = env.CLOUDFLARE_TURN_KEY_TOKEN
@@ -124,14 +133,14 @@ ${eventsCode.route}    if (req.method === 'GET' && url.pathname === '/rtc-ice') 
       }
     }
     const response = await edgeWorker.fetch(req, env, ctx)
-    if (req.method !== 'GET' || response.status !== 200 ||
-        /^\\/(?:_immutable-|(?:shell|omnishell|messages|docs|auth)\\/)/.test(url.pathname) ||
+    if (req.method !== 'GET' || response.status !== 200 || url.pathname === '/admin' ||
+        /^\\/(?:_immutable-|(?:shell|omnishell|messages|docs|auth|admin)\\/)/.test(url.pathname) ||
         !(response.headers.get('content-type') ?? '').includes('text/html') ||
         !(req.headers.get('sec-fetch-mode') === 'navigate' || (req.headers.get('accept') ?? '').includes('text/html'))) return response
     const result = new Response(response.body, response)
     result.headers.set('Link', edgeHints(req, hints, routeAt, acceptedLanguages(req.headers.get('accept-language') ?? '')))
     return result
   },
-}${raster ? `\n${rasterBridgeClass(raster)}` : ''}
+}${raster ? `\n${rasterBridgeClass(raster)}` : ''}${containerHatches.map(containerHatchClass).join('')}
 `
 }

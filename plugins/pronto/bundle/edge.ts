@@ -1,3 +1,4 @@
+import { writePublicManifest } from './edge-release.ts'
 // Builds a pronto app's edge release into <out> (dist/cloudflare): a Worker in
 // front of mecha's edge cluster, one Durable Object running PGlite
 // (libraries/mecha/packages/mecha-edge), with the page as its static assets and
@@ -8,7 +9,7 @@
 //     [--conversions on|off]
 //
 // <out>/public   the terminal and app assets; data requests reach the Worker
-// <out>/pglite   pglite-workerd's package, baked from mecha's pinned sources
+// <out>/pglite   pglite-workerd's package, exported from its pinned image
 // <out>/src/machines.js   the app's machines, each the step its migration
 //                declares (mecha-reducer.ts), for the object's host import
 // <out>/src/functions.js  the app's database functions (database-functions.ts),
@@ -23,12 +24,12 @@
 //                applies them, the cluster's pgroll set last: what a publish
 //                hands a data directory the object kept (publish-edge.ts)
 // <out>/src/index.ts, <out>/wrangler.jsonc
-import { readEdgeHatches, applyHatchAttributes } from './edge-hatches.ts'
+import { applyHatchAttributes, type EdgeHatchSpec, isWorkerHatch, readEdgeHatches, writeEdgeContainerHatches } from './edge-hatches.ts'
 import { clusterRaster, writeEdgeRaster } from './edge-raster.ts'
 import * as path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { writeEdgeAssets, type StaticAsset } from './edge-assets.ts'
-import { addressEdgeAssets, edgeRoutingRules, realmSubdomains, releaseAddresses } from './edge-addresses.ts'
+import { addressEdgeAssets, edgeRoutingRules, realmSubdomains, prepareAssets } from './edge-addresses.ts'
 import { builtRelease, holdIceServers } from './edge-ice.ts'
 import { signInVars } from './edge-signin.ts'
 import { readAppBrand } from '../identity/brand.ts'
@@ -41,6 +42,7 @@ import { type MechaReducerMachine, timed } from '../mecha-reducer.ts'
 import { computationPackages } from './compute.ts'
 import { writeEdgeCompute } from './edge-compute.ts'
 import { writeEdgeReader } from './edge-reader.ts'
+import { writeEdgeAdmin } from './edge-admin.ts'
 import { type Functions, renderFunctions } from './edge-functions.ts'
 import { renderEffects } from './edge-effects.ts'
 import { appManifest, conversionsFlag, NO_CONVERSIONS } from './edge-conversions.ts'
@@ -93,10 +95,9 @@ if ('--ssr-origin' in flags) {
   if (origin?.origin !== flags['--ssr-origin'] || origin.protocol !== 'https:') fail('--ssr-origin must be an HTTPS origin without a trailing slash')
 }
 const previousAssets = flags['--assets-from'] ? path.resolve(flags['--assets-from']) : undefined
-const addresses = await releaseAddresses(omnishell)
 // The target's, from distribution's #IceServers: the release rule names them.
-const iceServers = addresses.parseIceServers(flags['--ice-servers'] ?? fail('--ice-servers names the target\'s ICE servers'))
-if (previousAssets) addresses.separateAssetDirectories(out, previousAssets)
+const iceServers = JSON.parse(flags['--ice-servers'] ?? fail('--ice-servers names the target\'s ICE servers'))
+await prepareAssets(omnishell, { operation: 'check', tree: out, binding: { htmlSuffix: '.txt', iceServers }, ...(previousAssets ? { previous: previousAssets } : {}) })
 
 async function run(cmd: string, args: string[], cwd?: string, env?: Record<string, string>) {
   const r = await new Deno.Command(cmd, { args, cwd, env, stdout: 'inherit', stderr: 'inherit' }).output()
@@ -125,14 +126,15 @@ if (!clustered && (flags['--derived'] || flags['--from'] || flags['--ssr-origin'
 // static file the seat starts from a blob: under the document's policy.
 const name = flags['--name'] ?? shell.app ?? path.basename(app)
 if (!WORKER_NAME.test(name)) fail(`the worker name ${JSON.stringify(name)} is refused: ${workerNameRefusal}`)
-let specs: { edge: { src: string } }[] = []
+let specs: EdgeHatchSpec[] = []
 try {
-  specs = JSON.parse(await Deno.readTextFile(path.join(app, '.pronto/edge-hatches.json'))) as { edge: { src: string } }[]
+  specs = JSON.parse(await Deno.readTextFile(path.join(app, '.pronto/edge-hatches.json'))) as EdgeHatchSpec[]
 } catch (e) {
   if (!(e instanceof Deno.errors.NotFound)) throw e
 }
 const builtDirs = new Set<string>()
 for (const spec of specs) {
+  if (!isWorkerHatch(spec)) continue
   const dir = spec.edge.src.split('/')[0]
   if (!dir || builtDirs.has(dir)) continue
   builtDirs.add(dir)
@@ -162,14 +164,16 @@ if (conversions === 'off') {
 // Asked before anything is cleared: a refused release leaves the last one's output standing.
 const seedOut = await new Deno.Command('cue', { args: ['export', '.', '-e', EDGE_CAPABILITIES_CUE, '--out', 'json'], cwd: app, stdout: 'piped', stderr: 'inherit' }).output()
 if (!seedOut.success) fail('cue export of code.capabilities failed')
-const { assets, seedBlobs, blobs, images, signIn, events } = JSON.parse(new TextDecoder().decode(seedOut.stdout)) as { assets: { manifest: string; origin: string } | null; seedBlobs: { dir: string } | null; blobs: boolean; images: { sourceBucket?: string; plan: 'free' | 'paid' } | null; signIn: Record<string, { client?: string; issuer?: string; scope?: string; params?: string; credential?: true }>; events: boolean }
+const { assets, seedBlobs, blobs, images, signIn, admin, events } = JSON.parse(new TextDecoder().decode(seedOut.stdout)) as { assets: { manifest: string; origin: string } | null; seedBlobs: { dir: string } | null; blobs: boolean; images: { sourceBucket?: string; plan: 'free' | 'paid' } | null; signIn: Record<string, { client?: string; issuer?: string; scope?: string; params?: string; credential?: true }>; admin: {emails: string[]; membership: {table: string; group: string; user: string}} | null; events: boolean }
 const routeScreens: Record<string, string> = {}
 for (const { files } of shell.routes ?? []) routeScreens[files.html] = await Deno.readTextFile(path.join(app, files.html))
 const imagePlan = imagePlanRefusal(routeScreens, images)
 if (imagePlan) fail(imagePlan)
 // Basin's stream, sink and pipeline, which publish-edge.ts provisions from
 // src/events.json; a name they refuse is refused here.
-const eventsOf = events ? eventsPlan(name, (await import(String(pathToFileURL(path.join(mecha, 'services/lake/event.ts'))))).EVENTS_COLUMNS) : undefined
+if (admin && !clustered) fail('Admin Analytics requires the Cloudflare app cluster')
+const eventColumns = events ? (await import(String(pathToFileURL(path.join(mecha, 'services/lake/event.ts'))))).EVENTS_COLUMNS as string : undefined
+const eventsOf = events ? eventsPlan(name, eventColumns!) : undefined
 
 let retainedFrom = previousAssets
 let tempRetained: string | undefined
@@ -198,12 +202,12 @@ await Deno.writeTextFile(path.join(out, 'edge-secrets.json'), JSON.stringify([..
 // Use the same public files as the container door; the cluster stays remote.
 const publicDir = path.join(out, 'public')
 const statics = await new Deno.Command('cue', {
-  args: ['export', '.', '-e', '{statics: terminal.surface.statics, clusterStatics: cluster.meta.statics}', '--out', 'json'],
+  args: ['export', '.', '-e', 'cluster.meta.served.inputs', '--out', 'json'],
   cwd: app, stdout: 'piped', stderr: 'inherit',
 }).output()
 if (!statics.success) fail('cue export of public assets failed')
-const { statics: terminalStatics, clusterStatics } = JSON.parse(new TextDecoder().decode(statics.stdout)) as { statics: StaticAsset[]; clusterStatics: StaticAsset[] }
-await writeEdgeAssets(app, omnishell, publicDir, [...terminalStatics, ...clusterStatics])
+const inputs = JSON.parse(new TextDecoder().decode(statics.stdout)) as StaticAsset[]
+await writeEdgeAssets(app, omnishell, publicDir, inputs)
 await applyHatchAttributes(publicDir, hatches)
 let nativeBridgeBytes: Uint8Array | undefined
 if (shell.native) {
@@ -238,11 +242,8 @@ if (shell.native) {
   }
 }
 const ed25519Pkcs8B64 = Deno.env.get('NATIVE_MANIFEST_ED25519_PKCS8')?.trim() ?? ''
-const ed25519PrivateKey = ed25519Pkcs8B64
-  ? Uint8Array.from(atob(ed25519Pkcs8B64.replaceAll('-', '+').replaceAll('_', '/')), (c) => c.charCodeAt(0))
-  : undefined
-const hints = await addressEdgeAssets(addresses, publicDir, { previous: retainedFrom, iceServers, domain: domain || undefined, nativeBridge: nativeBridgeBytes, ed25519PrivateKey })
-if (tempRetained) await Deno.remove(tempRetained, { recursive: true }).catch(() => {})
+const hints = await addressEdgeAssets(omnishell, publicDir, { previous: retainedFrom, iceServers, domain: domain || undefined, nativeBridge: nativeBridgeBytes ? [...new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array(nativeBridgeBytes)))].map(n => n.toString(16).padStart(2, "0")).join("") : undefined, ed25519Pkcs8: ed25519Pkcs8B64 || undefined })
+if (tempRetained) await Deno.remove(tempRetained, { recursive: true })
 await holdIceServers(builtRelease(publicDir), iceServers, publicDir)
 await Deno.writeTextFile(path.join(out, 'src/hints.json'), JSON.stringify(hints))
 
@@ -281,6 +282,8 @@ async function assetlinksApkKeyHashes(publicDir: string): Promise<string> {
   }
   return [...hashes].join(',')
 }
+
+if (admin) await writeEdgeAdmin(publicDir, app, omnishell, eventColumns!)
 
 const androidApkKeyHashes = Deno.env.get('ANDROID_APK_KEY_HASHES') ?? await assetlinksApkKeyHashes(publicDir)
 const nativeSchemes = Deno.env.get('NATIVE_SCHEMES') ?? ((shell.native || androidApkKeyHashes !== '') && shell.app ? shell.app : '')
@@ -337,6 +340,7 @@ if (!clustered) {
     ...blobBindings,
     ...(customDomains ? { routes: customDomains } : { workers_dev: true }),
   }, null, 2) + '\n')
+  await writePublicManifest(out)
   console.error(`edge: ${out}`)
   Deno.exit(0)
 }
@@ -345,8 +349,8 @@ if (!clustered) {
 // local export adds to its destination, which is fresh here.
 const pglite = path.join(out, 'pglite')
 const workerd = path.join(mecha, 'packages/pglite-workerd')
-await run('docker', ['buildx', 'bake', `--allow=fs.read=${workerd}`, `--allow=fs.write=${out}`, '-f', 'compose.yaml', '--set', `package.output=type=local,dest=${pglite}`, 'package'], path.join(workerd, '.bayt'))
-await Deno.remove(path.join(pglite, '.bayt'), { recursive: true })
+await run('docker', ['buildx', 'bake', `--allow=fs.read=${workerd}`, `--allow=fs.write=${out}`, '-f', 'compose.yaml', '--set', `pull.output=type=local,dest=${pglite}`, 'pull'], path.join(workerd, '.bayt'))
+await Deno.remove(path.join(pglite, '.bayt'), { recursive: true }).catch((e) => { if (!(e instanceof Deno.errors.NotFound)) throw e })
 const reader = compute ? await writeEdgeReader(out, mecha, compute.definitions, name) : undefined
 if (compute) {
   compute.deployments.push('compute/reader/wrangler.jsonc')
@@ -406,8 +410,9 @@ await run(Deno.execPath(), ['install', '--frozen', '--config', path.join(mecha, 
 // The clock outside the object: a Cron Trigger poking hourly where anything
 // can owe a tick, so the free plan pays a day of object wakes for an alarm
 // the platform lost rather than a minute's; the alarm is the exact one.
+const workerHatches = hatches.filter(isWorkerHatch)
 const armed = Object.values(reducers).some((h) => timed(h.reducer as MechaReducerMachine))
-const pokes = !!compute || clock !== 'disabled' && (crons.length > 0 || armed || withEffects || hatches.length > 0)
+const pokes = !!compute || clock !== 'disabled' && (crons.length > 0 || armed || withEffects || workerHatches.length > 0)
 const POKE_CRON = '0 * * * *'
 
 const rel = (p: string) => {
@@ -415,9 +420,22 @@ const rel = (p: string) => {
   return r.startsWith('.') ? r : `./${r}`
 }
 if (raster) await writeEdgeRaster(out, omnishell, raster)
+const containerHatches = await writeEdgeContainerHatches(out, app, hatches)
+const containers = [
+  ...(raster ? [{ class_name: 'Raster', image: './Dockerfile.raster', image_build_context: './raster', instance_type: 'standard-1', max_instances: 1 }] : []),
+  ...containerHatches.map(h => ({
+    class_name: h.className,
+    image: h.image,
+    image_build_context: h.imageBuildContext,
+    ...(Object.keys(h.imageVars).length ? { image_vars: h.imageVars } : {}),
+    instance_type: h.instanceType,
+    max_instances: 1,
+  })),
+]
+if (admin) await Deno.writeTextFile(path.join(out, 'src/admin.json'), JSON.stringify(admin))
 const eventsCode = eventsRelease(eventsOf, entrySpecifier(out, path.join(here, 'edge-events.ts')), entrySpecifier(out, path.join(mecha, 'services/lake/event.ts')))
 await Deno.writeTextFile(path.join(out, 'src/index.ts'), clusterEntry({
-  out, name, mecha, omnishell, app, blobs, eventsCode, compute, reader, hatches, raster, clock, shell, drains, realmDocuments, subdomainArgs, iceServers,
+  out, name, mecha, omnishell, app, blobs, eventsCode, admin: admin ?? undefined, compute, reader, hatches, containerHatches, raster, clock, shell, drains, realmDocuments, subdomainArgs, iceServers,
   machines: Object.keys(reducers).length > 0, functions: Object.keys(functions).length > 0, effects: withEffects,
 }))
 await Deno.writeTextFile(path.join(out, 'wrangler.jsonc'), JSON.stringify({
@@ -431,15 +449,16 @@ await Deno.writeTextFile(path.join(out, 'wrangler.jsonc'), JSON.stringify({
   // Cache-Control: public, max-age=31536000, immutable strictly on 200 responses,
   // while 404 responses are served with Cache-Control: no-store.
   assets: { directory: './public', binding: 'ASSETS', run_worker_first: await edgeRoutingRules(publicDir), html_handling: 'drop-trailing-slash' },
-  durable_objects: { bindings: [{ name: 'CLUSTER', class_name: 'Cluster' }, ...(raster ? [{ name: 'RASTER', class_name: 'Raster' }] : []), ...(compute ? [{ name: 'COMPUTE_COORDINATOR', class_name: 'ComputeCoordinator' }, reader] : [])] },
+  durable_objects: { bindings: [{ name: 'CLUSTER', class_name: 'Cluster' }, ...(raster ? [{ name: 'RASTER', class_name: 'Raster' }] : []), ...containerHatches.map(h => ({ name: h.binding, class_name: h.className })), ...(compute ? [{ name: 'COMPUTE_COORDINATOR', class_name: 'ComputeCoordinator' }, reader] : [])] },
   ...(shell.ai ? { ai: { binding: 'AI' } } : {}),
   version_metadata: { binding: 'CF_VERSION_METADATA' },
-  ...(hatches.some(h => h.edge.email) ? { send_email: hatches.flatMap(h => h.edge.email ? [{name: h.edge.email.name, allowed_destination_addresses: h.edge.email.recipients}] : []) } : {}),
-  exports: { Cluster: { type: 'durable-object', storage: 'sqlite' }, ...(raster ? { Raster: { type: 'durable-object', storage: 'sqlite' } } : {}), ...(compute ? { ComputeCoordinator: { type: 'durable-object', storage: 'sqlite' } } : {}) },
-  ...(raster ? { containers: [{ class_name: 'Raster', image: './Dockerfile.raster', image_build_context: './raster', instance_type: 'standard-1', max_instances: 1 }] } : {}),
+  ...(workerHatches.some(h => h.edge.email) ? { send_email: workerHatches.flatMap(h => h.edge.email ? [{name: h.edge.email.name, allowed_destination_addresses: h.edge.email.recipients}] : []) } : {}),
+  exports: { Cluster: { type: 'durable-object', storage: 'sqlite' }, ...(raster ? { Raster: { type: 'durable-object', storage: 'sqlite' } } : {}), ...Object.fromEntries(containerHatches.map(h => [h.className, { type: 'durable-object', storage: 'sqlite' }])), ...(compute ? { ComputeCoordinator: { type: 'durable-object', storage: 'sqlite' } } : {}) },
+  ...(containers.length ? { containers } : {}),
   observability: { enabled: true },
   ...blobBindings,
   ...eventsCode.wrangler,
+  ...(admin ? { r2_buckets: [...(blobs ? [{ binding: 'BLOB_OBJECTS', bucket_name: `${name}-mecha-objects` }] : []), { binding: 'ADMIN_EVENTS', bucket_name: eventsOf!.bucket }] } : {}),
   // A handler's sink.origin: the release's domain, never the host a request came by.
   ...(Object.keys(workerVars).length ? { vars: workerVars } : {}),
   ...(pokes ? { triggers: { crons: [POKE_CRON] } } : {}),
@@ -467,4 +486,5 @@ if (withEffects) {
   const airlock = await writeEdgeDispatcher(out, mecha, app, shell.ai, conversions)
   console.error(`edge: dispatcher ${airlock.queue}`)
 }
+await writePublicManifest(out)
 console.error(`edge: ${out}`)

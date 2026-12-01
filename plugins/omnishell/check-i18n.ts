@@ -8,8 +8,8 @@
 //     ../../plugins/omnishell/check-i18n.ts <appDir>
 //   deno run check-i18n.ts --self-test
 //
-import { parseHTML } from "npm:linkedom@0.18.4";
-import { parse as parseYaml } from "jsr:@std/yaml@1.0.5";
+import { parseHTML } from "npm:linkedom@0.18.15";
+import { parse as parseYaml } from "jsr:@std/yaml@1.3.0";
 import { renderStorybook, stopStorybook } from "./interpreter/storybook.js";
 import { directionOf, PLACEHOLDER, PLACEHOLDERS, requiredParams } from "./interpreter/fragment.js";
 // The terminal's own copy table, so the keys required here are the keys the
@@ -703,8 +703,6 @@ export async function checkMemoryApp(
             // carrying one renders only where the storybook holds it.
             routes: shell.routes,
             i18n: shell.i18n,
-            // A money binding resolves its currency and its scale off the bound
-            // column, so a screen carrying one renders only where the schema does.
             schema: shell.schema,
             cortex: shell.cortex,
             hostDom: shell.hostDom,

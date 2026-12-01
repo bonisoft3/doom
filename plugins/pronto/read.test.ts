@@ -6,7 +6,7 @@ const dir = new URL("./testdata/emit", import.meta.url);
 
 async function goal(goal: string, field = "Goal"): Promise<{ ok: boolean; out: string }> {
   const expr = `(#readCase & {reads: [_view], goal: ${goal}}).app.state.entities.${field}.read`;
-  const out = await new Deno.Command("cue", { args: ["export", "read-case.cue", "-e", expr], cwd: dir, stdout: "piped", stderr: "piped" }).output();
+  const out = await new Deno.Command("cue", { args: ["export", "read-case.cue", "app-user.cue", "-e", expr], cwd: dir, stdout: "piped", stderr: "piped" }).output();
   return { ok: out.success, out: new TextDecoder().decode(out.success ? out.stdout : out.stderr).trim() };
 }
 
@@ -39,5 +39,18 @@ Deno.test("an assembly screen requires its chart projection; authored markup alo
   for (const [success, output] of results) {
     const message = new TextDecoder().decode(output.stderr);
     if (output.success !== success || (!success && !message.includes("charts"))) throw new Error(message || "a missing projection was admitted");
+  }
+});
+
+Deno.test("restricted reads cannot opt into the runtime's partial private-lazy support", async () => {
+  for (const read of ["_view", '#view & {limit: 41, orders: ["n"]}', '#view & {embeds: ["note"]}']) {
+    const policy = '{table: "goal", durability: "live", access: {scope: "private", owner: "player_id"}}';
+    for (const authored of [false, true]) {
+      const entity = authored ? policy.slice(0, -1) + ', read: "lazy"}' : policy;
+      const expr = `{let c = (#readCase & {reads: [${read}], goal: ${entity}}), mode: c.app.state.entities.Goal.read, reads: c.app.surface.screens.jogo.reads}`;
+      const result = await new Deno.Command("cue", { args: ["export", "read-case.cue", "app-user.cue", "-e", expr], cwd: dir, stdout: "piped", stderr: "piped" }).output();
+      expect(`private ${read}`, { ok: result.success, out: new TextDecoder().decode(result.success ? result.stdout : result.stderr) }, !authored,
+        authored ? /conflicting values "eager" and "lazy"|conflicting values "lazy" and "eager"/ : /"eager"/);
+    }
   }
 });

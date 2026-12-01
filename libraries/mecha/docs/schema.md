@@ -94,6 +94,16 @@ under the same lock and statement bounds set for the session. A
 cluster that keeps events places `databases` itself (`#LakeDatabaseSql`). This is native release
 reconciliation, not an exception to the edge tier's immutable script ledger.
 
+Both migration runners preserve warm pgroll history and let `pgroll status`
+check metadata compatibility. Before status and after initialization or upgrade,
+they apply the shared `services/migrate/pgroll-history.sql` compatibility patch:
+the recursive version lookup evaluates its latest-migration anchor once through
+a scalar subquery. This avoids repeated history scans without deleting ledger
+rows or changing which version schemas are visible. The patch accepts the pinned
+pgroll function body or its already-patched form and rejects an unknown body;
+upgrading pgroll therefore requires checking this contract. Native PostgreSQL
+tests count lookup calls across a deep history for both shell runners.
+
 ## mecha's own tables, from protobuf
 
 ```
@@ -179,8 +189,10 @@ whether the volume is fresh or predates the runner, then runs
 and checks the ledger after each. It ends with `NOTIFY pgrst, 'reload schema'`,
 so a PostgREST already running serves the new columns without a restart. It
 exits non-zero on anything short of that, including a migration that sorts
-before one the database already applied: a fresh volume would apply it first,
-and two databases built from one set would differ.
+before one the database already applied and the set still carries: a fresh
+volume would apply it first, and two databases built from one set would differ.
+An applied migration the set has since dropped orders nothing, since no fresh
+volume will ever run it.
 
 pgroll keeps a ledger, so a migration runs once and a boot over an applied set
 changes nothing. The initdb set stays the record of how a fresh volume was

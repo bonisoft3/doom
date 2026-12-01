@@ -48,7 +48,7 @@ import (
 
 #Toolchain: {
 	...
-	tools:     {"github:bonisoft3/bayt": "0.74.0", ...}
+	tools:     {"github:bonisoft3/bayt": "0.75.0", ...}
 	hostTools: {"github:F1bonacc1/process-compose": "v1.122.0", ...}
 	say: say: {
 		...
@@ -189,11 +189,7 @@ import (
 		let marker = ($pw_dir | path join "\#(#Playwright.marker)")
 		let has_chromium = ((glob ($pw_dir | path join "chromium-*" | str replace -a (char -u 5c) "/") | length) > 0)
 		if (not ($marker | path exists)) or (not $has_chromium) {
-		  if $os == "linux" {
-		    ^mise x -- deno run -A --node-modules-dir=none npm:playwright@\#(#Playwright.version) install --with-deps chromium
-		  } else {
-		    ^mise x -- deno run -A --node-modules-dir=none npm:playwright@\#(#Playwright.version) install chromium
-		  }
+		  ^mise x -- deno run -A --node-modules-dir=none npm:playwright@\#(#Playwright.version) install chromium
 		  "" | save -f $marker
 		}
 		let omnishell = (if (($env.OMNISHELL_DIR? | default "") != "") { $env.OMNISHELL_DIR } else { (^mise where github:bonisoft3/omnishell | str trim) })
@@ -236,27 +232,32 @@ import (
 		  let omni_dir = ($served_dir | path join "omnishell")
 		  let scripts_out = ($caddy_dir | path join "release-scripts")
 		  mkdir $tree_dir $caddy_dir $srv_dir
-		  let ep = (open .bayt/bayt.served.json | get dockerfile.epilogue.0)
-		  $ep | parse -r 'install -D -m 644 \\x27(?<src>[^\\x27]+)\\x27 \\x27(?<dst>[^\\x27]+)\\x27' | each {|p|
-		    let s = (if ($p.src | str starts-with "\(omnishell.#Address.home)/") { ($omnishell | path join ($p.src | str replace "\(omnishell.#Address.home)/" "")) } else { ($p.src | str replace "/app/" "") })
-		    let d = ($tree_dir | path join ($p.dst | str replace "\(omnishell.#Address.tree)/" ""))
-		    mkdir ($d | path dirname)
-		    cp -f $s $d
+		  let serving = (open .bayt/serving.json)
+		  if $serving.version != 1 { error make {msg: "unsupported serving input version"} }
+		  $serving.inputs | each {|p|
+		    let runtime = ($p.target | str starts-with "/omnishell/")
+		    let source = (if $runtime { ($omnishell | path join ($p.target | str replace "/omnishell/" "")) } else { $p.file })
+		    let target = ($p.target | str replace -r '^/srv/' '' | str trim --left --char '/')
+		    let dest = ($tree_dir | path join $target)
+		    mkdir ($dest | path dirname)
+		    cp -f $source $dest
 		  } | ignore
-		  for d in ($ep | parse -r 'grep -rqE \\x27\\[\\[:space:\\]\\](?<k>[^=]+)=\\x22(?<v>[^\\x22]*)\\x22\\x27 \\x27[^\\x27]+\\x27 --include=\\x27\\*\\.html\\x27 \\|\\| \\{ echo \\x27(?<msg>[^\\x27]+)\\x27') {
+		  for d in $serving.attributes {
 		    mut matched = false
 		    for f in (glob ($tree_dir | path join "**/*.html" | str replace -a (char -u 5c) "/")) {
 		      let raw = (open --raw $f)
-		      let pat = ('(\\s' + $d.k + '=)\\x22[^\\x22]*\\x22')
-		      let rep = ('$1' + (char dquote) + $d.v + (char dquote))
+		      let pat = ('(\\s' + $d.name + '=)\\x22[^\\x22]*\\x22')
+		      let rep = ('$1' + (char dquote) + $d.value + (char dquote))
 		      let next = ($raw | str replace -a -r $pat $rep)
 		      if $next != $raw { $next | save --raw -f $f }
-		      if ($next =~ ('[\\s]' + $d.k + '=' + (char dquote) + $d.v + (char dquote))) { $matched = true }
+		      if ($next =~ ('[\\s]' + $d.name + '=' + (char dquote) + $d.value + (char dquote))) { $matched = true }
 		    }
-		    if not $matched { error make { msg: $d.msg } }
+		    if not $matched { error make { msg: $"no document carries ($d.name) for door hatch ($d.hatch)" } }
 		  }
-		  let frames = ($ep | parse -r '--frames \\x27(?<f>[^\\x27]+)\\x27' | get f)
-		  ^mise x -- deno run --config ($omnishell | path join "server/deno.json") $"--allow-read=($tree_dir)" $"--allow-write=($tree_dir),($scripts_out)" ($omnishell | path join "server/address.ts") $tree_dir $scripts_out ...($frames | each {|f| ["--frames" $f] } | flatten)
+		  let request = ($served_dir | path join "prepare-request.json")
+		  let result = ($served_dir | path join "prepare-result.json")
+		  {version: 1, operation: 'finalize', tree: $tree_dir, scripts: $scripts_out, binding: {frames: $serving.frames}} | to json | save -f $request
+		  ^mise x -- deno run --frozen --lock ($omnishell | path join "server/deno.lock") --config ($omnishell | path join "server/deno.json") --allow-read --allow-write ($omnishell | path join "server/prepare.ts") --request $request --result $result
 		  glob ($tree_dir | path join "*" | str replace -a (char -u 5c) "/") | each {|item| cp -rf $item $srv_dir } | ignore
 		  if (($tree_dir | path join "omnishell") | path exists) { cp -rf ($tree_dir | path join "omnishell") $omni_dir }
 		  for rdir in [$srv_dir $omni_dir] {
@@ -269,13 +270,22 @@ import (
 		  }
 		}
 		"""
+	// A detached process-compose whose launch is skipped shuts down and takes
+	// its socket with it, so a socket that vanished, or never came, ends the
+	// wait. A failure dumps each process's own tail, so one that exits at start
+	// is not buried under a sibling's restarts. A ready stack prints the door's
+	// origins and the commands that reach it.
 	_localLaunchDo: """
 		if (($env.SAYT_TASK_VERB? | default "") != "launch") or (($env.SAYT_PLATFORM? | default "") != "host") { exit 0 }
 		def dump-logs [work: string] {
-		  for f in ["proc.log" "pc.log"] {
-		    let p = ($work | path join $f)
-		    if ($p | path exists) {
-		      open --raw $p | lines | where (not ($it | str contains "http.log.access")) | last 120 | str join (char nl) | print -e $in
+		  let pc = ($work | path join "pc.log")
+		  if ($pc | path exists) { open --raw $pc | lines | last 60 | str join (char nl) | print -e $in }
+		  let p = ($work | path join "proc.log")
+		  if ($p | path exists) {
+		    let rows = (open --raw $p | lines | where (not ($it | str contains "http.log.access")) | each {|l| try { $l | from json } catch { {process: "", message: $l} } })
+		    for name in ($rows | get -o process | compact | uniq) {
+		      print -e $"--- ($name)"
+		      $rows | where process? == $name | get -o message | compact | last 40 | str join (char nl) | print -e $in
 		    }
 		  }
 		}
@@ -364,9 +374,18 @@ import (
 		  error make {msg: ($e.msg? | default ($e | to text))}
 		}
 		mut ready = false
+		mut listened = false
 		for _ in 1..600 {
 		  sleep 500ms
-		  if $os != "windows" and not ($sock | path exists) { continue }
+		  if $os != "windows" {
+		    if ($sock | path exists) {
+		      $listened = true
+		    } else if $listened or (ps -l | where (($it.command? | default "") | str contains $sock) | is-empty) {
+		      break
+		    } else {
+		      continue
+		    }
+		  }
 		  let res = (do { ^$pc_bin ...$pc_conn process get launch -o json } | complete)
 		  if $res.exit_code != 0 { continue }
 		  let proc = (try { $res.stdout | from json | get -o 0 } catch { null })
@@ -390,6 +409,19 @@ import (
 		  do { ^$pc_bin ...$pc_conn down } | complete
 		  cleanup-work $work
 		  rm -f $sock $state_file
+		} else {
+		  let door_defaults = (open --raw .bayt/process-compose.yaml | parse -r '\(B.cluster.meta.door.env):-(?<p>[0-9]+)' | get p | uniq)
+		  if ($door_defaults | length) != 1 { error make {msg: $"launch@host: .bayt/process-compose.yaml gives \(B.cluster.meta.door.env) ($door_defaults | length) defaults, not one"} }
+		  let door_set = ($env | get -o "\(B.cluster.meta.door.env)" | default "")
+		  let door_port = (if ($door_set | is-empty) { $door_defaults | first } else { $door_set })
+		  let origin_set = ($env.ORIGIN? | default "")
+		  let origin = (if ($origin_set | is-empty) { $"\(B.cluster.meta.door.scheme)://localhost:($door_port)" } else { $origin_set })
+		  let sub_origins = (if ($origin_set | is-empty) { $subs | where ($it | str ends-with ".localhost") | each {|s| $"\(B.cluster.meta.door.scheme)://($s):($door_port)" } } else { [] })
+		  for o in ([$origin] | append $sub_origins) { print $"launch@host: serving ($o)/" }
+		  let pc_cmd = $"MISE_ENV=host mise x -- process-compose ($pc_conn | str join ' ')"
+		  print $"launch@host: processes: ($pc_cmd) process list"
+		  print $"launch@host: logs: ($pc_cmd) process logs <process> -n 100"
+		  print $"launch@host: stop: ($pc_cmd) down"
 		}
 		"""
 	_localIntegrateDo: """
@@ -481,13 +513,13 @@ import (
 	}
 	// mecha's images, named by #DefaultCluster.
 	_mechaContexts: {
-		for s, pin in mecha.published {
+		for s, pin in mecha.published if mecha.#PackageImages[s] == _|_ {
 			"libraries_mecha-\(s)-image": (_switch & {service: "libraries_mecha-\(s)-image", "pin": pin}).out
 		}
 
 		// An image mecha has not published yet builds in the monorepo alone:
 		// elsewhere a build that needs it pulls a reference that names why.
-		for s in list.Concat([mecha.#Images, [if B.cluster.state.events != _|_ for e in mecha.#EventsImages {e}]]) if mecha.published[s] == _|_ {
+		for s in list.Concat([mecha.#Images, [if B.cluster.state.events != _|_ for e in mecha.#EventsImages {e}]]) if mecha.#PackageImages[s] == _|_ if mecha.published[s] == _|_ {
 			"libraries_mecha-\(s)-image": "${MONOREPO_COMPOSE_MODE:-docker-image://unpublished.invalid/mecha-publishes-no-\(s)-image-yet}${MONOREPO_COMPOSE_MODE:+:libraries_mecha-\(s)-image}"
 		}
 	}
@@ -527,7 +559,7 @@ import (
 	// What a stack builds its images from beyond the app: mecha's and
 	// omnishell's targets, with the compose files that declare them.
 	_imageViews: list.Concat([
-		[for s in mecha.#Images {"libraries_mecha-\(s)-image_bayt"}],
+		[for s in mecha.#Images if mecha.#PackageImages[s] == _|_ {"libraries_mecha-\(s)-image_bayt"}],
 		[for s in mecha.#Sourced {"libraries_mecha-\(s)-image_srcs"}],
 		[if B.cluster.state.events != _|_ for s in mecha.#EventsImages for v in ["bayt", "srcs"] {"libraries_mecha-\(s)-image_\(v)"}],
 		[for v in ["srcs", "bayt"] {"\(_omnishell)_\(v)"}],
@@ -614,6 +646,9 @@ import (
 	}
 
 	project: core.#project & sayt.gate & {
+		if B.cluster.meta.served != _|_ {
+			files: "serving.json": {version: 1, inputs: B.cluster.meta.served.inputs, attributes: B.cluster.meta.served.attributes, frames: B.cluster.meta.served.frames}
+		}
 		files: "presentation.json": {
 			dockerfile: """
 				FROM \(B.cluster.surface.targets.caddy.dockerfile.from.name) AS caddy
@@ -830,7 +865,7 @@ import (
 				activate: ""
 				entrypoint: {
 					shell: "nu"
-					do:    "if ('tests/visual-fixture.ts' | path exists) { ^deno run --no-lock --allow-env --allow-net --unsafely-ignore-certificate-errors=caddy,localhost,127.0.0.1 tests/visual-fixture.ts }; let omni = (if (($env.OMNISHELL_DIR? | default '') != '') { $env.OMNISHELL_DIR } else { (^mise where github:bonisoft3/omnishell | str trim) }); ^deno run --node-modules-dir=auto --allow-read --allow-write --allow-net --allow-env --allow-run --allow-sys --allow-ffi --unsafely-ignore-certificate-errors=caddy,localhost,127.0.0.1 ($omni | path join 'check-visual.ts') ."
+					do:    "if ('tests/visual-fixture.ts' | path exists) { ^deno run --no-lock --allow-env --allow-net --unsafely-ignore-certificate-errors=caddy,localhost,127.0.0.1 tests/visual-fixture.ts }; let omni = (if (($env.OMNISHELL_DIR? | default '') != '') { $env.OMNISHELL_DIR } else { (^mise where github:bonisoft3/omnishell | str trim) }); ^deno run --node-modules-dir=auto --allow-all --unsafely-ignore-certificate-errors=caddy,localhost,127.0.0.1 ($omni | path join 'check-visual.ts') ."
 					env: {
 						APP_URL: {peer: "caddy", port: "door", host: "localhost", prefix: "https://"}
 						let door = resilience.resilience.timeouts.door
@@ -893,8 +928,7 @@ import (
 					depends_on: "\(B.meta.app)-launch": condition: "service_healthy"
 					command: [
 						"deno", "run", "--node-modules-dir=auto",
-						"--allow-read", "--allow-write", "--allow-net",
-						"--allow-env", "--allow-run", "--allow-sys",
+						"--allow-all",
 						"--unsafely-ignore-certificate-errors=caddy",
 						"/omnishell/check-visual.ts", ".",
 					]
@@ -1101,6 +1135,7 @@ import (
 				// The appliance runs the airlock as the compose stack does: the
 				// same images' contents as processes beside the database, one
 				// address (127.0.0.1) under each service's compose name.
+				let _renders = B.cluster.surface.targets.render != _|_
 				let _effects = len(B.cluster.state.effects) > 0
 				let _ai = _effects && (len([for e in B.cluster.state.effects if e.ai != _|_ {e}]) > 0 || B.cluster.capabilities.ai != _|_)
 				let _bridges = [for b in B.cluster.state.bridges if list.Contains(b.targets, "docker") {b}]
@@ -1164,6 +1199,7 @@ import (
 				// appliance runs that same process (process-compose.yaml), which what
 				// reads the schema already waits on, over the migrate image's files.
 				let _pgroll = B.cluster.surface.schema.pgroll
+				let _requiredTables = [if len(B.cluster.state.schedules) > 0 {"schedule"}, ""][0]
 				let _db = "postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@database:5432/${POSTGRES_DB:-\(B.meta.app)}"
 				let _ready = {period_seconds: 1, timeout_seconds: 5, failure_threshold: 120}
 
@@ -1187,6 +1223,12 @@ import (
 					processes: {
 						database: {
 							command: (_command & {args: list.Concat([["docker-entrypoint.sh", "postgres"], mecha.#PostgresArgs, ["-c", "fsync=on", "-c", "synchronous_commit=on", "-c", "full_page_writes=on", "-c", "shared_buffers=512MB", "-c", "max_slot_wal_keep_size=${PG_MAX_SLOT_WAL_KEEP_SIZE:-1GB}"]])}).out
+							readiness_probe: {
+								exec: command: (_command & {args: ["sh", "-c", "if [ -n \"$${PGHOST:-}\" ] && [ ! -f /tmp/pronto-db-ready ]; then exit 1; fi; exec pg_isready -h \"$${PRONTO_PGHOST:-127.0.0.1}\" -p \"$${PRONTO_PGPORT:-5432}\" -d \"$${POSTGRES_DB:-\(B.meta.app)}\" -U \"$${POSTGRES_USER:-postgres}\""]}).out
+								period_seconds:    1
+								timeout_seconds:   5
+								failure_threshold: 330
+							}
 						}
 						// The bus keeps what it acknowledged to Conduit across a restart:
 						// its log written before each reply in Debian's directory for it,
@@ -1195,11 +1237,23 @@ import (
 							redis: command: (_command & {literal: true, args: ["sh", "-c", "mkdir -p /var/lib/redis && exec redis-server --port \"$REDIS_PORT\" --save '' --appendonly yes --appendfsync always --aof-load-corrupt-tail-max-size 65536 --maxmemory \"${REDIS_MAXMEMORY:-256mb}\" --maxmemory-policy noeviction --dir /var/lib/redis"]}).out
 						}
 						electric: {
-							command: (_command & {args: ["sh", "-c", "set -eu; lost=$$(psql \"\(_db)\" -XAt -v ON_ERROR_STOP=1 -c \"SELECT 1 FROM pg_replication_slots WHERE slot_name = 'electric_slot_default' AND wal_status = 'lost';\"); if [ \"$$lost\" = \"1\" ]; then echo 'electric: slot electric_slot_default was lost; dropping it and clearing shape storage to rebuild' >&2; psql \"\(_db)\" -X -v ON_ERROR_STOP=1 -c \"SELECT pg_drop_replication_slot('electric_slot_default');\"; rm -rf \"${PGDATA:-/var/lib/pgsql/data}/electric\"; fi; exec env \"DATABASE_URL=postgresql://electric:${ELECTRIC_PASSWORD:-dev-electric-password}@127.0.0.1:5432/${POSTGRES_DB:-\(B.meta.app)}?sslmode=disable\" \"ELECTRIC_SECRET=${ELECTRIC_SECRET:-dev-electric-secret}\" ELECTRIC_MANUAL_TABLE_PUBLISHING=true ELECTRIC_PORT=3002 \"ELECTRIC_STORAGE_DIR=${PGDATA:-/var/lib/pgsql/data}/electric\" LD_LIBRARY_PATH=/electric-libs ELIXIR_ERL_OPTIONS=+fnu /electric-app/bin/entrypoint start"]}).out
+							readiness_probe: _ready & {exec: command: "httpcheck http://127.0.0.1:3002/v1/health"}
+							command: (_command & {args: ["sh", "-c", "set -eu; case \"$${PGHOST:-}\" in /*) echo \"electric: PGHOST is a Unix socket directory ($$PGHOST); Electric requires TCP (use the Cloud SQL Auth Proxy sidecar with PGHOST=127.0.0.1)\" >&2; exit 1;; esac; db=\"$${PRONTO_ADMIN_DB_URL:-\(_db)}\"; edb=\"$${PRONTO_ELECTRIC_DB_URL:-postgresql://electric:$${ELECTRIC_PASSWORD:-dev-electric-password}@127.0.0.1:5432/$${POSTGRES_DB:-\(B.meta.app)}?sslmode=disable}\"; edir=\"$${PRONTO_ELECTRIC_STORAGE_DIR:-$${PGDATA:-/var/lib/pgsql/data}/electric}\"; lost=$$(psql \"$$db\" -XAt -v ON_ERROR_STOP=1 -c \"SELECT 1 FROM pg_replication_slots WHERE slot_name = 'electric_slot_default' AND wal_status = 'lost';\"); if [ \"$$lost\" = \"1\" ]; then echo 'electric: slot electric_slot_default was lost; dropping it and clearing shape storage to rebuild' >&2; psql \"$$db\" -X -v ON_ERROR_STOP=1 -c \"SELECT pg_drop_replication_slot('electric_slot_default');\"; rm -rf \"$$edir\"; fi; exec env \"DATABASE_URL=$$edb\" \"ELECTRIC_SECRET=${ELECTRIC_SECRET:-dev-electric-secret}\" ELECTRIC_MANUAL_TABLE_PUBLISHING=true ELECTRIC_PORT=3002 \"ELECTRIC_STORAGE_DIR=$$edir\" LD_LIBRARY_PATH=/electric-libs ELIXIR_ERL_OPTIONS=+fnu /electric-app/bin/entrypoint start"]}).out
+						}
+						// Large subset predicates exceed Bandit's HTTP/1 request line bound.
+						caddy: environment: ["PRONTO_UPSTREAM_ELECTRIC=h2c://127.0.0.1:3002", if _renders {"PRONTO_UPSTREAM_RENDER=127.0.0.1:8090"}]
+						if _renders {
+							render: {
+								command: (_command & {literal: true, args: ["sh", "-c", "exec /usr/local/bin/render-deno \(omnishell.#Render.serveArgs)"]}).out
+								working_dir: omnishell.#Render.workdir
+								shutdown: {signal: 15, timeout_seconds: 3}
+								environment: ["DENO_DIR=/render-deno-dir", "ENTRY=/render/entry.html", "PORT=8090", "DOOR=http://127.0.0.1:${PORT:-8080}"]
+								readiness_probe: _ready & {exec: command: "httpcheck http://127.0.0.1:8090/health"}
+							}
 						}
 						if _effects {
 							"airlock-upgrade": {
-								command: (_command & {args: ["psql", _db, "-X", "--set=ON_ERROR_STOP=1", "--single-transaction", "--file=/airlock-upgrade.sql"]}).out
+								command: (_command & {args: ["sh", "-c", "exec psql \"$${PRONTO_ADMIN_DB_URL:-\(_db)}\" -X --set=ON_ERROR_STOP=1 --single-transaction --file=/airlock-upgrade.sql"]}).out
 								depends_on: database: condition: "process_healthy"
 							}
 							for c, a in _containers {
@@ -1223,13 +1277,13 @@ import (
 								availability:    {restart: "on_failure", exit_on_end: true}
 							}
 							airlock: {
-								command:     (_command & {args: ["airlock-deno", "run", "--frozen", "--unstable-worker-options", "--allow-net=database:\(mecha.#AppliancePort.database),airlock-mesh:\(mecha.#AppliancePort.meshHttp),0.0.0.0:\(mecha.#AppliancePort.airlock)", "--allow-read", "--allow-env", "--allow-sys", "main.ts"]}).out
+								command:     (_command & {args: ["sh", "-c", "allow_net=\"$${PRONTO_AIRLOCK_ALLOW_NET:-database:\(mecha.#AppliancePort.database),airlock-mesh:\(mecha.#AppliancePort.meshHttp),0.0.0.0:\(mecha.#AppliancePort.airlock)}\"; case \"$${PGHOST:-}\" in /*) exec airlock-deno run --frozen --unstable-worker-options \"--allow-net=$$allow_net\" \"--allow-write=$$PGHOST\" --allow-read --allow-env --allow-sys main.ts;; *) exec airlock-deno run --frozen --unstable-worker-options \"--allow-net=$$allow_net\" --allow-read --allow-env --allow-sys main.ts;; esac"]}).out
 								working_dir: "/app/airlock"
 								// A release's airlock, which takes no development seal key
 								// whatever the base's environment says (seal.ts sealLocal):
 								// process-compose appends this list to the base's.
 								environment: list.Concat([
-									["DATABASE_URL=\(_db)", "MESH_URL=http://airlock-mesh:\(mecha.#AppliancePort.meshHttp)", "AIRLOCK_DIR=/airlock", "DENO_DIR=/airlock-deno-dir", "PORT=\(mecha.#AppliancePort.airlock)", "AIRLOCK_RELEASE=docker", "AIRLOCK_SEAL_DEV="],
+									["DATABASE_URL=${PRONTO_ADMIN_DB_URL}", "MESH_URL=http://airlock-mesh:\(mecha.#AppliancePort.meshHttp)", "AIRLOCK_DIR=/airlock", "DENO_DIR=/airlock-deno-dir", "PORT=\(mecha.#AppliancePort.airlock)", "AIRLOCK_RELEASE=docker", "AIRLOCK_SEAL_DEV="],
 									[if len(B.cluster.state.bridges) > 0 {"AIRLOCK_TARGET=docker"}],
 								])
 								depends_on: {
@@ -1247,7 +1301,7 @@ import (
 								// volume mounted there, the image holds none.
 								command:     (_command & {literal: true, args: ["sh", "-c", "mkdir -p /var/lib/lake && exec lake-deno run --frozen --allow-ffi --allow-read --allow-write --allow-net --allow-env --allow-sys main.ts"]}).out
 								working_dir: "/lake-app"
-								environment: ["LAKE_CATALOG=postgresql://lake@database:\(mecha.#AppliancePort.database)/lake", "PGPASSWORD=${LAKE_PASSWORD:-\(mecha.#DevLakePassword)}", "LAKE_DATA=/var/lib/lake", "DENO_DIR=/lake-deno-dir"]
+								environment: ["LAKE_CATALOG=${PRONTO_LAKE_CATALOG}", "PGPASSWORD=${LAKE_PASSWORD:-\(mecha.#DevLakePassword)}", "LAKE_DATA=/var/lib/lake", "DENO_DIR=/lake-deno-dir"]
 								// Its health reads the catalog, queued behind maintenance.
 								readiness_probe: {period_seconds: 5, timeout_seconds: 30, failure_threshold: 120, exec: command: "httpcheck http://127.0.0.1:\(mecha.#LakePort)/health"}
 								availability: {restart: "on_failure", exit_on_end: true}
@@ -1339,7 +1393,7 @@ import (
 				// start (seal.ts refuseDevKey); this refuses its usual spellings, the
 				// bytes it decodes to in either base64 alphabet, before anything runs.
 				// Nor does it take the local stack's word that it is the local stack.
-				let _devSealCheck = [if list.Contains(_secrets, "AIRLOCK_SEAL_KEY") {"'[ -z \"${AIRLOCK_SEAL_DEV:-}\" ] || { echo \"appliance: AIRLOCK_SEAL_DEV says this is the local stack, which seals to the development key: unset it\" >&2; exit 1; }' 'for k in AIRLOCK_SEAL_KEY AIRLOCK_SEAL_KEY_PREVIOUS; do' '  eval \"v=\\${$k:-}\"' '  s=$(printf %s \"$v\" | tr -d \" \\t\\r\\n=\" | tr -- -_ +/)' '  while [ $(( ${#s} % 4 )) -ne 0 ]; do s=\"$s=\"; done' '  [ -z \"$s\" ] || [ \"$(printf %s \"$s\" | base64 -d 2>/dev/null | sha256sum | cut -d\" \" -f1)\" != \(hex.Encode(sha256.Sum256(base64.Decode(null, mecha.#DevSealKey)))) ] || { echo \"appliance: $k is the development key in the repository: give the appliance a key of its own\" >&2; exit 1; }' 'done' "}, ""][0]
+				let _devSealCheck = [if list.Contains(_secrets, "AIRLOCK_SEAL_KEY") {"'[ -z \"${AIRLOCK_SEAL_DEV:-}\" ] || { echo \"appliance: AIRLOCK_SEAL_DEV says this is the local stack, which seals to the development key: unset it\" >&2; exit 1; }' 'for k in AIRLOCK_SEAL_KEY AIRLOCK_SEAL_KEY_PREVIOUS; do' '  eval \"v=\\${$k:-}\"' '  s=$(printf %s \"$v\" | tr -d \" \\t\\r\\n=\" | tr -- -_ +/)' '  while [ $(( ${#s} % 4 )) -ne 0 ]; do s=\"$s=\"; done' '  [ -z \"$s\" ] || [ \"$(printf %s \"$s\" | base64 -d 2>/dev/null | (command -v sha256sum >/dev/null 2>&1 && sha256sum || shasum -a 256) | cut -d\" \" -f1)\" != \(hex.Encode(sha256.Sum256(base64.Decode(null, mecha.#DevSealKey)))) ] || { echo \"appliance: $k is the development key in the repository: give the appliance a key of its own\" >&2; exit 1; }' 'done' "}, ""][0]
 
 				// The door's port, which the one starting the appliance may move, is
 				// no port a bridge's process of it listens on.
@@ -1353,6 +1407,7 @@ import (
 						// Image-only: these images keep their files outside the
 						// monorepo tree, which a workdir dependency copies.
 						if B.cluster.meta.served != _|_ {[":served-release:outs"]},
+						if _renders {[":render:outs"]},
 						if B.cluster.capabilities.auth {[":auth:outs"]},
 						if _effects {[":airlock:outs", ":airlock-mesh:outs", ":airlock-upgrade:outs"]},
 						if _capture {[":mesh-events:outs", ":conduit:outs"]},
@@ -1418,6 +1473,7 @@ import (
 							if _pgroll != _|_ {[
 								{from: {ref: ":\(_pgroll.target)"}, srcs: [_pgroll.dir], dst: _pgroll.dir},
 								{from: {ref: ":\(_pgroll.target)"}, srcs: ["/migrate.sh"], dst: "/migrate.sh"},
+								{from: {ref: ":\(_pgroll.target)"}, srcs: ["/pgroll-history.sql"], dst: "/pgroll-history.sql"},
 								{from: {ref: ":\(_pgroll.target)"}, srcs: ["/usr/local/bin/pgroll"], dst: "/usr/local/bin/pgroll"},
 							]},
 							// The airlock's own Deno and cache, apart from auth's, the
@@ -1442,9 +1498,7 @@ import (
 								{from: {ref: ":mesh-events"}, srcs: ["/dapr/components/"], dst: "/mesh-events/dapr/components/"},
 								{from: {ref: ":conduit"}, srcs: ["/app/conduit"], dst: "/usr/local/bin/conduit"},
 								{from: {ref: ":conduit"}, srcs: ["/app/connectors/"], dst: "/usr/local/bin/"},
-								// The pipelines alone: the app's own docker/Caddyfile, which the
-								// door prefers where it is, would bring back the renderer the
-								// appliance's edited one drops.
+								// The door uses the packaged config at /etc/caddy/Caddyfile.
 								{srcs: ["docker/*.yaml"], dst: "docker/"},
 							]},
 							if _streams {[
@@ -1476,12 +1530,18 @@ import (
 									{from: {ref: ":risingwave"}, srcs: ["/lib/*-linux-gnu/libpython3.12.so.1*", "/lib/*-linux-gnu/libexpat.so.1*"], dst: "/risingwave/lib/"},
 									{from: {ref: ":risingwave"}, srcs: ["/usr/lib/jvm/java-21-openjdk-*/bin"], dst: "/risingwave/jre/bin"},
 									{from: {ref: ":risingwave"}, srcs: ["/usr/lib/jvm/java-21-openjdk-*/conf"], dst: "/risingwave/jre/conf"},
-									{from: {ref: ":risingwave"}, srcs: ["/usr/lib/jvm/java-21-openjdk-*/lib"], dst: "/risingwave/jre/lib"},
+									{from: {ref: ":risingwave"}, srcs: ["/usr/lib/jvm/java-21-openjdk-*/lib"], exclude: ["**/src.zip"], dst: "/risingwave/jre/lib"},
 									{from: {ref: ":risingwave"}, srcs: ["/etc/java-21-openjdk"], dst: "/etc/java-21-openjdk"},
 									{from: {ref: ":risingwave"}, srcs: ["/etc/ssl/certs/java"], dst: "/etc/ssl/certs/java"},
 								]},
 								[for f in _computed {srcs: [f], dst: f}],
 							])},
+							if _renders {[
+								{from: {ref: ":render"}, srcs: ["/usr/bin/deno"], dst: "/usr/local/bin/render-deno"},
+								{from: {ref: ":render"}, srcs: ["/deno-dir"], dst: "/render-deno-dir"},
+								{from: {ref: ":render"}, srcs: ["/render/plugins"], dst: "/render/plugins"},
+								{from: {ref: ":served-release"}, srcs: ["/served/shell/index.html"], dst: "/render/entry.html"},
+							]},
 							// The lake writer, with its own Deno, cache and installed
 							// extensions, and Vector with the config its image holds.
 							if _events {[
@@ -1526,7 +1586,7 @@ import (
 							if _risingwave {[
 								"ENV DUCKSTREAM_ENGINE=risingwave",
 								"ENV RISINGWAVE_URL=http://risingwave:4566",
-								#"RUN printf '%s\n' '#!/bin/sh' 'set -eu' 'dir="${COMPUTE_STATE_DIR:-/var/lib/duckstream}/risingwave"' 'mkdir -p "$dir/state_store"' 'printf "%s\n" "[meta]" "full_gc_interval_sec = 60" "vacuum_interval_sec = 15" "gc_history_retention_time_sec = 0" "clean_all_foreground_jobs_on_recovery = true" "" "[meta.developer]" "actor_cnt_per_worker_parallelism_soft_limit = 1000" "actor_cnt_per_worker_parallelism_hard_limit = 4000" "" "[streaming]" "in_flight_barrier_nums = 256" "" "[streaming.developer]" "enable_snapshot_backfill = false" "" "[storage]" "shared_buffer_min_batch_flush_size_mb = 32" > "$dir/risingwave.toml"' 'compute_mem="${RISINGWAVE_MEMORY_BYTES:-1342177280}"' 'parallelism="${RISINGWAVE_PARALLELISM:-2}"' 'exec /risingwave/bin/risingwave standalone --config-path "$dir/risingwave.toml" \' '  --meta-opts="--listen-addr 127.0.0.1:5690 --advertise-addr 127.0.0.1:5690 --backend sqlite --sql-endpoint $dir/metadata.db --state-store hummock+fs://$dir/state_store --data-directory hummock_001" \' '  --compute-opts="--listen-addr 127.0.0.1:5688 --meta-address http://127.0.0.1:5690 --total-memory-bytes $compute_mem --role both --parallelism $parallelism" \' '  --frontend-opts="--listen-addr 0.0.0.0:4566 --meta-addr http://127.0.0.1:5690 --frontend-total-memory-bytes 268435456" \' '  --compactor-opts="--listen-addr 127.0.0.1:6660 --meta-address http://127.0.0.1:5690 --compactor-total-memory-bytes 1073741824 --compactor-meta-cache-memory-bytes 67108864"' > /usr/local/bin/appliance-risingwave.sh && chmod 755 /usr/local/bin/appliance-risingwave.sh"#,
+								#"RUN printf '%s\n' '#!/bin/sh' 'set -eu' 'dir="${COMPUTE_STATE_DIR:-/var/lib/duckstream}/risingwave"' 'mkdir -p "$dir/state_store"' 'printf "%s\n" "[meta]" "full_gc_interval_sec = 60" "vacuum_interval_sec = 15" "gc_history_retention_time_sec = 0" "clean_all_foreground_jobs_on_recovery = false" "" "[meta.developer]" "actor_cnt_per_worker_parallelism_soft_limit = 1000" "actor_cnt_per_worker_parallelism_hard_limit = 4000" "" "[streaming]" "in_flight_barrier_nums = 256" "" "[streaming.developer]" "enable_snapshot_backfill = false" "" "[storage]" "shared_buffer_min_batch_flush_size_mb = 32" > "$dir/risingwave.toml"' 'compute_mem="${RISINGWAVE_MEMORY_BYTES:-1342177280}"' 'parallelism="${RISINGWAVE_PARALLELISM:-2}"' 'exec /risingwave/bin/risingwave standalone --config-path "$dir/risingwave.toml" \' '  --meta-opts="--listen-addr 127.0.0.1:5690 --advertise-addr 127.0.0.1:5690 --backend sqlite --sql-endpoint $dir/metadata.db --state-store hummock+fs://$dir/state_store --data-directory hummock_001" \' '  --compute-opts="--listen-addr 127.0.0.1:5688 --meta-address http://127.0.0.1:5690 --total-memory-bytes $compute_mem --role both --parallelism $parallelism" \' '  --frontend-opts="--listen-addr 0.0.0.0:4566 --meta-addr http://127.0.0.1:5690 --frontend-total-memory-bytes 268435456" \' '  --compactor-opts="--listen-addr 127.0.0.1:6660 --meta-address http://127.0.0.1:5690 --compactor-total-memory-bytes 1073741824 --compactor-meta-cache-memory-bytes 67108864"' > /usr/local/bin/appliance-risingwave.sh && chmod 755 /usr/local/bin/appliance-risingwave.sh"#,
 							]},
 							if _capture {[
 								"ENV MECHA_MESH_DIR=/mesh-events",
@@ -1544,14 +1604,13 @@ import (
 								"ENV CRUD_HTTP_PORT=3000",
 								"ENV CRUD_ADMIN_PORT=3001",
 								"ENV ELECTRIC_HTTP_PORT=3002",
-								"ENV PRONTO_UPSTREAM_ELECTRIC=127.0.0.1:3002",
+								"ENV PRONTO_UPSTREAM_ELECTRIC=h2c://127.0.0.1:3002",
 								"ENV AUTH_HTTP_PORT=9999",
 								"ENV CADDY_HTTP_PORT=8080",
 								"ENV PORT=8080",
 								"ENV ORIGIN=http://localhost:8080",
 								"ENV CADDY_TLS_HOST_PORT=8080",
-								// The door's own config, edited below: an app's docker/Caddyfile,
-								// which caddy prefers where a tree brings it, keeps the renderer.
+								// Pin the door to its packaged config.
 								"ENV CADDY_CONFIG_FILE=/etc/caddy/Caddyfile",
 								"ENV CADDY_DATA_HOME=/var/lib/caddy",
 							],
@@ -1565,20 +1624,151 @@ import (
 						])
 						epilogue: [
 							// The temporary server starts with the server's options.
-							#"RUN printf '%s\n' '#!/bin/sh' 'set -e' 'if [ "$1" = "postgres" ]; then shift; fi' 'export PGDATA="${PGDATA:-/var/lib/pgsql/data}"' 'export POSTGRES_DB="${POSTGRES_DB:-\#(B.meta.app)}"' 'export PATH="/usr/lib/postgresql/\#(mecha.#AppliancePostgres)/bin:$PATH"' 'q=$(printf "\047")' 'if [ ! -s "$PGDATA/PG_VERSION" ]; then' '  mkdir -p "$PGDATA" /run/postgresql' '  chown -R postgres:postgres "$PGDATA" /run/postgresql' '  setpriv --reuid=postgres --regid=postgres --clear-groups initdb -D "$PGDATA" --no-sync --encoding=UTF8 --auth=trust --locale-provider=icu --icu-locale=und --locale=C' '  setpriv --reuid=postgres --regid=postgres --clear-groups pg_ctl -D "$PGDATA" -w -o "-c listen_addresses='\'''\'' $*" start' '  if [ "$POSTGRES_DB" != "postgres" ]; then setpriv --reuid=postgres --regid=postgres --clear-groups psql -U postgres -d postgres -c "CREATE DATABASE \"$POSTGRES_DB\""; fi' '  setpriv --reuid=postgres --regid=postgres --clear-groups psql -U postgres -d "$POSTGRES_DB" -c "CREATE TABLE IF NOT EXISTS _pronto_migrations (name text primary key, applied_at timestamptz default now())"' '  for f in /docker-entrypoint-initdb.d/*.sql; do' '    if [ -f "$f" ]; then' '      echo "Applying $f..."' '      setpriv --reuid=postgres --regid=postgres --clear-groups psql -v ON_ERROR_STOP=1 -U postgres -d "$POSTGRES_DB" -f "$f"' '      base=$(basename "$f")' '      setpriv --reuid=postgres --regid=postgres --clear-groups psql -U postgres -d "$POSTGRES_DB" -c "INSERT INTO _pronto_migrations (name) VALUES ($q$base$q) ON CONFLICT DO NOTHING"' '    fi' '  done' '  setpriv --reuid=postgres --regid=postgres --clear-groups pg_ctl -D "$PGDATA" -m fast -w stop' 'else' '  setpriv --reuid=postgres --regid=postgres --clear-groups pg_ctl -D "$PGDATA" -w -o "-c listen_addresses='\'''\'' $*" start' '  setpriv --reuid=postgres --regid=postgres --clear-groups psql -U postgres -d "$POSTGRES_DB" -c "CREATE TABLE IF NOT EXISTS _pronto_migrations (name text primary key, applied_at timestamptz default now())"' '  for f in /docker-entrypoint-initdb.d/*.sql; do' '    if [ -f "$f" ]; then' '      base=$(basename "$f")' '      case "$base" in *seed*) continue;; esac' '      applied=$(setpriv --reuid=postgres --regid=postgres --clear-groups psql -t -A -U postgres -d "$POSTGRES_DB" -c "SELECT count(*) FROM _pronto_migrations WHERE name = $q$base$q")' '      if [ "$applied" = "0" ]; then' '        echo "Applying pending migration $f..."' '        setpriv --reuid=postgres --regid=postgres --clear-groups psql -v ON_ERROR_STOP=1 -U postgres -d "$POSTGRES_DB" -f "$f"' '        setpriv --reuid=postgres --regid=postgres --clear-groups psql -U postgres -d "$POSTGRES_DB" -c "INSERT INTO _pronto_migrations (name) VALUES ($q$base$q)"' '      fi' '    fi' '  done' '  setpriv --reuid=postgres --regid=postgres --clear-groups pg_ctl -D "$PGDATA" -m fast -w stop' 'fi' 'exec setpriv --reuid=postgres --regid=postgres --clear-groups postgres -D "$PGDATA" -c listen_addresses=127.0.0.1 "$@"' > /usr/local/bin/docker-entrypoint.sh && chmod 755 /usr/local/bin/docker-entrypoint.sh"#,
+							#"RUN printf '%s\n' '#!/bin/sh' 'set -e' 'if [ "$1" = "postgres" ]; then shift; fi' 'if [ -n "${PGHOST:-}" ]; then' '  rm -f /tmp/pronto-db-ready' '  /usr/local/bin/appliance-external-initdb.sh' '  touch /tmp/pronto-db-ready' '  trap '\''rm -f /tmp/pronto-db-ready; exit 0'\'' INT TERM' '  while true; do sleep 60 & wait $!; done' 'fi' 'export PGDATA="${PGDATA:-/var/lib/pgsql/data}"' 'export POSTGRES_DB="${POSTGRES_DB:-\#(B.meta.app)}"' 'export PATH="/usr/lib/postgresql/\#(mecha.#AppliancePostgres)/bin:$PATH"' 'q=$(printf "\047")' 'if [ ! -s "$PGDATA/PG_VERSION" ]; then' '  mkdir -p "$PGDATA" /run/postgresql' '  chown -R postgres:postgres "$PGDATA" /run/postgresql' '  setpriv --reuid=postgres --regid=postgres --clear-groups initdb -D "$PGDATA" --no-sync --encoding=UTF8 --auth=trust --locale-provider=icu --icu-locale=und --locale=C' '  setpriv --reuid=postgres --regid=postgres --clear-groups pg_ctl -D "$PGDATA" -w -o "-c listen_addresses='\'''\'' $*" start' '  if [ "$POSTGRES_DB" != "postgres" ]; then setpriv --reuid=postgres --regid=postgres --clear-groups psql -U postgres -d postgres -c "CREATE DATABASE \"$POSTGRES_DB\""; fi' '  setpriv --reuid=postgres --regid=postgres --clear-groups psql -U postgres -d "$POSTGRES_DB" -c "CREATE TABLE IF NOT EXISTS _pronto_migrations (name text primary key, applied_at timestamptz default now())"' '  for f in /docker-entrypoint-initdb.d/*.sql; do' '    if [ -f "$f" ]; then' '      echo "Applying $f..."' '      setpriv --reuid=postgres --regid=postgres --clear-groups psql -v ON_ERROR_STOP=1 -U postgres -d "$POSTGRES_DB" -f "$f"' '      base=$(basename "$f")' '      setpriv --reuid=postgres --regid=postgres --clear-groups psql -U postgres -d "$POSTGRES_DB" -c "INSERT INTO _pronto_migrations (name) VALUES ($q$base$q) ON CONFLICT DO NOTHING"' '    fi' '  done' '  setpriv --reuid=postgres --regid=postgres --clear-groups pg_ctl -D "$PGDATA" -m fast -w stop' 'else' '  setpriv --reuid=postgres --regid=postgres --clear-groups pg_ctl -D "$PGDATA" -w -o "-c listen_addresses='\'''\'' $*" start' '  setpriv --reuid=postgres --regid=postgres --clear-groups psql -U postgres -d "$POSTGRES_DB" -c "CREATE TABLE IF NOT EXISTS _pronto_migrations (name text primary key, applied_at timestamptz default now())"' '  for f in /docker-entrypoint-initdb.d/*.sql; do' '    if [ -f "$f" ]; then' '      base=$(basename "$f")' '      case "$base" in *seed*) continue;; esac' '      applied=$(setpriv --reuid=postgres --regid=postgres --clear-groups psql -t -A -U postgres -d "$POSTGRES_DB" -c "SELECT count(*) FROM _pronto_migrations WHERE name = $q$base$q")' '      if [ "$applied" = "0" ]; then' '        echo "Applying pending migration $f..."' '        setpriv --reuid=postgres --regid=postgres --clear-groups psql -v ON_ERROR_STOP=1 -U postgres -d "$POSTGRES_DB" -f "$f"' '        setpriv --reuid=postgres --regid=postgres --clear-groups psql -U postgres -d "$POSTGRES_DB" -c "INSERT INTO _pronto_migrations (name) VALUES ($q$base$q)"' '      fi' '    fi' '  done' '  setpriv --reuid=postgres --regid=postgres --clear-groups pg_ctl -D "$PGDATA" -m fast -w stop' 'fi' 'exec setpriv --reuid=postgres --regid=postgres --clear-groups postgres -D "$PGDATA" -c listen_addresses=127.0.0.1 "$@"' > /usr/local/bin/docker-entrypoint.sh && chmod 755 /usr/local/bin/docker-entrypoint.sh"#,
 							#"RUN printf '%s\n' '#!/bin/sh' 'if [ "$1" = "microcheck" ]; then' '  shift' '  exec "$@"' 'fi' 'exec "$@"' > /usr/local/bin/bayt && chmod 755 /usr/local/bin/bayt"#,
 							// nu, wherever mise installed it, by its own account.
 							#"RUN cp "$(/root/.local/share/lazybox/bin/nu -c '$nu.current-exe')" /usr/local/bin/nu && chmod 755 /usr/local/bin/nu && /usr/local/bin/nu --version"#,
 							#"RUN printf '%s\n' '#!/bin/sh' 'while [ $# -gt 0 ]; do if [ "$1" = "--" ]; then shift; break; fi; shift; done' 'exec "$@"' > /usr/local/bin/mise && chmod 755 /usr/local/bin/mise"#,
 							"RUN printf '#!/bin/sh\\nexit 0\\n' > /usr/local/bin/task && chmod 755 /usr/local/bin/task",
-							#"RUN printf '%s\n' '#!/bin/sh' 'set -e' 'for n in \#(_hosts); do' '  grep -Eq "^[^#]*[[:space:]]$n([[:space:]]|$)" /etc/hosts || echo "127.0.0.1 $n" >> /etc/hosts || { echo "appliance: cannot name $n in /etc/hosts" >&2; exit 1; }' 'done' \#(_secretCheck)\#(_devSealCheck)'export PORT="${PORT:-8080}"' \#(_portCheck)'export CADDY_HTTP_PORT="${PORT}"' 'export CADDY_TLS_HOST_PORT="${PORT}"' 'if [ -n "$ORIGIN" ]; then' '  if [ -z "$WEBAUTHN_RP_ID" ]; then' '    h="${ORIGIN#*://}"' '    h="${h%%/*}"' '    h="${h%%:*}"' '    if [ -n "$h" ] && [ "$h" != "localhost" ]; then export WEBAUTHN_RP_ID="$h"; fi' '  fi' '  if [ -z "$WEBAUTHN_ORIGIN" ] && [ -n "$WEBAUTHN_RP_ID" ] && [ "$WEBAUTHN_RP_ID" != "localhost" ]; then export WEBAUTHN_ORIGIN="$ORIGIN"; fi' 'fi' 'exec "$@"' > /usr/local/bin/appliance-entrypoint.sh && chmod 755 /usr/local/bin/appliance-entrypoint.sh"#,
+							#"RUN printf '%s\n' '#!/bin/sh' 'set -e' 'urlencode() { LC_ALL=C awk '\''BEGIN { for (i = 1; i < 256; i++) ord[sprintf("%c", i)] = i; s = ARGV[1]; for (i = 1; i <= length(s); i++) { c = substr(s, i, 1); if (c ~ /^[A-Za-z0-9._~-]$/) printf "%s", c; else printf "%%%02X", ord[c] } }'\'' "$1"; }' 'if [ -n "${PGHOST:-}" ]; then' '  PGPORT="${PGPORT:-5432}"' '  DATABASE_PG_PORT="$PGPORT"' '  PGDATABASE="${PGDATABASE:-${POSTGRES_DB:-\#(B.meta.app)}}"' '  POSTGRES_DB="$PGDATABASE"' '  PGUSER="${PGUSER:-${POSTGRES_USER:-postgres}}"' '  POSTGRES_USER="$PGUSER"' '  PGPASSWORD="${PGPASSWORD:-${POSTGRES_PASSWORD:-}}"' '  POSTGRES_PASSWORD="$PGPASSWORD"' '  PGSSLMODE="${PGSSLMODE:-disable}"' '  [ -n "$PGPASSWORD" ] || { echo "appliance: PGPASSWORD (or POSTGRES_PASSWORD) is required when PGHOST is set" >&2; exit 1; }' '  [ -n "${AUTHENTICATOR_PASSWORD:-}" ] || { echo "appliance: AUTHENTICATOR_PASSWORD is required when PGHOST is set" >&2; exit 1; }' '  [ -n "${ELECTRIC_PASSWORD:-}" ] || { echo "appliance: ELECTRIC_PASSWORD is required when PGHOST is set" >&2; exit 1; }' '  export PGHOST PGPORT DATABASE_PG_PORT PGDATABASE POSTGRES_DB PGUSER POSTGRES_USER PGPASSWORD POSTGRES_PASSWORD PGSSLMODE AUTHENTICATOR_PASSWORD ELECTRIC_PASSWORD' '  export PRONTO_PGHOST="$PGHOST" PRONTO_PGPORT="$PGPORT" PRONTO_ELECTRIC_STORAGE_DIR="${ELECTRIC_STORAGE_DIR:-/tmp/electric}"' '  u_user=$(urlencode "$PGUSER")' '  u_pass=$(urlencode "$PGPASSWORD")' '  u_auth=$(urlencode "$AUTHENTICATOR_PASSWORD")' '  u_elec=$(urlencode "$ELECTRIC_PASSWORD")' '  u_db=$(urlencode "$PGDATABASE")' '  u_ssl=$(urlencode "$PGSSLMODE")' '  case "$PGHOST" in' '    /*)' '      u_host=$(urlencode "$PGHOST")' '      export PRONTO_ADMIN_DB_URL="postgres://${u_user}:${u_pass}@/${u_db}?host=${u_host}&port=${PGPORT}&sslmode=${u_ssl}"' '      export PRONTO_CRUD_DB_URI="postgres://authenticator:${u_auth}@/${u_db}?host=${u_host}&port=${PGPORT}&sslmode=${u_ssl}"' '      export PRONTO_ELECTRIC_DB_URL="postgresql://electric:${u_elec}@/${u_db}?host=${u_host}&port=${PGPORT}&sslmode=${u_ssl}"' '      export PRONTO_LAKE_CATALOG="postgresql://lake@/lake?host=${u_host}&port=${PGPORT}&sslmode=${u_ssl}"' '      export PRONTO_AIRLOCK_ALLOW_NET="airlock-mesh:\#(mecha.#AppliancePort.meshHttp),0.0.0.0:\#(mecha.#AppliancePort.airlock)"' '      ;;' '    *)' '      case "$PGHOST" in *:*) host_part="[$PGHOST]";; *) host_part="$PGHOST";; esac' '      export PRONTO_ADMIN_DB_URL="postgres://${u_user}:${u_pass}@${host_part}:${PGPORT}/${u_db}?sslmode=${u_ssl}"' '      export PRONTO_CRUD_DB_URI="postgres://authenticator:${u_auth}@${host_part}:${PGPORT}/${u_db}?sslmode=${u_ssl}"' '      export PRONTO_ELECTRIC_DB_URL="postgresql://electric:${u_elec}@${host_part}:${PGPORT}/${u_db}?sslmode=${u_ssl}"' '      export PRONTO_LAKE_CATALOG="postgresql://lake@${host_part}:${PGPORT}/lake?sslmode=${u_ssl}"' '      export PRONTO_AIRLOCK_ALLOW_NET="${host_part}:${PGPORT},airlock-mesh:\#(mecha.#AppliancePort.meshHttp),0.0.0.0:\#(mecha.#AppliancePort.airlock)"' '      ;;' '  esac' 'else' '  POSTGRES_USER="${POSTGRES_USER:-postgres}"' '  POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-postgres}"' '  POSTGRES_DB="${POSTGRES_DB:-\#(B.meta.app)}"' '  AUTHENTICATOR_PASSWORD="${AUTHENTICATOR_PASSWORD:-dev-authenticator-password}"' '  ELECTRIC_PASSWORD="${ELECTRIC_PASSWORD:-dev-electric-password}"' '  DATABASE_PG_PORT="${DATABASE_PG_PORT:-5432}"' '  export POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB AUTHENTICATOR_PASSWORD ELECTRIC_PASSWORD DATABASE_PG_PORT' '  export PRONTO_PGHOST=127.0.0.1 PRONTO_PGPORT="$DATABASE_PG_PORT"' '  u_user=$(urlencode "$POSTGRES_USER")' '  u_pass=$(urlencode "$POSTGRES_PASSWORD")' '  u_auth=$(urlencode "$AUTHENTICATOR_PASSWORD")' '  u_elec=$(urlencode "$ELECTRIC_PASSWORD")' '  u_db=$(urlencode "$POSTGRES_DB")' '  export PRONTO_ADMIN_DB_URL="postgres://${u_user}:${u_pass}@127.0.0.1:${DATABASE_PG_PORT}/${u_db}?sslmode=disable"' '  export PRONTO_CRUD_DB_URI="postgres://authenticator:${u_auth}@127.0.0.1:${DATABASE_PG_PORT}/${u_db}"' '  export PRONTO_ELECTRIC_DB_URL="postgresql://electric:${u_elec}@127.0.0.1:${DATABASE_PG_PORT}/${u_db}?sslmode=disable"' '  export PRONTO_ELECTRIC_STORAGE_DIR="${ELECTRIC_STORAGE_DIR:-${PGDATA:-/var/lib/pgsql/data}/electric}"' '  export PRONTO_LAKE_CATALOG="postgresql://lake@database:${DATABASE_PG_PORT}/lake"' '  export PRONTO_AIRLOCK_ALLOW_NET="database:${DATABASE_PG_PORT},127.0.0.1:${DATABASE_PG_PORT},airlock-mesh:\#(mecha.#AppliancePort.meshHttp),0.0.0.0:\#(mecha.#AppliancePort.airlock)"' 'fi' 'case "${1:-}" in */appliance-initdb.sh) exec "$@";; esac' 'for n in \#(_hosts); do' '  [ "$n" = "database" ] && [ -n "${PGHOST:-}" ] && continue; grep -Eq "^[^#]*[[:space:]]$n([[:space:]]|$)" /etc/hosts || echo "127.0.0.1 $n" >> /etc/hosts || { echo "appliance: cannot name $n in /etc/hosts" >&2; exit 1; }' 'done' \#(_secretCheck)\#(_devSealCheck)'export PORT="${PORT:-8080}"' \#(_portCheck)'export CADDY_HTTP_PORT="${PORT}"' 'export CADDY_TLS_HOST_PORT="${PORT}"' 'if [ -n "$ORIGIN" ]; then' '  if [ -z "$WEBAUTHN_RP_ID" ]; then' '    h="${ORIGIN#*://}"' '    h="${h%%/*}"' '    h="${h%%:*}"' '    if [ -n "$h" ] && [ "$h" != "localhost" ]; then export WEBAUTHN_RP_ID="$h"; fi' '  fi' '  if [ -z "$WEBAUTHN_ORIGIN" ] && [ -n "$WEBAUTHN_RP_ID" ] && [ "$WEBAUTHN_RP_ID" != "localhost" ]; then export WEBAUTHN_ORIGIN="$ORIGIN"; fi' 'fi' 'exec "$@"' > /usr/local/bin/appliance-entrypoint.sh && chmod 755 /usr/local/bin/appliance-entrypoint.sh"#,
+							#"""
+								COPY <<'EXTERNAL_INITDB' /usr/local/bin/appliance-external-initdb.sh
+								#!/bin/sh
+								set -eu
+								export LC_ALL=C
+
+								i=0
+								until pg_isready -h "$PGHOST" -p "$PGPORT" -d "$PGDATABASE" -U "$PGUSER" >/dev/null 2>&1; do
+								  i=$((i + 1))
+								  if [ "$i" -ge "${PG_WAIT_SECONDS:-60}" ]; then
+								    echo "appliance: external postgres at $PGHOST:$PGPORT/$PGDATABASE not ready after ${PG_WAIT_SECONDS:-60}s" >&2
+								    pg_isready -h "$PGHOST" -p "$PGPORT" -d "$PGDATABASE" -U "$PGUSER" >&2 || true
+								    exit 1
+								  fi
+								  sleep 1
+								done
+
+								if [ "${PRONTO_INITDB:-}" = "skip" ]; then
+								  marker=$(psql "$PRONTO_ADMIN_DB_URL" -v ON_ERROR_STOP=1 -XtAc "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = current_database()")
+								  if [ "$marker" != "pronto initdb" ]; then
+								    echo "appliance: PRONTO_INITDB=skip but database \"$PGDATABASE\" has not been initialized ('pronto initdb' marker missing)" >&2
+								    exit 1
+								  fi
+								  exit 0
+								fi
+
+								psql "$PRONTO_ADMIN_DB_URL" -v ON_ERROR_STOP=1 -X <<'SQL'
+								DO $$ BEGIN
+								  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = current_user AND (rolsuper OR rolbypassrls)) THEN
+								    EXECUTE format('ALTER ROLE %I BYPASSRLS', current_user);
+								  END IF;
+								END $$;
+								SQL
+
+								marker=$(psql "$PRONTO_ADMIN_DB_URL" -v ON_ERROR_STOP=1 -XtAc "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = current_database()")
+								if [ "$marker" = "pronto initdb" ]; then
+								  echo "initdb: already built"
+								  for f in /docker-entrypoint-initdb.d/005_create_tables.sql /docker-entrypoint-initdb.d/006_policies.sql /docker-entrypoint-initdb.d/007_txid.sql /docker-entrypoint-initdb.d/008_publication.sql /docker-entrypoint-initdb.d/[0-7][0-9][0-9]_mecha_actors.sql; do
+								    if [ -f "$f" ]; then
+								      psql "$PRONTO_ADMIN_DB_URL" -v ON_ERROR_STOP=1 -Xq -f "$f"
+								    fi
+								  done
+								  has_ledger=$(psql "$PRONTO_ADMIN_DB_URL" -v ON_ERROR_STOP=1 -XtAc "SELECT to_regclass('public._pronto_migrations') IS NOT NULL")
+								  if [ "$has_ledger" = "t" ]; then
+								    for f in /docker-entrypoint-initdb.d/*.sql; do
+								      [ -f "$f" ] || continue
+								      base=$(basename "$f")
+								      case "$base" in *seed*|005_create_tables.sql|006_policies.sql|007_txid.sql|008_publication.sql|[0-7][0-9][0-9]_mecha_actors.sql) continue;; esac
+								      applied=$(psql "$PRONTO_ADMIN_DB_URL" -v ON_ERROR_STOP=1 -XtA -v name="$base" <<'SQL'
+								SELECT count(*) FROM _pronto_migrations WHERE name = :'name';
+								SQL
+								)
+								      if [ "$applied" = "0" ]; then
+								        echo "Applying pending migration $f..."
+								        psql "$PRONTO_ADMIN_DB_URL" -v ON_ERROR_STOP=1 -X -f "$f"
+								        psql "$PRONTO_ADMIN_DB_URL" -v ON_ERROR_STOP=1 -X -v name="$base" <<'SQL'
+								INSERT INTO _pronto_migrations (name) VALUES (:'name') ON CONFLICT DO NOTHING;
+								SQL
+								      fi
+								    done
+								  fi
+								else
+								  psql "$PRONTO_ADMIN_DB_URL" -v ON_ERROR_STOP=1 -X -c "CREATE TABLE IF NOT EXISTS _pronto_migrations (name text primary key, applied_at timestamptz default now())"
+								  docker_process_sql() { psql "$PRONTO_ADMIN_DB_URL" -v ON_ERROR_STOP=1 -X "$@"; }
+								  for f in /docker-entrypoint-initdb.d/*; do
+								    [ -f "$f" ] || continue
+								    case "$f" in
+								      *.sql)
+								        echo "Applying $f..."
+								        psql "$PRONTO_ADMIN_DB_URL" -v ON_ERROR_STOP=1 -X -f "$f"
+								        base=$(basename "$f")
+								        psql "$PRONTO_ADMIN_DB_URL" -v ON_ERROR_STOP=1 -X -v name="$base" <<'SQL'
+								INSERT INTO _pronto_migrations (name) VALUES (:'name') ON CONFLICT DO NOTHING;
+								SQL
+								        ;;
+								      *.sh)
+								        echo "Sourcing $f..."
+								        . "$f"
+								        ;;
+								    esac
+								  done
+								  psql "$PRONTO_ADMIN_DB_URL" -v ON_ERROR_STOP=1 -X <<'SQL'
+								DO $$ BEGIN
+								  EXECUTE format('COMMENT ON DATABASE %I IS %L', current_database(), 'pronto initdb');
+								END $$;
+								SQL
+								fi
+
+								psql "$PRONTO_ADMIN_DB_URL" -v ON_ERROR_STOP=1 -X <<'SQL'
+								DO $$
+								DECLARE r text;
+								BEGIN
+								  FOR r IN
+								    SELECT r.rolname
+								    FROM pg_auth_members m
+								    JOIN pg_roles r ON r.oid = m.roleid
+								    JOIN pg_roles a ON a.oid = m.member
+								    WHERE a.rolname = 'authenticator' AND r.rolname <> current_user
+								  LOOP
+								    EXECUTE format('GRANT %I TO %I WITH INHERIT FALSE, SET TRUE', r, current_user);
+								  END LOOP;
+								END $$;
+								SQL
+
+								if [ -f /docker-entrypoint-initdb.d/899_role_passwords.sh ]; then
+								  docker_process_sql() { psql "$PRONTO_ADMIN_DB_URL" -v ON_ERROR_STOP=1 -X "$@"; }
+								  . /docker-entrypoint-initdb.d/899_role_passwords.sh
+								fi
+								EXTERNAL_INITDB
+								"""#,
+							#"""
+								COPY <<'INITDB_JOB' /usr/local/bin/appliance-initdb.sh
+								#!/bin/sh
+								set -eu
+								if [ -z "${PRONTO_ADMIN_DB_URL:-}" ]; then
+								  exec /usr/local/bin/appliance-entrypoint.sh /usr/local/bin/appliance-initdb.sh
+								fi
+								if [ -z "${PGHOST:-}" ]; then
+								  echo "appliance-initdb: PGHOST is required" >&2
+								  exit 1
+								fi
+								/usr/local/bin/appliance-external-initdb.sh
+								if [ -f /airlock-upgrade.sql ]; then
+								  psql "$PRONTO_ADMIN_DB_URL" -X --set=ON_ERROR_STOP=1 --single-transaction --file=/airlock-upgrade.sql
+								fi
+								if [ -f /migrate.sh ]; then
+								  DATABASE_URL="$PRONTO_ADMIN_DB_URL" REQUIRED_TABLES="${REQUIRED_TABLES:-\#(_requiredTables)}" bash /migrate.sh \#([if _pgroll != _|_ {_pgroll.dir}, "/pgroll"][0]) 00_initdb
+								fi
+								if [ -f /timer-check.sql ]; then
+								  psql "$PRONTO_ADMIN_DB_URL" -X --set=ON_ERROR_STOP=1 --single-transaction --file=/timer-check.sql
+								fi
+								INITDB_JOB
+								"""#,
+							"RUN chmod 755 /usr/local/bin/appliance-external-initdb.sh /usr/local/bin/appliance-initdb.sh",
 							#"RUN sed -Ei 's|http://127\.0\.0\.1:\$\{CADDY_HTTP_PORT:-[0-9]+\}/health|http://127.0.0.1:${PORT:-8080}/health|g' /.bayt/process-compose.yaml"#,
 							// The local stack's word that it is the local stack, which the
 							// base's airlock carries for launch@host, goes from the image.
 							if _effects {#"RUN grep -v AIRLOCK_SEAL_DEV /.bayt/process-compose.yaml > /tmp/process-compose.yaml && mv /tmp/process-compose.yaml /.bayt/process-compose.yaml"#},
-							// The appliance runs no renderer: its handler goes, braces counted,
-							// since a handler holds nested blocks a line match would cut short.
-							#"RUN awk 'skip { d += gsub(/\{/, "{") - gsub(/\}/, "}"); if (d <= 0) skip = 0; next } /handle @rendered \{/ { skip = 1; d = 1; next } { print }' /etc/caddy/Caddyfile > /tmp/Caddyfile && mv /tmp/Caddyfile /etc/caddy/Caddyfile"#,
 							for e in B.cluster.state.effects if e.bridge != _|_ for b in _bridges if e.bridge == b.name {
 								let act = [if b.action != _|_ {"/actions/\(b.action)"}, ""][0]
 								let old = "http://\(b.container):\(b.port)\(act)"
@@ -1600,6 +1790,9 @@ import (
 								let _providers = strings.Join([for p, _ in B.cluster.capabilities.signIn {p}], ",")
 								#"RUN nu -c 'let f = "/.bayt/process-compose.yaml"; open $f | update processes.auth.environment {|p| $p.processes.auth.environment | where {|x| not ($x | str starts-with "OIDC_PROVIDERS=") } | append "OIDC_PROVIDERS=${OIDC_PROVIDERS:-\#(_providers)}" } | to yaml | save -f $f'"#
 							},
+							// Point base processes at PRONTO_* DB variables so external PGHOST
+							// rewires them without merging across process-compose -f files.
+							#"RUN nu -c 'let f = "/.bayt/process-compose.yaml"; let doc = (open $f); let procs = ($doc.processes | items {|k, v| let e = ($v | get -o environment); let next = (if $e == null { $v } else if $k in ["auth" "migrate" "conduit" "compute" "airlock"] { $v | upsert environment ($e | where {|x| not ($x | str starts-with "DATABASE_URL=") } | append "DATABASE_URL=${PRONTO_ADMIN_DB_URL}") } else if $k == "electric" { $v | upsert environment ($e | where {|x| not (($x | str starts-with "ADMIN_DATABASE_URL=") or ($x | str starts-with "DATABASE_URL=")) } | append ["ADMIN_DATABASE_URL=${PRONTO_ADMIN_DB_URL}" "DATABASE_URL=${PRONTO_ELECTRIC_DB_URL}"]) } else if $k == "crud" { $v | upsert environment ($e | where {|x| not ($x | str starts-with "PGRST_DB_URI=") } | append "PGRST_DB_URI=${PRONTO_CRUD_DB_URI}") } else if $k in ["timer-check" "airlock-upgrade"] { $v | upsert environment ($e | where {|x| not (($x | str starts-with "PGHOST=") or ($x | str starts-with "PGPORT=") or ($x | str starts-with "PGDATABASE=") or ($x | str starts-with "PGUSER=") or ($x | str starts-with "PGPASSWORD=")) } | append ["PGHOST=${PRONTO_PGHOST}" "PGPORT=${PRONTO_PGPORT}" "PGDATABASE=${POSTGRES_DB}" "PGUSER=${POSTGRES_USER}" "PGPASSWORD=${POSTGRES_PASSWORD}"]) } else { $v }); {key: $k, val: $next} } | reduce -f {} {|it, acc| $acc | insert $it.key $it.val }); $doc | upsert processes $procs | to yaml | save -f $f'"#,
 							// A bridge's port is no port an appliance process takes, the ones bayt
 							// assigns the app included, and no other bridge's.
 							if len(_bridges) > 0 {
@@ -1613,6 +1806,7 @@ import (
 							["/usr/local/bin/process-compose", "up", "-f", "/.bayt/process-compose.yaml"],
 							["-f", "/.bayt/process-compose.appliance.yaml"],
 							["-t=false", "--no-server", "caddy", "electric"],
+							[if _renders {"render"}],
 							[if B.cluster.capabilities.auth {"auth"}],
 							[if _effects {"airlock"}],
 							[if _capture {"conduit"}],

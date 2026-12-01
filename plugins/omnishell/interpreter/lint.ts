@@ -7,6 +7,7 @@ import { referencedChart } from "./row-attachments.js";
 
 import {
   embedDeps,
+  parseMutationWrites,
   machineCandidates,
   machineShape,
   parseEmbeds,
@@ -30,8 +31,6 @@ export type Entity = {
     unique?: boolean;
     default?: string | number | boolean | null;
     defaulted?: boolean;
-    /** What the integer counts, where it counts money (schema.cue #Field). */
-    money?: { currency: string; minorUnits: number };
   }[];
   uniques?: Unique[];
   access?: { mode: string; owner?: string; shared?: unknown };
@@ -226,6 +225,9 @@ export function screenAccess(html: string): { reads: ScreenRead[]; writes: Scree
         stampersOf(template).push(read);
       }
     }
+    const outputs = parseMutationWrites(attrs.get("data-mutation-writes"));
+    if (outputs !== null && (!attrs.has("data-on-mutation") || live === undefined)) throw new Error("data-mutation-writes requires a data-live region with data-on-mutation");
+    for (const table of outputs ?? []) reduce(table);
     if ([...attrs.keys()].some(binds)) {
       if (live !== undefined || near?.live !== undefined) reduce(live ?? near?.live as string);
       else if (near?.named !== undefined) stamped.push(near.named);
@@ -703,32 +705,16 @@ export function formatBindings(html: string): FormatBinding[] {
 
 /** Why a formatted binding cannot resolve what it renders, or null.
  *
- * `money` is the format that needs a declaration: the code and the minor-unit
- * scale ride the column (schema.cue #Field.money), so a binding whose column
- * this cannot find has no currency to render and would show cents as reais.
- * `number` needs nothing but the value, so it is held only to what IS
- * declared — a derived column (data-project's index, count, lanes) is a number
- * the schema never mentions, and refusing it would be a rule about the wrong
- * layer. datetime, plain and an app's own renderer resolve nothing here. */
+ * `number` is held only to numeric columns when the schema declares one — a
+ * derived column (`data-project`'s index, count, lanes) is a number the schema
+ * never mentions, and refusing it would be a rule about the wrong layer.
+ * `datetime`, `date`, `date-medium`, `time`, `language`, `plain`, and app
+ * renderers (such as `money`) resolve no `#Field` constraint here. */
 export function formatLint(b: FormatBinding, entity: Entity | undefined): string | null {
-  if (b.format !== "number" && b.format !== "money") return null;
+  if (b.format !== "number") return null;
   const column = /^\w+$/.test(b.expr) ? entity?.fields.find((f) => f.name === b.expr) : undefined;
-  if (b.format === "number") {
-    if (column === undefined || ["int", "bigint", "int32", "int64", "double", "decimal"].includes(column.type)) return null;
-    return `data-text-format="number" reads {${b.expr}}, which is ${column.type} on "${b.table}"`;
-  }
-  if (b.table === undefined) {
-    return `data-text-format="money" reads {${b.expr}} outside every data-live region: no row, so no column to read a currency off`;
-  }
-  if (entity === undefined) return null;
-  if (column === undefined) {
-    return `data-text-format="money" reads {${b.expr}}, which is not a column of "${b.table}": ` +
-      "money is declared on the column it counts, so an embedded join, a route param or a message cannot carry one";
-  }
-  if (column.money === undefined) {
-    return `data-text-format="money" reads {${b.expr}}, which declares no money: on "${b.table}"`;
-  }
-  return null;
+  if (column === undefined || ["int", "bigint", "int32", "int64", "double", "decimal"].includes(column.type)) return null;
+  return `data-text-format="number" reads {${b.expr}}, which is ${column.type} on "${b.table}"`;
 }
 
 export type KindedRegion = { table: string; whens: (string | undefined)[]; projects?: string[] };
@@ -1174,6 +1160,34 @@ export function kindLint(whens: (string | undefined)[], e: Entity, enumOf: EnumO
     }
   }
   return null;
+}
+
+const ANY_ATTR = /\s([a-zA-Z_:][-a-zA-Z0-9_:.]*)=(?:"([^"]*)"|'([^']*)')/g;
+// Braces around a comparison: what an author writes for "this field equals
+// that value", which PLACEHOLDER does not match, so the binder would leave it
+// in the attribute as written.
+const COMPARISON = /\{\s*([\w.]+)\s*(?:===?|!==?|<=?|>=?)\s*['"]?([^{}'"]*?)['"]?\s*\}/;
+// JSON declarations, whose braces are objects rather than bindings.
+const DECLARATIONS = new Set(["data-machine", "data-project", "data-empty-row", "data-order"]);
+
+/** Every attribute that wraps a comparison in braces, as a refusal naming the
+ * spelling that answers it: a binding interpolates a column and never
+ * evaluates, so the comparison is a derived column (data-project). */
+export function comparisonBindings(html: string): string[] {
+  const out: string[] = [];
+  for (const [, closing, , attrText] of strip(html).matchAll(ANY_TAG)) {
+    if (closing === "/") continue;
+    for (const [, name, dq, sq] of ` ${attrText}`.matchAll(ANY_ATTR)) {
+      if (DECLARATIONS.has(name)) continue;
+      const value = decode(dq ?? sq);
+      const m = COMPARISON.exec(value);
+      if (m === null) continue;
+      out.push(`${name}="${value}" is an expression, and a binding names a column without evaluating: ` +
+        `derive the answer on the region, data-project='{"<name>":{"eq":["${m[1]}","${m[2]}"]}}', ` +
+        `and bind ${name}="{<name>}" (REFERENCE.md#derived-columns)`);
+    }
+  }
+  return out;
 }
 
 /** The slot cardinality witness: the reason a slot's read can never see two

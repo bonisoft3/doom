@@ -27,7 +27,9 @@ app's own columns reflected onto an element so a stylesheet can match them.
 Nothing declares them and nothing here lists them.
 
 A placeholder names one of four things, told apart by prefix in `lookup()`
-(`interpreter/screen.js`); nothing else is admitted inside the braces:
+(`interpreter/screen.js`); nothing else is admitted inside the braces. A
+comparison such as `aria-pressed="{mines == 10}"` is no placeholder, and
+`check markup` refuses it: the answer is a [derived column](#derived-columns).
 
 | Placeholder | Resolves to |
 |---|---|
@@ -106,8 +108,8 @@ Three exceptions, each because the empty string is not "absent":
 | `data-empty-row` | the row a region binds when it has none, resolved against the enclosing row as `data-filter` is — a whole `{col}` keeps its type and null, so a draft nested in the row it edits starts from it. A singleton machine region without this attribute requires a filter pinning `id` and synthesizes a row from the entity's literal field defaults, its filter's equalities and `{[field]: initial}`, in that order. This attribute supplies the whole explicit row |
 | `data-project` | [derived columns](#derived-columns) a region states about its own rows |
 | `data-text` | text interpolation from the bound row or singleton |
-| `data-reads="a,b"` | the foreign tables a reduce this region wakes receives as `context.rows`, read at each step and never subscribed: a change to one does not wake the region |
-| `data-read-<name>` | a named foreign read, resolved per step against the region's current row |
+| `data-reads="a,b"` | whole tables supplied as `context.rows` at each reduce step; their changes wake the region under their durability contract ([[docs/data#The fold seat]]) |
+| `data-read-<name>` | a named foreign read, resolved per step against the region's current row; its source table is also a wake dependency |
 
 A **slot** is a region with no item template; it binds at most one row. Item
 templates are collected with an unscoped `querySelectorAll`, so a region
@@ -147,6 +149,27 @@ The clause set is closed:
 | `{"date": [column, ...]}` | canonical `YYYY-MM-DD` from the first nonblank source in the reader's timezone; a date-only source stays unchanged, and all-blank sources answer blank |
 | `{"changed": [column, ...]}` | `"true"` on the first row or when any named column differs from the previous row in the region's order; `"false"` within a consecutive group |
 
+`eq` compares as text, so an integer column matches a literal: a choice among
+buttons the markup states is one stored field and one clause per button, never
+a stored flag per button kept in step by an invariant.
+
+```html
+<div data-live="game" data-filter="id=eq.game"
+     data-project='{"easy":{"eq":["mines","10"]},"hard":{"eq":["mines","20"]}}'>
+  <template data-item>
+    <div role="group">
+      <button type="button" id="easy" data-on-click="level" aria-pressed="{easy}">Easy</button>
+      <button type="button" id="hard" data-on-click="level" aria-pressed="{hard}">Hard</button>
+    </div>
+  </template>
+</div>
+```
+
+The region is a list over its one row (`data-item`), because a slot refuses a
+projection. Where the options are rows, the clause compares against the
+enclosing row instead, `{"eq": ["id", "{level}"]}` ([a tablist whose tabs are
+rows](docs/accessibility.md#a-tablist-whose-tabs-are-rows)).
+
 `data-display-order="reader_day.asc,competition.asc,kickoff.asc,id.asc"` orders
 only the fetched window: scalar `date` clauses run first, then this order, then
 boundaries, indices and lanes. `data-order` still controls the stored query and
@@ -178,8 +201,7 @@ column ([focus and ARIA](docs/accessibility.md)).
 | `data-text-format="date-medium"` | abbreviated month, numeric day and year in the reader's language and timezone (`Oct 1, 2026` in `en-US`, `1 Oct 2026` in `en-GB`, `1 de out. de 2026` in `pt-BR`); `YYYY-MM-DD` is a civil date and never shifts; missing values are blank. Bare language tags (`en`, `pt`) refine their regional format from `navigator.languages` on browser hydration while keeping SSR/storybook renders pinned |
 | `data-text-format="language"` | the base language of a BCP 47 code in the reader's language (`en-US` becomes “English” in English); custom language names are preserved |
 | `data-text-format="number"` | grouped and punctuated for the reader's language — `1.234,5` to a Brazilian, `1,234.5` to an American |
-| `data-text-format="money"` | the same, with the currency the bound column declares (`#Field.money`). The column is an integer count of minor units and the code and scale are the column's, never the attribute's; a column declaring none is refused at hydration and by `check markup` |
-| `data-text-format="<name>"` | an app renderer, resolved by basename out of the route's `files.renderers` — a pure `(value) => nodes` Jessie module. `interpreter/render.js` owns the node schema, the tag and attribute allowlists, the URL-scheme check and the DOM write, so a renderer emits no markup it was not granted. A name colliding with a built-in is refused |
+| `data-text-format="<name>"` | an app renderer, resolved by basename out of the route's `files.renderers` — a pure `(value) => nodes` Jessie module. `interpreter/render.js` owns the node schema, the tag and attribute allowlists, the URL-scheme check and the DOM write, so a renderer emits no markup it was not granted. Currency and fixed-decimal formatting (such as money preserving trailing zeros) is authored as an app renderer granted `Intl` via `surface.endowments` (for example `shell/renderers/money.js` bound with `data-text-format="money"`). A name colliding with a built-in is refused |
 | `data-value` | bind a form control's value from the row. A control the reader has touched is left alone until its form submits or resets — regions re-bind on any change to their table, so binding through would wipe an unsent edit. Checkboxes are exempt: their value is the state, and a refused toggle must roll back where the reader can see it. In a hidden input, `{now}` is the terminal's clock and `null` is JSON null |
 | `data-value-adapter="<module>"` | the [adapter](#adapters) a control's value crosses |
 
@@ -197,11 +219,13 @@ instant. `data-value-adapter="<module>"` names a Jessie module whose value is
 `{format, parse}` — `format(value, {zone})` fills the control at bind,
 `parse(text, {zone})` makes the column at serialize — one module for both
 directions, because two halves that can drift are two bugs. The reader's zone
-arrives as data. The adapter role is endowed with `Intl` undeclared, every host
+arrives as data, resolved on the first temporal binding and retained for that
+screen render; an explicitly supplied zone takes precedence. Screens with no
+temporal bindings do not initialize a host date formatter. The adapter role
+is endowed with `Intl` undeclared, every host
 default refused: a service names its locale, its `timeZone` and the instant it
 formats, a locale the host lacks throws, and services are constructed with
-`new` (the guard is a subclass that stops a module reading its machine by
-accident, not a sandbox). An adapter stores numbers — the offset `longOffset`
+`new` (the guard wraps each service without exposing its constructor). An adapter stores numbers — the offset `longOffset`
 names — and classifier answers, never a formatter's text, which is the host's
 ICU data. Which instant a daylight-saving gap or overlap means is the module's
 policy. The terminal ships `wallclock.js` (`datetime-local`) from
@@ -378,5 +402,7 @@ A unit declares its seat by its `isolation`, a `realm` (an iframe) or an
 - **`data-t` and `data-msg-attr` for message keys** — a message is another
   placeholder prefix in the one expression the binder already resolves, as a
   route parameter is.
-- **`data-text-format="currency:<col>"`** — a colon is a second grammar inside
-  an attribute value, carrying a fact the column already states.
+- **`aria-pressed="{mines == 10}"`** — an expression grammar inside every
+  attribute, where `data-project`'s `eq` already answers the comparison once
+  per region, as a closed clause set a reviewer can finish reading
+  ([focus and ARIA](docs/accessibility.md#what-the-projection-refuses)).

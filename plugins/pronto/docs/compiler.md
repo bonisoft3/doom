@@ -87,8 +87,7 @@ finding rather than a drift.
 in the program, so nothing executable lives at the rung a person reads.
 `derive.ts` records the hash of every file it read and wrote in
 `.pronto/facts.json`, and `check-facts` refuses to grade facts about a file
-that has since changed. `tests/pairs.yaml`, which the emitter writes from the
-program's tests, has no runner.
+that has since changed.
 
 After drawing generated IR cards and diagrams, the writer refreshes only IR
 claims, nesting, acceptance and diagram facts, artifact hashes, and the served
@@ -109,7 +108,7 @@ two sets, over the kinds and by the rule [SPEC](../SPEC.md#programcue) states.
 | `schema.cue`, `emit.cue` | what may be declared; every output it becomes |
 | `derive.ts`, `write.ts` | what markup and the ir imply; materializing the emission (`.pronto/manifest.json`) |
 | `objects.ts`, `facts.ts`, `check-facts.ts`, `invariants.sql`, `acceptance.ts` | the bijection, the fact store, and the invariants two rungs owe each other |
-| `cel.ts`, `derive-cel.ts`, `cel-emit.ts`, `bounds.ts` | one parse of every `cel:` into `.pronto/cel.json`, and every reading of it |
+| `cel.ts`, `derive-cel.ts`, `cel-emit.ts`, `bounds.ts`, `cel-cases.ts` | one parse of every `cel:` into `.pronto/cel.json`, every reading of it, and the [examples](types-and-identity.md#examples) it is held to |
 | `jessie.ts`, `validations.ts` | what a Jessie module references; what a validation compiles to |
 | `mecha-*.ts`, `mecha-runtime.js`, `check-mecha.ts` | Mecha machines: their SQL, runtime and surface, and the lint over their [contracts](decisions/2026-10-15-machine-contracts.md) |
 | `identity.ts`, `type-*.ts`, `types.cue` | [types and identity](types-and-identity.md) |

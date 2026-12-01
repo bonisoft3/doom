@@ -1414,7 +1414,7 @@ build: (pronto.#DefaultBuild & {"code": code, "loop": loop, "cluster": cluster, 
 
 build: checks: "boot": {
 	browser: true
-	cmds: ["deno run --config tests/deno.json --lock tests/deno.lock --frozen --allow-read --allow-write --allow-net --allow-env --allow-run --allow-sys --unsafely-ignore-certificate-errors=caddy tests/boot.ts"]
+	cmds: ["deno run --config tests/deno.json --lock tests/deno.lock --frozen --allow-all --unsafely-ignore-certificate-errors=caddy tests/boot.ts"]
 	note: "the arena starts a match and renders its scene after terminal lockdown"
 }
 

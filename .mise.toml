@@ -1,4 +1,5 @@
 [settings]
+disable_backends = ["aqua"]
 locked = true
 lockfile = true
 experimental = true

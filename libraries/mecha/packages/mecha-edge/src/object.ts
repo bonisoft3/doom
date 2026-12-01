@@ -58,6 +58,7 @@ export interface EdgeEnv {
 }
 
 export interface EdgeOptions {
+  admin?: EdgeClusterConfig['admin']
   assets: Assets
   /** Server tables that carry shapes, and the shell's schema (shell.json). */
   tables: string[]
@@ -94,7 +95,7 @@ const canonicalKey = (v: unknown) => {
 const earliest = (a: number | null, b: number | null): number | null =>
   a === null ? b : b === null ? a : Math.min(a, b)
 
-export function edgeObject({ assets, tables, schema, storageFormat, machines = {}, functions = {}, effects = {}, clock: clockMode = 'ticker', drains = [], hatches = [], compute }: EdgeOptions) {
+export function edgeObject({ assets, tables, schema, admin, storageFormat, machines = {}, functions = {}, effects = {}, clock: clockMode = 'ticker', drains = [], hatches = [], compute }: EdgeOptions) {
   if (compute?.physicalSnapshots && !compute.reader) throw new Error('physical snapshots require an immutable reader owner')
   // pgl_step reaches the step through the isolate: one set of machines per Worker.
   installHostStep(machines, functions)
@@ -141,7 +142,7 @@ export function edgeObject({ assets, tables, schema, storageFormat, machines = {
         // role: between requests the session holds the service's claims, as
         // the drains state theirs.
         await db.exec(`SELECT set_config('request.jwt.claims', '{"role":"service"}', false)`)
-        await installEngines(db, Object.keys(machines), Object.keys(functions))
+        await installEngines(db, machines, Object.keys(functions))
         const ticks = clockMode === 'ticker' && await hasSchedules(db)
         const env = (name: string) => {
           const v = (this.env as unknown as Record<string, unknown>)[name]
@@ -152,7 +153,7 @@ export function edgeObject({ assets, tables, schema, storageFormat, machines = {
         // the release writes each setting the program gives (bundle/edge.ts).
         const providers = providersFrom(env)
         const cluster = await createEdgeCluster({
-          db, tables, schema, secret: this.env.JWT_SECRET, log: console.error, drains, providers,
+          db, tables, schema, admin, secret: this.env.JWT_SECRET, log: console.error, drains, providers,
           androidApkKeyHashes: env('ANDROID_APK_KEY_HASHES'),
           nativeSchemes: env('NATIVE_SCHEMES'),
           ...(compute ? { compute: {

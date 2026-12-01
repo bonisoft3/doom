@@ -8,8 +8,11 @@ import (
 
 	bayt "bonisoft.org/plugins/bayt/core:bayt"
 	Pnpm "bonisoft.org/plugins/bayt/stacks/pnpm"
+	cluster "bonisoft.org/libraries/mecha:cluster"
 	ivm "bonisoft.org/libraries/mecha/packages/incremental-views:incremental_views"
 )
+
+_published: cluster.#PgliteWorkerd
 
 // @electric-sql/pglite@0.5.17 and the postgres-pglite commit it pins, as
 // GitHub's archives of those commits.
@@ -135,6 +138,15 @@ _build: bayt.#project & {
 					{from: ref: ":dist", srcs: ["/monorepo/\(_build.dir)/dist/"], dst: "/"},
 					{from: ref: ":icu", srcs: ["/monorepo/\(_build.dir)/icu/icu-root.tgz"], dst: "/"},
 				]
+			}
+		}
+
+		// The published package image, pulled by digest for local export to dist/.
+		"pull": {
+			cmd: "builtin": null
+			dockerfile: {
+				from:    name: _published
+				workdir: "/"
 			}
 		}
 	}

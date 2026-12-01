@@ -1437,6 +1437,28 @@ _sqlType: {
 // enters admits that move.
 #ReadAttempts: 5
 
+#stepUpSql: {
+	trusted: *"false" | string
+	policy: omnishell.#StepUp
+	_seconds: strconv.Atoi(strings.TrimRight(policy.maxAge, "sm")) * [if strings.HasSuffix(policy.maxAge, "m") {60}, 1][0]
+	_claims: "nullif(current_setting('request.jwt.claims', true), '')::jsonb"
+	out: """
+		        IF NOT (\(trusted)) AND current_setting('role', true) IS DISTINCT FROM 'service'
+		           AND NOT (current_setting('role', true) = 'none' AND session_user = (SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'airlock')) THEN
+		          IF NOT coalesce(
+		            (\(_claims)->>'sub') <> '' AND (\(_claims)->>'acr') IS DISTINCT FROM '0'
+		            AND (\(_claims)->'amr') @> '["mfa"]'::jsonb
+		            \([if policy.level == "strong" {"AND (" + _claims + "->>'acr') = 'phr'"}, ""][0])
+		            AND CASE WHEN jsonb_typeof(\(_claims)->'auth_time') = 'number'
+		              THEN (\(_claims)->>'auth_time')::numeric BETWEEN floor(extract(epoch FROM statement_timestamp())) - \(_seconds) AND floor(extract(epoch FROM statement_timestamp())) + 30
+		              ELSE false END, false) THEN
+		            RAISE EXCEPTION 'insufficient_user_authentication' USING ERRCODE = 'PT401',
+		              DETAIL = '{"level":"\(policy.level)","maxAge":"\(policy.maxAge)"}';
+		          END IF;
+		        END IF;
+		"""
+}
+
 #invokeEnterSql: {
 	let I = self
 	effect: _
@@ -1454,7 +1476,12 @@ _sqlType: {
 		           AND "name" IN (SELECT "name" FROM "public"."schedule" WHERE "name" = 'airlock' FOR UPDATE SKIP LOCKED);
 		"""
 	_input:  (#jsonbObjectSql & {values: I.effect.input}).out
-	out:     [if I.effect.request != _|_ {_read}, _claim][0]
+	out:     [if I.effect._stepUp != _|_ {(#stepUpSql & {
+		policy: I.effect._stepUp
+		if I.signalled {
+			trusted: "coalesce(current_setting('airlock.signal', true) = jsonb_build_array(TG_TABLE_NAME, '\(I.field)', \(_rowKey), '\(I.state)')::text, false)"
+		}
+	}).out + "\n"}, ""][0] + [if I.effect.request != _|_ {_read}, _claim][0]
 	_n:      [if I.effect.request != _|_ {"NEW.\"\(I.effect.count)\""}, ""][0]
 	_inc:    [if I.effect.request != _|_ {"NEW.\"\(I.effect.incarnation)\""}, ""][0]
 	_rowKey: [if len(I.pk) == 1 {"NEW.\"\(I.pk[0])\"::text"}, "jsonb_build_array(" + strings.Join([for f in I.pk {"NEW.\"\(f)\"::text"}], ", ") + ")::text"][0]
@@ -1495,17 +1522,14 @@ _sqlType: {
 		let idSql = [if sg.id.path != _|_ {"path_id"}, "body #>> '{\(strings.Join(sg.id.body, ","))}'"][0]
 		let invoking = [for sn, st in m.states if st.invoke != _|_ {"'\(sn)'"}]
 
-		// A state that invokes a read refuses a request's anonymous role, which
-		// is the role this function is called under: the move names its table,
-		// its machine's state field, its row and the state it enters for the
-		// interpreter, as a JSON array
-		// no two moves spell alike, for the update alone.
-		let reads = {for sn, st in m.states if st.invoke != _|_ if state.effects[st.invoke.src].request != _|_ {(sn): true}}
+		// The signal authorizes this exact transition, including its external
+		// effect, without granting other rows or machines the same authority.
+		let targets = {for sn, st in m.states if st.invoke != _|_ {(sn): true}}
 		let moves = [for sn, st in m.states if st.on != _|_ if st.on[sg.event] != _|_ {
 			let update = "UPDATE \"\(ent.table)\" SET \"\(m.field)\" = '\(st.on[sg.event])', \"\(sg.count)\" = \"\(sg.count)\" + 1 WHERE \"\(pk)\" = row_key;"
 			"""
 				      IF state_now = '\(sn)' THEN
-				        \([if reads[st.on[sg.event]] != _|_ {"PERFORM set_config('airlock.signal', jsonb_build_array('\(ent.table)', '\(m.field)', row_key::text, '\(st.on[sg.event])')::text, true);\n        \(update)\n        PERFORM set_config('airlock.signal', '', true);"}, update][0])
+				        \([if targets[st.on[sg.event]] != _|_ {"PERFORM set_config('airlock.signal', jsonb_build_array('\(ent.table)', '\(m.field)', row_key::text, '\(st.on[sg.event])')::text, true);\n        \(update)\n        PERFORM set_config('airlock.signal', '', true);"}, update][0])
 				        RETURN 'moved';
 				      END IF;
 				"""
@@ -2346,9 +2370,12 @@ _sqlType: {
 	code!:              _
 	_appMigrations:     #appMigrations & {"code": M.code}
 	_timedMachineNames: [if M.code.state.mecha.rows != _|_ for mn, m in M.code.state.mecha.rows if m._timed {mn}]
-	// The auth plane switches on as one: declaring #App.auth or any entity
-	// access implies the roles and service-token plumbing.
-	_authOn: M.code.capabilities.auth != _|_ || len(M._appMigrations.accessed) > 0
+	// The auth plane switches on as one: declaring #App.auth, any entity
+	// access or any server entity implies the auth service, the roles and
+	// the service-token plumbing. A server entity syncs through a gate the
+	// auth service answers, with the guest session the terminal mints from it
+	// (omnishell's mintGuest), so the data plane never stands without it.
+	_authOn: M._serverOn || len(M._appMigrations.accessed) > 0
 	// The `service` role alone also stands where a schedule or an effect is
 	// declared: the ticker writes its ticks as it.
 	_serviceOn: len(M._timedMachineNames) > 0 || M._authOn || len(M.code.state.schedules) > 0 || [if M.code.state.effects != _|_ {len(M.code.state.effects) > 0}, false][0]
@@ -3564,6 +3591,8 @@ _traceHeader: include_patterns: ["^traceparent$"]
 				ssr: [if S.development if s.prerender {"spa"}, s.ssr][0]
 			}
 
+			if s.streamMutationPrefix != _|_ {streamMutationPrefix: s.streamMutationPrefix}
+
 			// `label` is the default-language spelling and the whole of what an
 			// app with no catalogues carries; `key` names the word in each
 			// catalogue, which the strip reads as a screen reads one.
@@ -3894,7 +3923,8 @@ _traceHeader: include_patterns: ["^traceparent$"]
 		if len([for r in M.raw if r.name == "000_extensions.sql" {r}]) == 0 {"services/database/migrations/000_extensions.sql"},
 		"services/database/migrations/001_roles.sql",
 		"services/database/migrations/002_grants.sql",
-		"services/database/migrations/004_types.sql",
+		// A live baseline keeps the types it applied; later type helpers are a migration's.
+		if len([for r in M.raw if r.name == "004_types.sql" {r}]) == 0 {"services/database/migrations/004_types.sql"},
 		// A live baseline keeps the tables it applied; a later column is a migration's.
 		if len([for r in M.raw if r.name == "005_create_tables.sql" {r}]) == 0 {"services/database/migrations/005_create_tables.sql"},
 		if len(M.accessed) > 0 {"services/database/migrations/006_policies.sql"},
@@ -4067,14 +4097,14 @@ _traceHeader: include_patterns: ["^traceparent$"]
 					ssrOrigin: D.code.meta.ssrOrigin
 				}
 
-				// Portable inputs and results share a snapshot; private rows never ship in a release.
+				// Portable inputs and results share a snapshot; private and internal rows never ship in a release.
 				if len(D.code.state.pipelines)+len(D.code.state.drains)+len(D.code.state.computations) > 0 {
 					derived: {
 						tables: list.SortStrings([for table, _ in {
 							for _, e in D.code.state.entities if e.durability == "live" {(e.table): true}
 							for _, c in D.code.state.computations for entity in c.to {(D.code.state.entities[entity].table): true}
 							for _, c in D.code.state.computations if c.declaredReads != _|_ for table in c.declaredReads {(table): true}
-						} if len([for _, e in D.code.state.entities if e.table == table if e.access != _|_ if e.access.scope == "private" {true}]) == 0 {table}])
+						} if len([for _, e in D.code.state.entities if e.table == table if e.access != _|_ if e.access.scope == "private" || e.access.scope == "internal" {true}]) == 0 {table}])
 						streams: list.SortStrings([for n, _ in D._streams {"\(D.code.meta.name)-\(n)"}])
 					}
 				}
@@ -4250,7 +4280,7 @@ _traceHeader: include_patterns: ["^traceparent$"]
 	cluster!: _
 	// The terminal, whose own statics the build serves from omnishell's image.
 	terminal!: _
-	_hatchDirSet: {for _, h in D.code.capabilities.hatches if h.edge != _|_ {
+	_hatchDirSet: {for _, h in D.code.capabilities.hatches if h.edge != _|_ if h.edge.kind == "worker" {
 		(strings.Split(h.edge.src, "/")[0]): true
 	}}
 	out: prontobuild.#Build & {
@@ -4432,14 +4462,15 @@ _pgrollDir: "services/database/pgroll"
 				tickerCallMs:    resilience.resilience.timeouts.tickerCall * 1000
 			}
 		}
-		// The cluster's auth service and JWT envs follow the program's auth
-		// block; the blob plane follows the program's flag; the data plane
-		// follows #serverOn, so an app with no server-side state is served by
-		// caddy alone. Set here, where the instance is built, because the
-		// same instance reaches the build seat and the emitter; #emit restates
-		// them as constraints.
+		// The cluster's auth service and JWT envs follow the auth plane
+		// (#accessModel._authOn); the blob plane follows the program's flag;
+		// the data plane follows #serverOn, so an app with no server-side
+		// state is served by caddy alone. Set here, where the instance is
+		// built, because the same instance reaches the build seat and the
+		// emitter; #emit restates them as constraints.
 		capabilities: {
-			auth: D.code.capabilities.auth != _|_
+			if D.code.capabilities.admin != _|_ {admin: (#adminPolicy & {code: D.code}).out}
+			auth: _model._authOn
 			if D.code.capabilities.auth != _|_ if D.code.capabilities.auth.providers != _|_ {
 				signIn: (#signIn & {auth: D.code.capabilities.auth}).out
 			}
@@ -4669,25 +4700,19 @@ _pgrollDir: "services/database/pgroll"
 			}
 		}
 
-		// The door's tree as a release (omnishell.#Address): omnishell's tree
-		// from its runtime image, which the monorepo's switch builds from the
-		// checkout, every static placed at its URL's path, then addressed in
-		// place. The door and the renderer copy what it wrote.
+		// Placement is shared; each consumer binds and addresses its own copy.
 		if D._terminal {
-			let _served = {
-				// The release target's ICE servers, for a tree a release ships.
-				_iceServers: *null | [...]
+			let own = [for s in meta.statics if !strings.HasPrefix(s.target, "/omnishell/") {s}]
+			let runtime = [for s in D.statics if strings.HasPrefix(s.target, "/omnishell/") {s}]
+			surface: targets: "served-source": {
 				cmd: "builtin": null
 				activate: ""
-				let own = [for s in meta.statics if !strings.HasPrefix(s.target, "/omnishell/") {s}]
-				let runtime = [for s in D.statics if strings.HasPrefix(s.target, "/omnishell/") {s}]
 				srcs: globs: [for s in own {s.file}]
 				dockerfile: {
 					from: name: omnishell.#Address.image
-					// Where bayt copies the srcs, each at its path in the app.
-					workdir:   "/app"
-					finalCopy: [omnishell.#Address.tree, omnishell.#Address.scripts]
-					copy:      [{from: {name: omnishell.#RuntimeImage}, srcs: ["/"], dst: omnishell.#Address.home}]
+					workdir: "/app"
+					finalCopy: [omnishell.#Address.tree, omnishell.#Address.home]
+					copy: [{from: {name: omnishell.#RuntimeImage}, srcs: ["/"], dst: omnishell.#Address.home}]
 					let place = [for s in list.Concat([runtime, own]) {
 						let source = [
 							if strings.HasPrefix(s.target, "/omnishell/") {"\(omnishell.#Address.home)/\(strings.TrimPrefix(s.target, "/omnishell/"))"},
@@ -4699,18 +4724,35 @@ _pgrollDir: "services/database/pgroll"
 						][0]
 						"install -D -m 644 '\(source)' '\(omnishell.#Address.tree)\(url)'"
 					}]
-					let ice = [if _iceServers != null {" --ice-servers '\(json.Marshal(_iceServers))'"}, ""][0]
-					let doorFrames = (#doorFrames & {vendored: D.code.capabilities.vendored, app: D.code.meta.name}).out
-					let frames = [if len(doorFrames) > 0 {" --frames '\(json.Marshal(doorFrames))'"}, ""][0]
-
-					// The tree a container door serves carries each door hatch's
-					// public attributes, rewritten before it is addressed; one no
-					// document carries stops the build.
+					let separator = [if len(strings.Join(place, "; ")) > 60000 {"; \\\n  "}, "; "][0]
+					epilogue: ["RUN set -e; \(strings.Join(place, separator))"]
+				}
+				compose: manual: true
+			}
+			let _served = {
+				_iceServers: *null | [...]
+				cmd: "builtin": null
+				activate: ""
+				deps: [":served-source:outs"]
+				dockerfile: {
+					from: name: omnishell.#Address.image
+					workdir: "/app"
+					finalCopy: [omnishell.#Address.tree, omnishell.#Address.scripts]
+					copy: [for dir in [omnishell.#Address.tree, omnishell.#Address.home] {{from: {ref: ":served-source"}, srcs: ["\(dir)/"], dst: "\(dir)/"}}]
+					let request = omnishell.#PreparationRequest & {
+						operation: "finalize"
+						tree: omnishell.#Address.tree
+						scripts: omnishell.#Address.scripts
+						binding: {
+							frames: (#doorFrames & {vendored: D.code.capabilities.vendored, app: D.code.meta.name}).out
+							if _iceServers != null {iceServers: _iceServers}
+						}
+					}
+					let quoted = strings.Replace(json.Marshal(request), "'", "'\\''", -1)
 					let doors = [for hn, h in D.code.capabilities.hatches if h.door != _|_ for k, v in h.door.publicAttributes {
 						"find '\(omnishell.#Address.tree)' -name '*.html' -exec sed -i -E 's/([[:space:]])\(k)=\"[^\"]*\"/\\1\(k)=\"\(v)\"/g' {} +; grep -rqE '[[:space:]]\(k)=\"\(v)\"' '\(omnishell.#Address.tree)' --include='*.html' || { echo 'no document carries \(k) for door hatch \(hn)' >&2; exit 1; }; "
 					}]
-					let separator = [if len(strings.Join(place, "; ")) > 60000 {"; \\\n  "}, "; "][0]
-					epilogue: ["RUN set -e; \(strings.Join(place, separator)); \(strings.Join(doors, ""))\(omnishell.#Address.cache) && \(omnishell.#Address.run)\(ice)\(frames)"]
+					epilogue: ["RUN set -e; \(strings.Join(doors, ""))printf '%s' '\(quoted)' > \(omnishell.#Address.request); \(omnishell.#Address.cache) && \(omnishell.#Address.run)"]
 				}
 				compose: {}
 			}
@@ -4745,7 +4787,12 @@ _pgrollDir: "services/database/pgroll"
 					launch: compose: depends_on: "seed-blobs": {condition: "service_completed_successfully"}
 				}
 			}
-			meta: served: {ref: ":served", tree: omnishell.#Address.tree, scripts: omnishell.#Address.scripts}
+			meta: served: {
+				frames: (#doorFrames & {vendored: D.code.capabilities.vendored, app: D.code.meta.name}).out
+				ref: ":served", tree: omnishell.#Address.tree, scripts: omnishell.#Address.scripts
+				inputs: list.Concat([runtime, own])
+				attributes: [for hn, h in D.code.capabilities.hatches if h.door != _|_ for k, v in h.door.publicAttributes {{name: k, value: v, hatch: hn}}]
+			}
 			// The tree a container target's door serves: the door's, with the
 			// target's ICE servers. release@docker's image copies it
 			// (builders/bayt.cue); gcp and k8s bake the door over it
@@ -4774,7 +4821,7 @@ _pgrollDir: "services/database/pgroll"
 					expose: http: {port: omnishell.#Raster.port, env: "PORT"}
 					entrypoint: {
 						shell: "nu"
-						do:    "let omni = (if (($env.OMNISHELL_DIR? | default '') != '') { $env.OMNISHELL_DIR } else { (^mise where github:bonisoft3/omnishell | str trim) }); ^deno run --frozen --cached-only --config ($omni | path join 'server/deno.json') --lock ($omni | path join 'server/deno.lock') --allow-net --allow-env --allow-read --allow-write=/tmp --allow-run --allow-sys ($omni | path join 'server/raster.ts')"
+						do:    "let omni = (if (($env.OMNISHELL_DIR? | default '') != '') { $env.OMNISHELL_DIR } else { (^mise where github:bonisoft3/omnishell | str trim) }); ^deno run --frozen --cached-only --config ($omni | path join 'server/deno.json') --lock ($omni | path join 'server/deno.lock') --allow-all ($omni | path join 'server/raster.ts')"
 						env: {}
 					}
 					dockerfile: {
@@ -5901,7 +5948,6 @@ _pgrollDir: "services/database/pgroll"
 		/* A screen arriving on the navigation stack; the one it replaces is
 		   hidden at once — overlapping two live screens would need a stacking
 		   layout the terminal does not own. */
-		.shell-screen { transition: opacity var(--motion-fast) var(--motion-ease); }
 		.shell-screen[data-entering] { opacity: 0; }
 
 		/* The login ceremony — the one full surface the terminal renders,
@@ -5975,9 +6021,8 @@ _pgrollDir: "services/database/pgroll"
 	_accessed: _appMigrations.accessed
 	_raw:      _appMigrations.raw
 	_steps:    _appMigrations._steps
-	// The auth plane switches on as one: declaring #App.auth or any entity
-	// access implies the roles and service-token plumbing — policies without
-	// tokens (or vice versa) is not a supported state. The auth_uid() the
+	// The auth plane switches on as one (#accessModel._authOn) — policies
+	// without tokens (or vice versa) is not a supported state. The auth_uid() the
 	// policies call is the database image's (mecha's tenancy floor).
 	_authOn: E._model._authOn
 	// The `service` role alone also stands where a schedule or an effect is
@@ -6003,7 +6048,8 @@ _pgrollDir: "services/database/pgroll"
 	// The cluster handed in must be the program's: #DefaultCluster derives
 	// these from the code, and a cluster that disagrees conflicts here.
 	cluster: state: (#MachineTimerState & {code: E.code}).out
-	cluster: capabilities: auth: E.code.capabilities.auth != _|_
+	if E.code.capabilities.admin != _|_ {cluster: capabilities: admin: (#adminPolicy & {code: E.code}).out}
+	cluster: capabilities: auth: E._authOn
 	if E.code.capabilities.auth != _|_ if E.code.capabilities.auth.providers != _|_ {
 		cluster: capabilities: signIn: (#signIn & {auth: E.code.capabilities.auth}).out
 	}
@@ -6112,7 +6158,8 @@ _pgrollDir: "services/database/pgroll"
 		// The meta travels in the release's hashed bytes, including offline
 		// navigation, so changing resource authority changes its identity.
 		_escaped: strings.Replace(strings.Replace(_policy, "&", "&amp;", -1), "\"", "&quot;", -1)
-		text: [if _policy != "" {
+		_header: "<!-- @generated by pronto from plugins/omnishell/shell.html + program.cue — do not edit -->\n"
+		text: _header + [if _policy != "" {
 			strings.Replace(_html, "<head>", "<head>\n<meta http-equiv=\"Content-Security-Policy\" content=\"\(_escaped)\">", 1)
 		}, _html][0]
 	}
@@ -6197,7 +6244,7 @@ _pgrollDir: "services/database/pgroll"
 		if (heading !== null) document.title = heading.textContent;
 		"""#
 	_briefHtml: """
-		<!-- generated by pronto — do not edit; it renders brief.md, edit that -->
+		<!-- @generated by pronto from brief.md — do not edit -->
 		<!doctype html>
 		<html>
 		<head>
@@ -6303,9 +6350,6 @@ _pgrollDir: "services/database/pgroll"
 			], 1)
 		}
 	}
-	// A server entity syncs through a gate the auth service answers, so a
-	// cluster with one and no auth plane would 502 every shape.
-	_gated: bool & (E._serverOn == false || E._authOn) & true
 	cluster: capabilities: server: E._serverOn
 
 	// The handlers Pronto composes rather than copies: a Cortex state's child,
@@ -6342,7 +6386,7 @@ _pgrollDir: "services/database/pgroll"
 	checkout: "monorepo/service.yaml": {
 		format: "yaml"
 		data: include: list.Concat([
-			[for s, _ in mecha.published {"\(up)libraries/mecha/.bayt/compose.\(s)-image.yaml"}],
+			[for s, _ in mecha.published if mecha.#PackageImages[s] == _|_ {"\(up)libraries/mecha/.bayt/compose.\(s)-image.yaml"}],
 			[for s in mecha.#Sourced if mecha.published[s] == _|_ {"\(up)libraries/mecha/.bayt/compose.\(s)-image.yaml"}],
 			[for s in mecha.#Sourced for b in *mecha.#Builds[s] | [] {"\(up)libraries/mecha/.bayt/compose.\(b).yaml"}],
 			[if E.code.meta.events != _|_ for s in mecha.#EventsImages {"\(up)libraries/mecha/.bayt/compose.\(s)-image.yaml"}],
@@ -6608,9 +6652,11 @@ _pgrollDir: "services/database/pgroll"
 			if E.code.state.baseline != _|_ for n, m in (#laterEntityMigrations & {code: E.code, later: E._appMigrations.later}).out {
 				"\(_pgrollDir)/\(n).json": {format: "json", data: m}
 			}
-			"services/database/migrations/004_types.sql": {
-				format: "type-sql"
-				data:   [for _, e in E.code.state.entities if e.server for f in e.fields if f.type == "decimal" {precision: f.precision, scale: f.scale}]
+			if len([for r in E._raw if r.name == "004_types.sql" {r}]) == 0 {
+				"services/database/migrations/004_types.sql": {
+					format: "type-sql"
+					data:   [for _, e in E.code.state.entities if e.server for f in e.fields if f.type == "decimal" {precision: f.precision, scale: f.scale}]
+				}
 			}
 			if len([for r in E._raw if r.name == "000_extensions.sql" {r}]) == 0 {
 				"services/database/migrations/000_extensions.sql": {
@@ -6781,8 +6827,12 @@ _pgrollDir: "services/database/pgroll"
 				"services/database/migrations/005_create_tables.sql": {
 					format:      "sql"
 					_indexLines: list.Concat([for ent in E._baseServer if ent.indexes != _|_ {(#indexSql & {e: ent}).out}])
+                    // Generated membership references the app's identity table.
+                    _tables: [if E.code.capabilities.admin != _|_ if E.code.capabilities.admin.membership == "AdminMember" {
+                        list.Concat([[for ent in E._baseServer if ent.name != "AdminMember" {ent}], [for ent in E._baseServer if ent.name == "AdminMember" {ent}]])
+                    }, E._baseServer][0]
 					text: strings.Join(list.Concat([
-						[for ent in E._baseServer {(#tableSql & {e: ent, columns: E.code._machineColumns, entities: E.code.state.entities, if ent.access != _|_ {rls: true}}).out}],
+						[for ent in _tables {(#tableSql & {e: ent, columns: E.code._machineColumns, entities: E.code.state.entities, if ent.access != _|_ {rls: true}}).out}],
 						[if len(_indexLines) > 0 {strings.Join(_indexLines, "\n")}],
 						[if len(E._uniqueLines) > 0 {strings.Join(E._uniqueLines, "\n")}],
 					]), "\n\n") + "\n"
@@ -7668,12 +7718,12 @@ _pgrollDir: "services/database/pgroll"
 			text: [
 				if E._public {"""
 					\(_origin)
-					# generated by pronto from program.cue — do not edit
+					# @generated by pronto from program.cue — do not edit
 					User-agent: *
 					Allow: /
 					""" + [if E._envelope.sitemap.enabled {"\n\nSitemap: {{$o}}/sitemap.xml\n"}, "\n"][0]},
 				"""
-					# generated by pronto from program.cue — do not edit
+					# @generated by pronto from program.cue — do not edit
 					User-agent: *
 					Disallow: /
 
@@ -7772,7 +7822,7 @@ _pgrollDir: "services/database/pgroll"
 					[
 						if len(_urls) > 0 {_origin},
 						"<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
-						"<!-- generated by pronto from program.cue — do not edit -->",
+						"<!-- @generated by pronto from program.cue — do not edit -->",
 						// The xhtml namespace is what the alternates are spelled in,
 						// so a single-locale app declares no namespace it never uses.
 						[
@@ -7813,18 +7863,18 @@ _pgrollDir: "services/database/pgroll"
 		// the door's realm frames, which no release's entry does.
 		".pronto/development/index.html": E._entry & {_policy: E._doorPolicy}
 		"\(E.terminal.surface.css)": {
-			format: "text"
+			format: "css"
 			text:   E.terminal.surface.assets.css
 		}
 		if E.code.surface.splash != _|_ {
 			"shell/splash.css": {format: "css", text: E.code.surface.splash.css}
 		}
 		"\(E.terminal.surface.boot)": {
-			format: "text"
+			format: "js"
 			text:   E.terminal.surface.assets.boot
 		}
 		"\(E.terminal.surface.sw)": {
-			format: "text"
+			format: "js"
 			text:   E.terminal.surface.assets.sw
 		}
 		"shell/design.css": {
@@ -7864,10 +7914,6 @@ _pgrollDir: "services/database/pgroll"
 		}
 		for _, e in E.code.state.entities for _, v in e.validations {
 			"\(v.src)": {format: "jessie", src: v.src}
-		}
-		"tests/pairs.yaml": {
-			format: "yaml"
-			data: pairs: [for _, t in E.code.meta.tests {t}]
 		}
 		// The runtime is fixed by default, and its pieces are owned by their
 		// implementations: mecha publishes the virtual cluster as bayt targets,

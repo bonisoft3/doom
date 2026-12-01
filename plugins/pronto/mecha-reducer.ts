@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { MECHA_NAME } from "./mecha-spec.ts";
 import type { MechaPorts, MechaPortSql } from "./mecha-ports.ts";
 import { jessieFacts } from "./jessie.ts";
@@ -8,6 +9,19 @@ import { carries, contracted } from "./mecha-contracts.ts";
 import "./mecha-runtime.js";
 import runtime from "./mecha-runtime.js" with { type: "text" };
 import { mechaXStateSource } from "./mecha-xstate.ts";
+
+export function sesLockdownGuard(ses: string): string {
+  const tag = createHash("sha256").update(ses).digest("hex").slice(0, 16);
+  return [
+    `if (!globalThis.__prontoHybridSES) {`,
+    `  ${ses}`,
+    `  lockdown({errorTaming: 'unsafe'});`,
+    `  Object.defineProperty(globalThis, '__prontoHybridSES', {value: ${JSON.stringify(tag)}});`,
+    `} else if (globalThis.__prontoHybridSES !== ${JSON.stringify(tag)}) {`,
+    `  throw new Error('stale PLV8 SES runtime; reconnect');`,
+    `}`,
+  ].join("\n");
+}
 
 export type Shape =
   | { type: "string"; maxLength: number; values?: string[] }
@@ -58,6 +72,13 @@ export type Surface = { seat: string[]; public?: string[] };
 export interface Terminal {
   instrument: (source: string) => string;
   ses: string;
+}
+
+/** What a machine's schema is commented with when its migration builds it,
+ * and what every tier's engine install is held to before it replaces the
+ * machine's code: a changed protocol is a migration's to carry. */
+export function mechaProtocol(spec: { name: string; version: number }): string {
+  return `Hybrid ${spec.name} protocol ${spec.version}; no public canonical-state access`;
 }
 
 export async function compileMechaReducer(
@@ -123,14 +144,13 @@ export async function compileMechaReducer(
       return JSON.stringify(answer);
     };
   })()`;
-  // Schema, protocol marker and SES guard survive function replacement in live databases.
+  // Schema, protocol marker and SES guard survive function replacement in live databases;
+  // digest-pinning __prontoHybridSES prevents a pooled PLV8 session locked down under an
+  // older SES bundle from silently skipping lockdown and evaluating on stale intrinsics.
   const schema = `hybrid_${spec.name}`;
   const body = `
-if (!globalThis.__prontoHybridSES) {
-  ${terminal.ses}
-  lockdown({errorTaming: 'unsafe'});
-  Object.defineProperty(globalThis, '__prontoHybridSES', {value: true});
-}
+"use strict";
+${sesLockdownGuard(terminal.ses)}
 let spent = 0;
 const meter = harden(() => { if (++spent > ${spec.fuel}) throw new RangeError('mecha fuel exhausted'); });
 const cage = new Compartment();
@@ -162,7 +182,7 @@ return JSON.parse(run(JSON.stringify(input)));
   // The surface's parts, as the surface check reads them: a trigger on a
   // table the machine has no part in would fail the migration.
   const parts = options.serverOnly ? [] : partsOf(spec);
-  const protocol = literal(`Hybrid ${spec.name} protocol ${spec.version}; no public canonical-state access`);
+  const protocol = literal(mechaProtocol(spec));
   const isolation = options.serverOnly ? "serializable" : "read committed";
   // The engine statement alone is what a retained baseline's upgrade is held to.
   const engine = `CREATE OR REPLACE FUNCTION ${schema}.engine(input jsonb) RETURNS jsonb LANGUAGE plv8 AS ${tag}${body}${tag};`;

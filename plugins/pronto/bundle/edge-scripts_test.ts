@@ -179,7 +179,7 @@ Deno.test('edge CUE queries preserve mecha reducers, functions, and optional cap
 
   const emptyCaps = await cue(['export', '-', '-e', EDGE_CAPABILITIES_CUE, '--out', 'json'], base)
   assert.equal(emptyCaps.success, true, emptyCaps.stderr)
-  assert.deepEqual(JSON.parse(emptyCaps.stdout), { assets: null, seedBlobs: null, blobs: false, images: null, signIn: {}, events: false })
+  assert.deepEqual(JSON.parse(emptyCaps.stdout), { assets: null, seedBlobs: null, blobs: false, images: null, signIn: {}, admin: null, events: false })
   const evented = await cue(['export', '-', '-e', EDGE_CAPABILITIES_CUE, '--out', 'json'], base + 'app: meta: events: {}\napp: capabilities: auth: {required: false, service: "/auth"}\n')
   assert.equal(evented.success, true, evented.stderr)
   assert.equal(JSON.parse(evented.stdout).events, true)
@@ -203,7 +203,7 @@ app: state: functions: normalize: {rules: "functions/normalize.js", fuel: 1000, 
 `
   const fullState = await cue(['export', '-', '-e', EDGE_STATE_CUE, '--out', 'json'], populated)
   assert.equal(fullState.success, true, fullState.stderr)
-  const parsedState = JSON.parse(fullState.stdout) as { reducers: Record<string, { reducer: { name: string; fuel: number } }>; functions: Record<string, unknown> }
+  const parsedState = JSON.parse(fullState.stdout) as { reducers: Record<string, { reducer: { name: string; version: number; fuel: number } }>; functions: Record<string, unknown> }
   assert.deepEqual(Object.keys(parsedState.reducers), ['presence'])
   assert.equal(parsedState.reducers.presence.reducer.name, 'presence')
   assert.equal(typeof parsedState.reducers.presence.reducer.fuel, 'number')

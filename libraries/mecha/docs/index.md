@@ -9,6 +9,8 @@
 
 # Subsystems
 
+* [[acquisition|On-demand acquisition]] - reference: Wave lifecycle, native receipt coverage and persistence-owned retention.
+
 * [[compute|Durable computations and portable values]] - reference: Cortex microbatching, explicit SQL stages and lossless native query/publication boundaries.
 * [Change capture and delivery](change-capture.md) - concept: How a committed row reaches the pipelines through Conduit, Dapr, the bus and rpk, what each hop retries, and what absorbs a duplicate.
 * [Streaming joins](streaming-joins.md) - concept: The stream tier — Arroyo over the change feed, writing a derived table back through CRUD — what runs, and what a join across entities needs.
@@ -46,3 +48,4 @@
 * [The bounded bus](archive/2026-11-18-bounded-bus.md) - decision, built: Keeps the Conduit → Dapr → Redis change bus and closes what native trimming left open — Redis that survives a restart, a poison record parked instead of retried forever, every derivation rebuilt from current rows, and a budget past which a stalled group or a slot is reset and rebuilt.
 * [One compute core](archive/2026-11-19-one-compute-core.md) - decision, built: Runs a computation's capture, step loop, publication and digest from one sans-IO core on the server, on Cloudflare and in the browser, each host supplying only its DuckDB connection, its storage and its transport.
 * [The edge airlock's dispatcher Worker](archive/2026-11-06-edge-airlock-dispatcher.md) - decision, built: Runs Cloudflare effects in a queue-consuming Worker apart from the Durable Object holding the database, which claims, leases and settles them, so rendering and commits never wait on an effect's network.
+* [[archive/2026-11-30-published-pglite-workerd|A published pglite-workerd build]] - decision, built: Publishes the reproducible workerd build of PGlite as `bonitao/mecha-pglite-workerd`, pinned by digest in `published.cue` and pulled by default everywhere; `build@source` checks the pin.

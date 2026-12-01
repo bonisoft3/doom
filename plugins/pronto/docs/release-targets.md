@@ -371,6 +371,13 @@ Social sign-in providers are currently refused (`_authTargetRefusal`): the edge
 cluster runs guest sessions, passkey ceremonies and shape tokens in its Durable Object,
 leaving social provider integration to container and cloud tiers (`gcp`, `k8s`, `docker`).
 
+Asset placement consumes `cluster.meta.served.inputs`, shared with container
+and native preparation. The edge adapter converts its templates and hatch
+attributes, then invokes Omnishell's versioned preparation CLI with the target's
+ICE servers, `.txt` suffix and acquisition inventory enabled. The inventory is
+metadata; runtime wave acquisition remains unchanged. See
+[[../../omnishell/docs/release-preparation-cli]].
+
 The deployment is the release's argument, so one generated tree releases to
 any of them: `sayt release@cloudflare --domain=<host> --ssr-origin=<origin>`
 names it, and `meta.domain` and `meta.ssrOrigin` are the defaults
@@ -396,7 +403,7 @@ without a domain is refused.
 
 The public tree is addressed as every target's is ([a release is its
 entry](#a-release-is-its-entry)); Cloudflare's assets take its immutable rules
-from `_headers`, answer `/` from a copy of the entry, and are given addressed
+from the Worker on successful responses, answer `/` from a copy of the entry, and are given addressed
 templates as `.txt`, since they answer `.html` by rules of their own.
 
 The build computes the native modules' transitive static import closure and
@@ -416,12 +423,14 @@ including any unbound template directive: substituting the origin there would
 invalidate the content address. Fetch the logical URL for an origin-bound
 representation.
 
-For a subsequent deployment, preserve the previous `public/` outside the new
-output tree and pass `edge.ts --assets-from <previous-public-dir>`. The build
-verifies and retains its immutable files, including earlier retained releases,
-so an open tab can still enter a screen it has not downloaded. It does not copy
-the old entry, canonical files, or cache rules. A fresh build without that
-input contains only the current release's URLs.
+For a subsequent build, `edge.ts --assets-from <previous-public-dir>` retains
+verified immutable files, including earlier retained releases. The build writes
+a complete public manifest; publishing verifies it and archives closed Worker
+bundles outside the build output. `--previous-archive` checks the prior archive's
+deployment receipt against the active Worker and prepares forward/rollback
+packages with both asset sets. Rollback deploys the prepared previous entry,
+rather than reactivating an old Assets binding. The complete contract and canary
+procedure are in [[cloudflare-entry-rollout]].
 
 For native M-SSR, declare `code.meta.ssrOrigin: "https://<public-host>"` so the
 generated release recipe passes `edge.ts --ssr-origin https://<public-host>`.
@@ -575,7 +584,8 @@ What fixes its shape, as built:
   admission](schema-change-admission.md#what-a-live-directory-carries)),
   never by the entity file a directory already ran. A directory built before
   the ledger existed is refused too. A definitive refusal is reported before the
-  publisher attempts to restore each Worker's previous version. Durable Object
+  publisher attempts to restore each Worker's previous version, using the
+  prepared retained-assets entry when `--previous-archive` was supplied. Durable Object
   schema migrations can prevent rollback; every failure remains visible and
   the publisher still attempts the other Workers. A lost response or HTTP
   500/502/503/504 can follow a committed migration and object restart: the
@@ -687,8 +697,9 @@ credential such as `CLOUDFLARE_API_TOKEN` is the release's own, not the app's.
 
 `sayt release@docker` packages the container tier into a single-container
 appliance image running under process-compose: PostgreSQL 18, PostgREST (`crud`),
-Caddy as reverse proxy and static asset server, when `capabilities.auth` is
-configured, Deno running the app's `auth` service, and, when the program declares
+Caddy as reverse proxy and static asset server, Deno running the app's `auth`
+service (the auth plane, on wherever the data plane is, since a reader of
+server rows holds the guest session it mints), and, when the program declares
 them, the program's forward migrations, the airlock with its daprd, the change
 feed, RisingWave with `compute`, and the ticker with its clock.
 
@@ -704,9 +715,22 @@ What fixes its shape:
   (mecha's `#AppliancePostgres`), from the recipe and pins its database image
   uses (pljs, QuickJS's PL/JavaScript, as `plv8`; and pg_ivm), and every app's
   appliance takes only their libraries and extension files. Outside the monorepo
-  the release refuses until a mecha release publishes that image. When `capabilities.auth` is
-  enabled, the Deno binary and cached `/deno-dir` are copied into the image and
+  the release refuses until a mecha release publishes that image. With the auth
+  plane, the Deno binary and cached `/deno-dir` are copied into the image and
   run alongside the other services.
+- **Declared SSR runs in the appliance.** The renderer uses its pinned Deno
+  binary and dependency cache, the `served-release` entry document, and the
+  same prepared asset tree Caddy serves. One native `deno serve --parallel`
+  instance sizes its worker pool from the available CPUs; release configuration
+  neither sets nor exposes `DENO_JOBS`. Each worker admits four active documents
+  (`RENDER_CONCURRENCY`) within its 64-job active/waiting bound (`RENDER_QUEUE`).
+  Stores and document caches are per worker. Its internal reads go through Caddy
+  at the configured `PORT`; the public `ORIGIN` remains separate. Streaming
+  and buffered SWR use the ordinary renderer protocol; documents reading
+  `server`-durability data remain `no-store`, including buffered responses.
+  Apps without an SSR
+  target package no renderer. Preparation is shared with other targets through
+  [[../../omnishell/docs/release-preparation-cli|the preparation CLI]].
 - **A server out of restarts ends the appliance.** Each process that restarts
   on failure keeps the base file's cap and, in the appliance's overlay, ends
   process-compose once it gives up, so the container exits non-zero for
@@ -778,7 +802,9 @@ What fixes its shape:
   probes see Postgres only once the final `postgres` daemon binds network
   interfaces.
 - **Electric sync.** The appliance runs the patched Electric release against
-  PostgreSQL and Caddy forwards authorized `/electric/*` requests to it. Electric
+  PostgreSQL. Caddy forwards authorized `/electric/*` GET requests over HTTP/2
+  (`h2c` on loopback), so large subset predicates do not hit the HTTP/1 request-line
+  limit. The shape authorization gate still validates every parameter. Electric
   stores its shape state under `PGDATA/electric`, on the database volume.
 - **Persistence and updates.** The image declares no built-in volumes; every
   data directory defaults to the container's writable layer unless the operator
@@ -795,7 +821,29 @@ What fixes its shape:
   together, both on named volumes or neither: the lake's catalog is the `lake`
   database in `PGDATA` and names the Parquet files under `/var/lib/lake`, and
   the lake writer refuses to start when a file the catalog names is missing.
+- **External PostgreSQL (`PGHOST`).** When `PGHOST` is set, the appliance
+  skips starting its in-container PostgreSQL server and skips mapping
+  `database` to `127.0.0.1` in `/etc/hosts`, pointing every database consumer
+  (`crud`, `electric`, `auth`, `airlock`, `airlock-upgrade`, `timer-check`,
+  `migrate`, `conduit`, `compute`, and `lake`) at the external instance.
+  `PGHOST` accepts either a TCP host (such as `127.0.0.1` behind a Cloud SQL
+  Auth Proxy sidecar) or a Unix socket directory (such as
+  `/cloudsql/<project>:<region>:<instance>`), though **Electric requires TCP**
+  and refuses a Unix socket `PGHOST` at startup (run with a TCP proxy sidecar
+  when using Cloud SQL). Schema initialization (`appliance-external-initdb.sh`)
+  supports managed non-superuser owner roles (`BYPASSRLS` on `PGUSER`, `SET`
+  grants on token roles, `REPLICATION` on `electric`, while keeping
+  `authenticator` `NOBYPASSRLS`) and re-runs idempotent definitions on start
+  after first bootstrap. To run initial schema setup in a separate one-shot
+  Job (for example over a Unix socket mount), run the image with entrypoint
+  `/usr/local/bin/appliance-initdb.sh` and start the serving container with
+  `PRONTO_INITDB=skip`.
+- **Single instance (`max-instances: 1`).** Run at most one appliance
+  container per database: Electric owns a single replication slot and local
+  shape cache, and the in-container ticker, airlock, and change-feed workers
+  assume a single active instance.
 - **Configuration knobs.**
+  - `PGHOST`, `PGPORT` (default `5432`), `PGDATABASE` (default `postgres`), `PGUSER` (default `postgres`), `PGPASSWORD` (or `POSTGRES_PASSWORD`), `AUTHENTICATOR_PASSWORD`, `ELECTRIC_PASSWORD`, `PGSSLMODE` (default `disable`), `ELECTRIC_STORAGE_DIR` (default `/tmp/electric` when `PGHOST` is set), `PRONTO_INITDB` (set to `skip` in serving containers when initialization runs via `/usr/local/bin/appliance-initdb.sh`): external PostgreSQL connection and non-superuser initialization controls.
   - `COMPUTE_STATE_DIR`: computation state directory (default `/var/lib/duckstream`), storing RisingWave single-node state under `${COMPUTE_STATE_DIR}/risingwave`. Mount a named volume there in production alongside `PGDATA` so unchanged computations reattach across restarts; when unmounted or when a computation's version or SQL changes, RisingWave reconstructs that computation from PostgreSQL on startup.
   - `RISINGWAVE_MEMORY_BYTES` and `RISINGWAVE_PARALLELISM`: optional RisingWave memory budget and compute-node parallelism overrides when unset defaults do not match the host container.
   - `CADDY_DATA_HOME`: Caddy data directory (default `/var/lib/caddy`). Optionally mount a named volume there to retain ACME certificates across container replacement.
@@ -1389,3 +1437,11 @@ What `meta.events` and `meta.funnels` give each target; the contract is in
   Electric's shape protocol itself, and nothing in omnishell changes.
 - **A service worker in the page** — registration from a `blob:` URL is
   forbidden, and one document has nothing to precache.
+
+## Asset preparation boundary
+
+Container, native preparation and Cloudflare invoke the pinned Omnishell installation through the versioned
+[[../../omnishell/docs/release-preparation-cli|preparation file protocol]].
+Pronto owns target packaging; Omnishell owns addressing, CSP hashes and retained
+asset verification. The installed runtime is resolved by the same Mise wiring
+as the checks, without importing its preparation functions into Pronto.
