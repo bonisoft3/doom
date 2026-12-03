@@ -213,16 +213,6 @@ export def ensure-observability [
 	kubectl rollout status deployment/vector -n observability $"--timeout=($timeout)"
 }
 
-# The file is flat key/value pairs, so `sops exec-env` can feed the same file to local runs and publishes.
-export def apply-sops-secrets [app_name: string, app_dir: string, namespace: string] {
-	let enc_file = ($app_dir | path join "secrets.enc.yaml")
-	if not ($enc_file | path exists) { return }
-	print $"Decrypting ($enc_file) into Secret ($app_name)-secrets in ($namespace)..."
-	^sops -d --output-type dotenv $enc_file
-		| ^kubectl create secret generic $"($app_name)-secrets" -n $namespace --from-env-file=/dev/stdin --dry-run=client -o yaml
-		| ^kubectl apply -f -
-}
-
 # Resolve application to release
 export def resolve-app [app_arg?: string]: nothing -> record {
 	let dir = if ($app_arg | is-empty) {
@@ -237,7 +227,19 @@ export def resolve-app [app_arg?: string]: nothing -> record {
 	if not ($cue_path | path exists) {
 		error make { msg: $"No release.cue for ($app_arg | default $env.PWD): run from an app directory or pass --app" }
 	}
-	{ name: ($dir | path basename), cue_path: $cue_path, dir: $dir }
+	let app_res = (do { cd $dir; ^cue export --expression App.name --out text ./release.cue } | complete)
+	let name = if $app_res.exit_code == 0 {
+		$app_res.stdout | str trim
+	} else if ($app_res.stderr | str contains 'reference "App" not found') {
+		let gcp_res = (do { cd $dir; ^cue export --expression GCP.name --out text ./release.cue } | complete)
+		if $gcp_res.exit_code != 0 {
+			error make { msg: $"($cue_path): ($gcp_res.stderr | str trim)" }
+		}
+		$gcp_res.stdout | str trim
+	} else {
+		error make { msg: $"($cue_path): ($app_res.stderr | str trim)" }
+	}
+	{ name: $name, cue_path: $cue_path, dir: $dir }
 }
 
 # Ensure TLS secret for Ingress HTTPS support
@@ -324,8 +326,8 @@ export def runtime-services [compose: record]: nothing -> record {
 # and never into a manifest, so one added later stays out until named here.
 const airlock_wiring = [AIRLOCK_DIR BLOB_URL MESH_URL PORT]
 # What the release states itself: the database's credential, the door's
-# origin and the target the airlock calls bridges on.
-const airlock_stated = [DATABASE_URL PGPASSWORD ORIGIN AIRLOCK_TARGET AIRLOCK_RELEASE]
+# origin and the deployment the airlock runs as.
+const airlock_stated = [DATABASE_URL PGPASSWORD ORIGIN PRONTO_DEPLOYMENT AIRLOCK_RELEASE]
 # The keys a secret field is sealed to, where an effect reads one: the
 # release's own from its environment, never compose's development default,
 # and AIRLOCK_SEAL_DEV, by which the local stack alone takes that default
@@ -343,36 +345,77 @@ export def release-refusals [facts: record]: nothing -> nothing {
 	if ($refused | is-not-empty) { error make {msg: ($refused | str join "\n")} }
 }
 
-# The airlock as compose runs it, and what of it the k8s release deploys:
-# compose's own images, the effects' endpoints on k8s from the app's facts,
-# and the bridges whose targets name k8s, by container. A simulated
-# environment reaches the local stack's sinks instead: docker's endpoints,
-# and as bridges the containers compose runs behind them, the AI gateway
-# among them, each on its compose service's image and environment.
-export def airlock-services [compose: record, facts: record, --simulated]: nothing -> record {
+# The app's config.json (pronto's #Deployments): a section per deployment.
+export def read-config [app_dir: string]: nothing -> record {
+	let path = ($app_dir | path join config.json)
+	if not ($path | path exists) { error make {msg: $"($path) is missing: generate the app before releasing it"} }
+	open $path
+}
+
+# The deployment a release on `target` runs as, and its section of
+# config.json: the one PRONTO_DEPLOYMENT names in the release's environment
+# (the generated release rule sets it), which runs on `target`. None is
+# inferred.
+export def release-deployment [config: record, target: string]: nothing -> record {
+	let on = ($config.deployments | items {|n, d| {n: $n, target: $d.target} } | where target == $target | get n)
+	let among = $"the deployments on ($target), ($on | str join ', ')"
+	let named = ($env.PRONTO_DEPLOYMENT? | default "")
+	if $named == "" { error make {msg: $"PRONTO_DEPLOYMENT is not set: name one of ($among)"} }
+	let section = ($config.deployments | get -o $named)
+	if $section == null { error make {msg: $"PRONTO_DEPLOYMENT names ($named), which config.json does not: one of ($among)"} }
+	if $section.target != $target { error make {msg: $"PRONTO_DEPLOYMENT names ($named), which runs on ($section.target), not ($target): one of ($among)"} }
+	{name: $named, section: $section}
+}
+
+# The URL the daprd dials for a sink's `url`: what render.ts expands it to on
+# a pod that sets none of the variables it names, its default.
+def dialed [url: string]: nothing -> record {
+	let given = ($url | parse -r '^\$\{[A-Za-z_][A-Za-z0-9_]*:-(?<d>[^$}]*)\}$')
+	if ($given | is-empty) { $url | url parse } else { $given.0.d | url parse }
+}
+
+# The airlock as compose runs it, and what of it the k8s release deploys as
+# `deployment`: compose's own images, its section's sinks, which the daprd
+# renders at its start, and the bridges they reach, by container. A dev-tier
+# deployment reaches the stand-ins: the containers compose runs at the URLs
+# its section names, the AI gateway among them, each on its compose service's
+# image and environment. Any other reaches the bridges whose targets name
+# its own, on their real images.
+export def airlock-services [compose: record, facts: record, deployment: record]: nothing -> record {
 	if "airlock" not-in $compose.services { return {} }
-	let target = if $simulated { "docker" } else { "k8s" }
-	let endpoints = ($facts.endpoints? | default {} | get -o $target)
-	if $endpoints == null {
-		error make {msg: $".pronto/cluster.json names no effect's endpoint on ($target): generate the app before releasing it"}
+	let section = $deployment.section
+	let stand_ins = ($section.tier == "dev")
+	let keys = ($facts.deploymentKeys? | default {} | get -o $deployment.name)
+	if $keys == null {
+		error make {msg: $".pronto/cluster.json names no keys for deployment ($deployment.name): generate the app before releasing it"}
 	}
+	let reached = ($section.effects? | default {} | items {|n, s| {n: $n, s: $s} } | where {|e| $e.s != null and ("deployed" not-in $e.s) })
+	let supplied = ($keys.meshDefaulted | where {|k| ($env | get -o $k | default "") != "" })
 	let vars = ($compose.services.airlock.environment? | default {})
-	let gateway = ($endpoints | items {|n, url| {n: $n, url: $url} } | where {|e| ($e.url | default "") starts-with "http://tsbifrost:" } | get n)
-	if not $simulated and ($gateway | is-not-empty) {
-		error make {msg: $"effect ($gateway | str join ', ') reaches the AI gateway on k8s, which the k8s release does not run: give it sink.targets.k8s"}
+	let gateway = ($reached | where {|e| "ai" in $e.s } | get n)
+	# generate refuses a k8s deployment's; a gcp one runs here on GKE alone,
+	# which generate cannot tell from Cloud Run.
+	if $section.target == "gcp" and not $stand_ins and ($gateway | is-not-empty) {
+		error make {msg: $"effect ($gateway | str join ', ') reaches the AI gateway in deployment ($deployment.name), and a GKE release runs it only among a dev-tier deployment's stand-ins: give the deployment another sink for it"}
 	}
-	let own = ($runtime_supported | append [database crud electric auth caddy render migrate initdb airlock airlock-mesh airlock-upgrade vector lake] | append (if $simulated { [] } else { [tsbifrost] }))
-	# A bridge's and the AI gateway's endpoints are plain HTTP to a container
-	# by name; an origin is https.
-	let bridges = if $simulated {
-		let called = ($endpoints | values | where {|url| ($url | default "") starts-with "http://" } | each {|url| $url | url parse }
+	let own = ($runtime_supported | append [database crud electric auth caddy render migrate initdb airlock airlock-mesh airlock-upgrade vector lake] | append (if $stand_ins { [] } else { [tsbifrost] }))
+	let bridges = if $stand_ins {
+		let called = ($reached | where {|e| "url" in $e.s } | each {|e| dialed $e.s.url }
 			| each {|u| {container: $u.host, port: ($u.port | into int), build: $u.host} } | uniq)
 		let unbuilt = ($called | where {|b| $b.build not-in $compose.services } | get build)
 		if ($unbuilt | is-not-empty) {
-			error make {msg: $"docker's endpoints name ($unbuilt | str join ', '), which the compose project does not run: generate the app before releasing it"}
+			error make {msg: $"deployment ($deployment.name) reaches ($unbuilt | str join ', '), which the compose project does not run: generate the app before releasing it"}
 		}
-		simulated-bridges $compose $called $own
-	} else { $facts.bridges? | default [] | where {|b| "k8s" in $b.targets } }
+		stand-in-bridges $compose $called $own
+	} else {
+		let named = ($reached | where {|e| "bridge" in $e.s } | get s.bridge | uniq)
+		let declared = ($facts.bridges? | default [])
+		let unknown = ($named | where {|n| $n not-in ($declared | get name) })
+		if ($unknown | is-not-empty) {
+			error make {msg: $"deployment ($deployment.name) reaches bridge ($unknown | str join ', '), which .pronto/cluster.json does not declare: generate the app before releasing it"}
+		}
+		$declared | where {|b| $b.name in $named }
+	}
 	# A bridge's Service takes its container's name, which none of the
 	# release's own Services may hold: its services', their sidecars' `-dapr`
 	# ones the injector makes, and the wall's `pronto-` ones; the database's
@@ -383,15 +426,20 @@ export def airlock-services [compose: record, facts: record, --simulated]: nothi
 	}
 	let unbuilt = ($bridges | where {|b| $b.build not-in $compose.services } | get build | uniq)
 	if ($unbuilt | is-not-empty) {
-		error make {msg: $"a bridge names k8s, and the compose project builds no ($unbuilt | str join ', ') to release it from"}
+		error make {msg: $"deployment ($deployment.name) reaches a bridge the compose project builds no ($unbuilt | str join ', ') to release it from"}
 	}
 	{
-		simulated: $simulated
+		standIns: $stand_ins
+		deployment: $deployment.name
+		target: $section.target
 		env: ($vars | pick $airlock_wiring)
-		secrets: ($vars | columns | where {|k| $k not-in ($airlock_wiring | append $airlock_stated | append $airlock_seal) } | sort)
+		secrets: $keys.airlock
+		# A reference with a default reaches the daprd where this release's
+		# environment sets it, as compose hands launch's daprd the caller's.
+		meshSecrets: ($keys.mesh | append $supplied | uniq)
+		meshSupplied: $supplied
 		# compose's airlock holds the seal key where an effect reads a secret field.
 		seal: ("AIRLOCK_SEAL_KEY" in $vars)
-		endpoints: $endpoints
 		# The blob plane's address, which the daprd's binding reads; the rest
 		# of its environment describes compose's sinks to an operator.
 		meshEnv: ($compose.services."airlock-mesh".environment? | default {} | pick [BLOBS_S3_URL])
@@ -399,8 +447,8 @@ export def airlock-services [compose: record, facts: record, --simulated]: nothi
 	}
 }
 
-# What a simulated environment runs behind docker's sinks: the containers the
-# daprd calls (`called`), and what each of them dials by its compose
+# What a dev-tier deployment runs behind its stand-in sinks: the containers
+# the daprd calls (`called`), and what each of them dials by its compose
 # environment's addresses, `<scheme>://<service>:<port>`, as the local stack wires
 # it. A simulator answers for a provider and the world is no part of it, so
 # it reaches only what it names: the door, whose webhooks and artwork a
@@ -408,7 +456,7 @@ export def airlock-services [compose: record, facts: record, --simulated]: nothi
 # are deployed with it (the mail simulator's Mailpit). The AI gateway alone
 # goes out, to the models it fronts. A simulator compose hands ORIGIN serves
 # a browser, which reaches it through the gateway at its own host.
-export def simulated-bridges [compose: record, called: list, own: list<string>]: nothing -> list {
+export def stand-in-bridges [compose: record, called: list, own: list<string>]: nothing -> list {
 	let services = ($compose.services | columns)
 	let named = {|svc|
 		$compose.services | get $svc | get -o environment | default {} | values | each {|v| $v | into string }
@@ -423,7 +471,7 @@ export def simulated-bridges [compose: record, called: list, own: list<string>]:
 		let peers = (do $named $b.build)
 		let reached = ($peers | where {|p| $p.container in $own and $p.container != caddy } | get container)
 		if ($reached | is-not-empty) {
-			error make {msg: $"($b.container) names ($reached | str join ', ') in its environment, which a simulated environment keeps it from: of the release's own services it reaches the door, caddy, alone"}
+			error make {msg: $"($b.container) names ($reached | str join ', ') in its environment, which a stand-in is kept from: of the release's own services it reaches the door, caddy, alone"}
 		}
 		let exposed = ("ORIGIN" in ($compose.services | get $b.build | get -o environment | default {}))
 		$found = ($found | update $i ($b | merge {meshed: ($b.meshed? | default false), world: ($b.container == tsbifrost), peers: $peers, exposed: $exposed}))
@@ -436,12 +484,12 @@ export def simulated-bridges [compose: record, called: list, own: list<string>]:
 	$found
 }
 
-# The airlock's environment as compose resolves it with none of the effects'
-# secrets (`secrets`) nor the seal keys taken from the host: compose's own
-# defaults, the simulators' values, which a simulated release hands the
-# airlock. A key the host exports under the same name, a sandbox's or a live
-# one, never reaches a developer's cluster, and the simulators would refuse it.
-export def simulated-airlock-env [app_dir: string, secrets: list<string>]: nothing -> record {
+# The airlock's environment as compose resolves it with none of the
+# deployment's keys (`secrets`) nor the seal keys taken from the host:
+# compose's own defaults, the simulators' values, which a dev-tier
+# deployment's airlock is handed. A key the host exports under the same name,
+# a sandbox's or a live one, never reaches its stand-ins, which would refuse it.
+export def stand-in-env [app_dir: string, secrets: list<string>]: nothing -> record {
 	do { hide-env -i AIRLOCK_SEAL_KEY AIRLOCK_SEAL_KEY_PREVIOUS ...$secrets; cd $app_dir; docker compose --profile "*" config --format json } | from json | get services.airlock.environment
 }
 
@@ -452,16 +500,18 @@ export def simulated-airlock-env [app_dir: string, secrets: list<string>]: nothi
 export def airlock-secrets [compose: record, airlock: record]: nothing -> record {
 	let digest = {|values| if ($values | is-empty) { "" } else { $values | sort | to json --raw | hash sha256 } }
 	# Read from the release's own environment, never from compose's: compose
-	# gives a simulated effect's secret the value `simulator`, which a real
-	# sink would be handed as its credential. A simulated environment's sinks
-	# are compose's, which take compose's values, the ads simulator's fixture
-	# key among them.
-	let source = if ($airlock.simulated? | default false) { $compose.services.airlock.environment } else { $env }
-	let missing = ($airlock.secrets | where {|k| ($source | get -o $k | default "") == "" })
+	# gives a stand-in's key the value `simulator`, which a real sink would be
+	# handed as its credential. A dev-tier deployment's sinks are the
+	# stand-ins, which take compose's values, the ads simulator's fixture key
+	# among them.
+	let source = if $airlock.standIns { $compose.services.airlock.environment } else { $env }
+	let keys = ($airlock.secrets | append ($airlock.meshSecrets | where {|k| $k not-in $airlock.meshSupplied }) | uniq)
+	let missing = ($keys | where {|k| ($source | get -o $k | default "") == "" })
 	if ($missing | is-not-empty) {
-		error make {msg: $"the airlock's effects declare ($missing | str join ', '), which this release's environment does not set"}
+		error make {msg: $"deployment ($airlock.deployment) requires ($missing | str join ', '), which (if $airlock.standIns { "the compose project's airlock does" } else { "this release's environment does" }) not set"}
 	}
-	let secrets = ($airlock.secrets | reduce -f {} {|k, acc| $acc | insert $k ($source | get $k) }
+	let secrets = ($keys | reduce -f {} {|k, acc| $acc | insert $k ($source | get $k) }
+		| merge ($airlock.meshSupplied | reduce -f {} {|k, acc| $acc | insert $k ($env | get $k) })
 		| merge (if ($airlock.seal? | default false) { seal-keys $compose } else { {} }))
 	let bridges = ($airlock.bridges | items {|container, b|
 		# An exposed simulator's ORIGIN is the release's (airlock.cue), never
@@ -512,7 +562,6 @@ export def render-manifests [
 	cue_path: string
 	env_name: string
 	--data: string # JSON unified into the release package's root, e.g. the images it pushed
-	--simulated    # the environment reaches the local stack's sinks (#Environment.simulated)
 ]: nothing -> any {
 	let expr = $"($env_name)Manifests"
 	# The roles the app's schema grants PostgREST's login, as generate wrote them.
@@ -521,21 +570,36 @@ export def render-manifests [
 	let roles_file = (mktemp -t roles.XXXXXX.json | str trim)
 	let facts = (open $facts_path)
 	if not $facts.server { error make { msg: $"($facts_path): this app has no server tier to release to Kubernetes" } }
-	# A simulated environment's sinks are the local stack's, which accept them.
-	if not $simulated { release-refusals $facts }
 	let app_dir = ($cue_path | path dirname)
+	let cue_file = $"./($cue_path | path basename)"
 	let compose = if ($app_dir | path join compose.yaml | path exists) {
 		do { hide-env -i AIRLOCK_SEAL_KEY AIRLOCK_SEAL_KEY_PREVIOUS; cd $app_dir; docker compose --profile "*" config --format json } | from json
 	} else { {services: {}} }
+	# The deployment the airlock and auth run as, where the app runs either.
+	let deployment = if ("airlock" in $compose.services) or ("auth" in $compose.services) {
+		release-deployment (read-config $app_dir) (if $env_name == "gke" { "gcp" } else { "k8s" })
+	} else { null }
+	# auth reads the deployment's section from the configuration its image
+	# holds (mecha's services/auth/deployment.ts).
+	let auth = if "auth" not-in $compose.services { {} } else {
+		let config = ($compose.services.auth.environment?.PRONTO_CONFIG? | default "")
+		if $config == "" { error make {msg: "the compose project's auth service reads no deployment's configuration, PRONTO_CONFIG: generate the app before releasing it"} }
+		{auth: {deployment: {name: $deployment.name, config: $config}}}
+	}
+	# What the program refuses to every release reaching real sinks; a
+	# dev-tier deployment reaches the stand-ins, which accept it.
+	if $deployment == null or $deployment.section.tier != "dev" { release-refusals $facts }
 	let runtime = (runtime-services $compose)
-	let airlock = (airlock-services $compose $facts --simulated=$simulated)
+	let airlock = if $deployment == null { {} } else { airlock-services $compose $facts $deployment }
 	let inputs_path = ($app_dir | path join .pronto check-inputs.json)
 	let applied = if ($inputs_path | path exists) { open $inputs_path | get -o rawMigrations | default [] | each {|r| $r.name } } else { [] }
 	# meta.events: compose runs Vector and the lake writer.
 	let events = if "vector" in $compose.services { {events: {}} } else { {} }
-	{App: ({database: {tokenRoles: $facts.tokenRoles, declaredRoles: ($facts.declaredRoles? | default []), applied: $applied}, runtime: $runtime, replays: ($facts.replays? | default []), doors: ($facts.doors? | default []), realms: ($facts.realms? | default [])} | merge (if ($airlock | is-empty) { {} } else { {airlock: ($airlock | reject simulated)} }) | merge $events)} | to json | save -f $roles_file
-	let inputs = [$cue_path $roles_file] | append (if ($data | is-not-empty) { [$data] } else { [] })
-	let res = (do { cue export --expression $expr --out text ...$inputs } | complete)
+	# The deployment's domain is its gateway's host.
+	let host = if $deployment == null or ($deployment.section.domain? | is-empty) { {} } else { {gateway: {host: $deployment.section.domain}} }
+	{App: ({database: {tokenRoles: $facts.tokenRoles, declaredRoles: ($facts.declaredRoles? | default []), applied: $applied}, runtime: $runtime, replays: ($facts.replays? | default []), doors: ($facts.doors? | default []), realms: ($facts.realms? | default [])} | merge (if ($airlock | is-empty) { {} } else { {airlock: ($airlock | reject standIns meshSupplied)} }) | merge $auth | merge $events | merge $host)} | to json | save -f $roles_file
+	let inputs = [$cue_file $roles_file] | append (if ($data | is-not-empty) { [($data | path expand)] } else { [] })
+	let res = (do { cd $app_dir; cue export --expression $expr --out text ...$inputs } | complete)
 	rm $roles_file
 	if $res.exit_code != 0 {
 		error make { msg: $"Failed to render CUE manifests: ($res.stderr)" }
@@ -603,33 +667,67 @@ export def bake-images [app_dir: string, compose: string, services: list<string>
 	do { cd $app_dir; $compose | ^docker buildx bake -f - --print ...$services } | from json | get target
 }
 
-# The providers a program offers, which its release turns on.
-export const PROGRAM_PROVIDERS = '[if code.capabilities.auth != _|_ if code.capabilities.auth.providers != _|_ for p in code.capabilities.auth.providers {p}]'
-
-# A release turns on the providers the program offers, which a local stack
-# leaves off, unless the deployment's environment names its own.
-export def auth-provider-environment [environment: record, providers: list<string> = []]: nothing -> record {
-	let merged = if ($environment.OIDC_PROVIDERS? | default "" | is-not-empty) or ($providers | is-empty) { $environment } else {
-		$environment | upsert OIDC_PROVIDERS ($providers | str join ",")
+# The auth service's sign-in as `deployment` turns it on: the service reads
+# the providers, and their broker, from the deployment's section of the
+# configuration its image holds (PRONTO_CONFIG, mecha's
+# services/auth/deployment.ts), and each one's client from the OIDC_<NAME>_*
+# compose gives it (`environment`). `providers` are the section's, whose
+# clients the release registers (`registered-clients`).
+export def auth-provider-environment [environment: record, deployment: record]: nothing -> record {
+	if ($environment.OIDC_PROVIDERS? | default "" | is-not-empty) {
+		error make {msg: "the compose project's auth service sets OIDC_PROVIDERS, and its providers are the deployment's identity: generate the app before releasing it"}
 	}
-	let entries = ($merged | transpose key value | where {|e| $e.key starts-with "OIDC_" })
+	let entries = ($environment | transpose key value | where {|e| $e.key starts-with "OIDC_" and $e.key != "OIDC_PROVIDERS" })
 	let secrets = ($entries | where {|e| $e.key ends-with "_CLIENT_SECRET" and $e.value != "" }
 		| reduce -f {} {|it, acc| $acc | insert $it.key $it.value })
 	let settings = ($entries | where {|e| not ($e.key ends-with "_CLIENT_SECRET") }
 		| reduce -f {} {|it, acc| $acc | insert $it.key $it.value })
-	{
-		oidc: $settings, oidcSecrets: ($secrets | columns), secretValues: $secrets
-		oidcSecretDigest: (if ($secrets | is-empty) { "" } else { $secrets | sort | to json --raw | hash sha256 })
+	let env_extra = ($environment | transpose key value
+		| where {|e| ($e.key starts-with "AUTH_RECOVERY_") or ($e.key == "SECURITY_NOTIFY_URL" and ($e.value | into string | str trim | is-not-empty)) }
+		| reduce -f {} {|it, acc| $acc | insert $it.key ($it.value | into string | str trim) })
+	let extra_secrets = ($environment | transpose key value
+		| where {|e| $e.key in ["SECURITY_NOTIFY_SECRET" "RECOVERY_CODE_SECRET"] and ($e.value | into string | str trim | is-not-empty) }
+		| reduce -f {} {|it, acc| $acc | insert $it.key ($it.value | into string | str trim) })
+	let notify_url = ($env_extra.SECURITY_NOTIFY_URL? | default "" | str trim)
+	if ($notify_url | is-not-empty) {
+		let parsed = (try { $notify_url | url parse } catch { null })
+		if $parsed == null or $parsed.scheme != "https" or ($parsed.host? | default "" | is-empty) {
+			error make { msg: $"SECURITY_NOTIFY_URL must be a valid https:// URL, got: ($notify_url)" }
+		}
+		let port = ($parsed.port? | default "" | into string)
+		if ($port | is-not-empty) and $port != "443" {
+			error make { msg: $"SECURITY_NOTIFY_URL must use standard HTTPS port 443 for Kubernetes NetworkPolicy egress, got port ($port)" }
+		}
+		if ($extra_secrets.SECURITY_NOTIFY_SECRET? | default "" | is-empty) {
+			error make { msg: "SECURITY_NOTIFY_SECRET is required when SECURITY_NOTIFY_URL is configured" }
+		}
 	}
+	let all_secrets = ($secrets | merge $extra_secrets)
+	{
+		oidc: $settings, oidcSecrets: ($secrets | columns), secretValues: $all_secrets
+		oidcSecretDigest: (if ($all_secrets | is-empty) { "" } else { $all_secrets | sort | to json --raw | hash sha256 })
+		providers: ($deployment.section.identity?.providers? | default [])
+		broker: ($deployment.section.identity?.broker? | default "")
+	}
+	| merge (if ($env_extra | is-empty) { {} } else { {env: $env_extra} })
+	| merge (if ($extra_secrets | is-empty) { {} } else { {secrets: ($extra_secrets | columns)} })
+}
+
+# The release's settings with the section's broker standing in and the
+# clients registered for its providers (`register-clients`), which the
+# service reads from the section, not from them.
+export def registered-clients [provided: record, origin: string, app_dir: string]: nothing -> record {
+	register-clients ($provided.oidc | insert OIDC_PROVIDERS ($provided.providers | str join ",")) $origin $app_dir ($provided.broker? | default "") | reject OIDC_PROVIDERS
 }
 
 # The release's own client of each issuer that registers its clients, in
 # place of the origin (../identity/register.ts): the release's settings with
 # the registered clients' ids.
-export def register-clients [settings: record, origin: string, app_dir?: string]: nothing -> record {
+export def register-clients [settings: record, origin: string, app_dir?: string, broker?: string]: nothing -> record {
 	let dir = if ($app_dir | is-not-empty) { $app_dir } else if ("DESIGN.md" | path exists) { "." } else { "" }
 	let app_args = if ($dir | is-not-empty) { [--app $dir] } else { [] }
-	let registered = ($settings | to json | deno run --no-config --allow-net --allow-read ($k8s_dir | path join .. identity register.ts) $origin ...$app_args | complete)
+	let broker_args = if ($broker | is-not-empty) { [--broker $broker] } else { [] }
+	let registered = ($settings | to json | deno run --no-config --allow-net --allow-read ($k8s_dir | path join .. identity register.ts) $origin ...$app_args ...$broker_args | complete)
 	if $registered.exit_code != 0 { error make { msg: $"registering ($origin)'s sign-in clients: ($registered.stderr | str trim)" } }
 	$registered.stdout | from json
 }
@@ -682,15 +780,28 @@ export def cluster-resolvers [stated?: list<string>]: nothing -> list<string> {
 }
 
 # An address as its bits, IPv4's 32 or IPv6's 128.
-def ip-bits [ip: string]: nothing -> string {
+export def ip-bits [ip: string]: nothing -> string {
+	let ip = ($ip | split row "%" | first)
 	let bits = {|n, w| 0..<$w | each {|i| ($n bit-shr ($w - 1 - $i)) bit-and 1 } | str join }
 	if ($ip | str contains ":") {
 		let halves = ($ip | split row "::")
-		let groups = {|h| if ($h | is-empty) { [] } else { $h | split row ":" } }
+		let groups = {|h|
+			if ($h | is-empty) { [] } else {
+				$h | split row ":" | each {|g|
+					if ($g | str contains ".") {
+						let o = ($g | split row "." | each { into int })
+						[(($o.0 bit-shl 8) bit-or $o.1) (($o.2 bit-shl 8) bit-or $o.3)]
+					} else {
+						[($"0x($g)" | into int)]
+					}
+				} | flatten
+			}
+		}
 		let head = (do $groups $halves.0)
 		let tail = (if ($halves | length) > 1 { do $groups $halves.1 } else { [] })
-		let middle = (if ($halves | length) > 1 { 0..<(8 - ($head | length) - ($tail | length)) | each { "0" } } else { [] })
-		$head | append $middle | append $tail | each {|g| do $bits ($"0x($g)" | into int) 16 } | str join
+		let fill = 8 - ($head | length) - ($tail | length)
+		let middle = (if ($halves | length) > 1 and $fill > 0 { 0..<$fill | each { 0 } } else { [] })
+		$head | append $middle | append $tail | each {|g| do $bits $g 16 } | str join
 	} else {
 		$ip | split row "." | each {|o| do $bits ($o | into int) 8 } | str join
 	}
@@ -835,8 +946,8 @@ export def wall-verdict [probes: list, --late]: nothing -> record {
 export const wall_target_port = 8080
 #
 # `bridges` are `airlock-services`' bridges as `{container, port}`, with
-# `meshed` (the daprd calls it), `world` and `peers` where a simulated
-# environment states them.
+# `meshed` (the daprd calls it), `world` and `peers` where a dev-tier
+# deployment's stand-ins state them.
 export def wall-probes [bridges: list, target: string, --families: list<string> = [IPv4]]: nothing -> list {
 	# The world in each address family the cluster runs, so a plugin that
 	# holds one family alone is found.
@@ -1060,8 +1171,7 @@ export def main [
 	--skip-observability = false # Skip VictoriaMetrics/Jaeger/Vector bootstrap
 ] {
 	let app_info = (resolve-app $app)
-	let simulated = if $cluster_env == "gke" { false } else { (read-environment $cluster_env).simulated }
-	let manifests = (render-manifests $app_info.cue_path $cluster_env --simulated=$simulated)
+	let manifests = (render-manifests $app_info.cue_path $cluster_env)
 
 	if $dry_run {
 		print $manifests
@@ -1079,15 +1189,15 @@ export def main [
 		error make { msg: $"release to ($cluster_env) is not implemented: only --dry-run and --snapshot render its manifests" }
 	}
 
-	let root = (git rev-parse --show-toplevel | str trim)
 	let app_source_dir = $app_info.dir
+	let root = (do { cd $app_source_dir; git rev-parse --show-toplevel } | str trim)
 
 	let meta_expr = if $cluster_env == "gke" {
 		"{app: {name: App.name, namespace: App.namespace, type: App.type, image: App.image, render: App.render}, gke: GKE}"
 	} else {
 		"{app: {name: App.name, namespace: App.namespace, type: App.type, image: App.image, render: App.render}}"
 	}
-	let meta_res = (do { cue export --expression $meta_expr $app_info.cue_path } | complete)
+	let meta_res = (do { cd $app_source_dir; cue export --expression $meta_expr ./release.cue } | complete)
 	if $meta_res.exit_code != 0 {
 		error make { msg: $"Failed to read release metadata from ($app_info.cue_path): ($meta_res.stderr)" }
 	}
@@ -1097,6 +1207,7 @@ export def main [
 	let target_ns = $app_meta.namespace
 	let gateway_host = ($manifests | from yaml | where kind == "Gateway" | get 0.spec.listeners.0.hostname)
 	let workload_name = $app_meta.name
+	let workload_re = ($workload_name | str escape-regex)
 	let is_pronto = ($app_meta.type == "pronto")
 	let has_render = $app_meta.render.enabled
 
@@ -1146,7 +1257,7 @@ export def main [
 	kubectl create namespace $target_ns --dry-run=client -o yaml | kubectl apply -f -
 
 	if not $is_pronto {
-		error make { msg: $"Only Pronto applications are supported for k8s release: ($app_info.name)" }
+		error make { msg: $"Only Pronto applications are supported for k8s release: ($workload_name)" }
 	}
 
 	# migrate runs where the app has ledger migrations or permissions to reconcile, as in compose.
@@ -1155,12 +1266,14 @@ export def main [
 	# local stack's default, the development key the release refuses.
 	let compose = (do { hide-env -i AIRLOCK_SEAL_KEY AIRLOCK_SEAL_KEY_PREVIOUS; cd $app_source_dir; docker compose --profile "*" config --format json } | from json)
 	let runtime = (runtime-services $compose)
-	let airlock = (airlock-services $compose (open ($app_source_dir | path join .pronto cluster.json)) --simulated=$simulated)
+	let config = (read-config $app_source_dir)
+	let deployment = (release-deployment $config (if $cluster_env == "gke" { "gcp" } else { "k8s" }))
+	let airlock = (airlock-services $compose (open ($app_source_dir | path join .pronto cluster.json)) $deployment)
 	let has_airlock = ($airlock | is-not-empty)
 	let airlock_svcs = if $has_airlock { ["airlock" "airlock-mesh" "airlock-upgrade"] | append ($airlock.bridges | values | get build | uniq) } else { [] }
 	let events_svcs = if "vector" in $compose.services { ["vector" "lake"] } else { [] }
 	let build_svcs = ($runtime | columns) | append ["database" "crud" "electric" "auth" "caddy"] | append (if $has_migrate { ["migrate"] } else { [] }) | append (if $has_render { ["render"] } else { [] }) | append $airlock_svcs | append $events_svcs
-	print $"Building native Pronto services \(($build_svcs | str join ', ')\) for ($app_info.name)..."
+	print $"Building native Pronto services \(($build_svcs | str join ', ')\) for ($workload_name)..."
 	let bake_targets = (bake-images $app_source_dir (do { cd $app_source_dir; docker compose --profile "*" config }) $build_svcs --platform ($target_env.platform? | default ""))
 	let pushed = ($build_svcs | each {|svc|
 		let local = ($bake_targets | get $svc | get tags | where {|t| $t ends-with ":latest" } | first)
@@ -1169,7 +1282,7 @@ export def main [
 		let tag = if $svc == "database" {
 			docker image inspect --format '{{json .Config.Env}}' $local | from json | where {|e| $e starts-with "PG_MAJOR=" } | first | split row "=" | last
 		} else { $app_meta.image.tag }
-		let repo = if ($registry | is-not-empty) { $"($registry)/($app_info.name)-($svc)" } else { $"($app_info.name)-($svc)" }
+		let repo = if ($registry | is-not-empty) { $"($registry)/($workload_name)-($svc)" } else { $"($workload_name)-($svc)" }
 		docker tag $local $"($repo):($tag)"
 		if ($registry | is-not-empty) {
 			print $"Pushing ($repo):($tag)..."
@@ -1182,11 +1295,10 @@ export def main [
 	let migrate = if $has_migrate {
 		{migrate: {env: (migrate-env (do { cd $app_source_dir; docker compose --profile "*" config --format json } | from json))}}
 	} else { {} }
-	# The providers compose gives the auth service, and each one's client:
-	# compose refuses to render a provider whose client is unset.
-	let providers = (do { cd $app_source_dir; ^cue export . -e $PROGRAM_PROVIDERS --out json } | from json)
-	let provided = (auth-provider-environment (do { cd $app_source_dir; docker compose --profile "*" config --format json } | from json | get services.auth.environment) $providers)
-	let oidc = ($provided | update oidc (register-clients $provided.oidc $"https://($gateway_host)" $app_source_dir))
+	# The deployment's providers, and each one's client compose gives the auth
+	# service: compose refuses to render a provider whose client is unset.
+	let provided = (auth-provider-environment (do { cd $app_source_dir; docker compose --profile "*" config --format json } | from json | get services.auth.environment) $deployment)
+	let oidc = ($provided | update oidc (registered-clients $provided $"https://($gateway_host)" $app_source_dir) | reject providers broker)
 	# An issuer the release trusts, TRUSTED_JWKS, for the roles the program
 	# declares: its public keys are checked here, before anything is applied,
 	# and digested so a change of keys rolls crud. Unset, crud verifies the
@@ -1194,15 +1306,15 @@ export def main [
 	let declared = (open ($app_info.cue_path | path dirname | path join .pronto cluster.json) | get -o declaredRoles | default [])
 	let jwks = ($env.TRUSTED_JWKS? | default "")
 	if ($declared | is-empty) and ($jwks | is-not-empty) {
-		error make { msg: $"TRUSTED_JWKS is set, but ($app_info.name) declares no token role an issuer's token could name" }
+		error make { msg: $"TRUSTED_JWKS is set, but ($workload_name) declares no token role an issuer's token could name" }
 	}
 	let trusted = if ($jwks | is-empty) { null } else {
 		let checked = (with-env {PGRST_JWT_SECRET: ("x" | fill -c "x" -w 32), TRUSTED_JWKS: $jwks} { deno run --no-config --allow-env ($k8s_dir | path join .. trusted-keys.ts) | complete })
 		if $checked.exit_code != 0 { error make { msg: $"TRUSTED_JWKS is refused: ($checked.stderr | str trim)" } }
 		{jwks: $jwks, digest: ($jwks | hash sha256), audience: ($env.TRUSTED_AUDIENCE? | default "")}
 	}
-	let airlock_secrets = if not $has_airlock { {} } else if $simulated {
-		airlock-secrets ($compose | update services.airlock.environment (simulated-airlock-env $app_source_dir $airlock.secrets)) $airlock
+	let airlock_secrets = if not $has_airlock { {} } else if $airlock.standIns {
+		airlock-secrets ($compose | update services.airlock.environment (stand-in-env $app_source_dir ($airlock.secrets | append $airlock.meshSecrets))) $airlock
 	} else { airlock-secrets $compose $airlock }
 	let airlock_digests = if $has_airlock {
 		{airlock: {
@@ -1214,7 +1326,7 @@ export def main [
 	} else { {} }
 	let pushed_file = (mktemp -t pushed.XXXXXX.json | str trim)
 	{App: ({image: {pushed: $pushed}, auth: ($oidc | reject secretValues)} | merge $migrate | merge (if $trusted == null { {} } else { {trustedKeysDigest: $trusted.digest, trustedAudience: $trusted.audience} }) | merge $airlock_digests)} | to json | save -f $pushed_file
-	let released = (render-manifests $app_info.cue_path $cluster_env --data $pushed_file --simulated=$simulated)
+	let released = (render-manifests $app_info.cue_path $cluster_env --data $pushed_file)
 	rm $pushed_file
 
 	# Ingress / Gateway TLS secret for Kind HTTPS parity
@@ -1224,10 +1336,6 @@ export def main [
 		}
 	}
 
-	# secrets.enc.yaml holds sandbox keys, which a production cluster must never get.
-	if $cluster_env == "kind" {
-		apply-sops-secrets $app_info.name $app_source_dir $target_ns
-	}
 	if ($oidc.secretValues | is-not-empty) {
 		auth-provider-secret $workload_name $target_ns $oidc.secretValues
 			| to json | kubectl apply --server-side --field-manager=pronto-oidc -f -
@@ -1249,25 +1357,26 @@ export def main [
 	let of_kind = {|kind| $docs | where {|d| $d =~ $"\(?m\)^kind:\\s*($kind)\\s*$" } }
 	let deployments_yaml = (do $of_kind "Deployment")
 	let jobs_yaml = (do $of_kind "Job")
-	print $"Applying manifests for ($app_info.name)..."
+	print $"Applying manifests for ($workload_name)..."
 	$docs | where {|d| not ($d in $deployments_yaml or $d in $jobs_yaml) } | str join "\n---\n" | kubectl apply -f -
 
 	# The cluster's status names a new image as soon as it starts rolling onto it,
 	# and Ready stays true through the restart: the database is there once its
 	# primary runs that image and is ready itself.
 	let db_image = ($released | from yaml | where kind == "Cluster" | first | get spec.imageName)
-	print $"Waiting for CloudNativePG cluster ($app_info.name)-db in ($target_ns) on ($db_image)..."
+	print $"Waiting for CloudNativePG cluster ($workload_name)-db in ($target_ns) on ($db_image)..."
 	let deadline = (date now) + 300sec
 	loop {
-		let primary = (kubectl get pods -n $target_ns -l $"cnpg.io/cluster=($app_info.name)-db,cnpg.io/instanceRole=primary" -o json | from json | get items
+		let primary = (kubectl get pods -n $target_ns -l $"cnpg.io/cluster=($workload_name)-db,cnpg.io/instanceRole=primary" -o json | from json | get items
 			| where {|p| $p.metadata.deletionTimestamp? == null and ($p.spec.containers | where name == "postgres" | first | get image) == $db_image and ($p.status.conditions? | default [] | any {|c| $c.type == "Ready" and $c.status == "True" }) })
 		if ($primary | is-not-empty) { break }
-		if (date now) > $deadline { error make { msg: $"cluster/($app_info.name)-db has no ready primary on ($db_image)" } }
+		if (date now) > $deadline { error make { msg: $"cluster/($workload_name)-db has no ready primary on ($db_image)" } }
 		sleep 3sec
 	}
 
 	for job in (["initdb"] | append (if $has_airlock { ["airlock-upgrade"] } else { [] }) | append (if $has_migrate { ["migrate"] } else { [] })) {
-		run-job ($jobs_yaml | where {|d| $d =~ $"\(?m\)^  name: ($app_info.name)-($job)\\s*$" } | first) $"($app_info.name)-($job)" $target_ns
+		let job_re = ($job | str escape-regex)
+		run-job ($jobs_yaml | where {|d| $d =~ $"\(?m\)^  name: ($workload_re)-($job_re)\\s*$" } | first) $"($workload_name)-($job)" $target_ns
 	}
 
 	# crud logs in as authenticator, so the operator has reconciled it,
@@ -1277,7 +1386,7 @@ export def main [
 	# declared one among them: an attempt the operator made before they stood
 	# gave up, and it tries again only when the Cluster changes, so the release
 	# changes it.
-	let cluster = $"cluster.postgresql.cnpg.io/($app_info.name)-db"
+	let cluster = $"cluster.postgresql.cnpg.io/($workload_name)-db"
 	kubectl annotate $cluster -n $target_ns --overwrite $"pronto.dev/roles-restated=(date now | into int)"
 	print $"Waiting for ($cluster) to reconcile its managed roles..."
 	let deadline = (date now) + 300sec
@@ -1290,7 +1399,7 @@ export def main [
 
 	if ($runtime | values | any {|r| $r.serviceToken }) {
 		kubectl wait --for=condition=Ready $"externalSecret/($workload_name)-auth-secrets" -n $target_ns --timeout=120s
-		let secret = (kubectl get secret $"($workload_name)-auth-secrets" -n $target_ns -o json | from json | get data.PGRST_JWT_SECRET | decode base64)
+		let secret = (kubectl get secret $"($workload_name)-auth-secrets" -n $target_ns -o json | from json | get data.PGRST_JWT_SECRET | decode base64 | decode utf-8)
 		let token = ($secret | deno run --no-config ($k8s_dir | path join service-token.ts) | str trim)
 		{apiVersion: "v1", kind: "Secret", metadata: {name: $"($workload_name)-service-token", namespace: $target_ns}, data: {SERVICE_JWT: ($token | encode base64)}} | to json | kubectl apply --server-side --field-manager=pronto-runtime -f -
 	}
@@ -1300,7 +1409,7 @@ export def main [
 	# The schema rollout below also picks up a rotated stack secret.
 	if $trusted != null {
 		kubectl wait --for=condition=Ready $"externalSecret/($workload_name)-auth-secrets" -n $target_ns --timeout=120s
-		let secret = (kubectl get secret $"($workload_name)-auth-secrets" -n $target_ns -o json | from json | get data.PGRST_JWT_SECRET | decode base64)
+		let secret = (kubectl get secret $"($workload_name)-auth-secrets" -n $target_ns -o json | from json | get data.PGRST_JWT_SECRET | decode base64 | decode utf-8)
 		let composed = (with-env {PGRST_JWT_SECRET: $secret, TRUSTED_JWKS: $trusted.jwks} { deno run --no-config --allow-env ($k8s_dir | path join .. trusted-keys.ts) | complete })
 		if $composed.exit_code != 0 { error make { msg: "crud's key set could not be composed from the cluster's secret and TRUSTED_JWKS" } }
 		let keys = ($composed.stdout | str trim)
@@ -1313,7 +1422,7 @@ export def main [
 	# endpoints name them, then the airlock, so
 	# neither the airlock that runs nor its successor spends an effect's
 	# attempts on a call nothing answers yet.
-	let named = {|name| $deployments_yaml | where {|d| $d =~ $"\(?m\)^  name: ($app_info.name)-($name)\\s*$" } }
+	let named = {|name| let name_re = ($name | str escape-regex); $deployments_yaml | where {|d| $d =~ $"\(?m\)^  name: ($workload_re)-($name_re)\\s*$" } }
 	let own_policies = ($released | from yaml | where kind == NetworkPolicy | get metadata.name)
 	let walled = if $has_airlock { $airlock.bridges | items {|c, b| $b | insert container $c } } else { [] }
 	let mesh_yaml = if $has_airlock { do $named airlock-mesh } else { [] }
@@ -1327,23 +1436,23 @@ export def main [
 			# code runs: its policies are applied, and none of its pods is
 			# started until a plugin is seen enforcing them.
 			let image = ($airlock_yaml | first | from yaml | get spec.template.spec.containers.0)
-			verify-wall $app_info.name $target_ns $walled --before --image $image --own $own_policies --late=($target_env.policiesLate? | default false)
+			verify-wall $workload_name $target_ns $walled --before --image $image --own $own_policies --late=($target_env.policiesLate? | default false)
 		}
 		$deployments_yaml | where {|d| $d not-in $mesh_yaml and $d not-in $airlock_yaml }
-			| each {|d| if ($d | from yaml | get metadata.name) == $"($app_info.name)-crud" { fresh-schema-runtime $d } else { $d } }
+			| each {|d| if ($d | from yaml | get metadata.name) == $"($workload_name)-crud" { fresh-schema-runtime $d } else { $d } }
 			| str join "\n---\n" | kubectl-ok apply -f -
 		for name in $runtime_names {
-			kubectl-ok rollout status $"deployment/($app_info.name)-($name)" -n $target_ns --timeout=900s
+			kubectl-ok rollout status $"deployment/($workload_name)-($name)" -n $target_ns --timeout=900s
 		}
 		if $has_airlock {
 			for name in ($airlock.bridges | columns | each { $"bridge-($in)" }) {
-				kubectl-ok rollout status $"deployment/($app_info.name)-($name)" -n $target_ns --timeout=300s
+				kubectl-ok rollout status $"deployment/($workload_name)-($name)" -n $target_ns --timeout=300s
 			}
 			$mesh_yaml | str join "\n---\n" | kubectl-ok apply -f -
-			kubectl-ok rollout status $"deployment/($app_info.name)-airlock-mesh" -n $target_ns --timeout=300s
+			kubectl-ok rollout status $"deployment/($workload_name)-airlock-mesh" -n $target_ns --timeout=300s
 			$airlock_yaml | str join "\n---\n" | kubectl-ok apply -f -
-			kubectl-ok rollout status $"deployment/($app_info.name)-airlock" -n $target_ns --timeout=300s
-			verify-wall $app_info.name $target_ns $walled --own $own_policies --late=($target_env.policiesLate? | default false)
+			kubectl-ok rollout status $"deployment/($workload_name)-airlock" -n $target_ns --timeout=300s
+			verify-wall $workload_name $target_ns $walled --own $own_policies --late=($target_env.policiesLate? | default false)
 		}
 	}
 	if not $has_airlock { do $roll } else {
@@ -1385,13 +1494,13 @@ export def main [
 	}
 	let rolled = (rollouts $runtime_names $has_render ("vector" in $compose.services))
 	let components = $rolled.meshed
-	for d in ($components | append $rolled.bare | each { $"deployment/($app_info.name)-($in)" }) {
+	for d in ($components | append $rolled.bare | each { $"deployment/($workload_name)-($in)" }) {
 		print $"Waiting for ($d) rollout..."
 		kubectl-ok rollout status $d -n $target_ns --timeout=180s
 	}
 
 	# The mesh is intrinsic to a k8s release: a pod the injector let through bare is a failed release.
-	let bare = (kubectl get pods -n $target_ns -l $"app.kubernetes.io/name=($app_info.name),app.kubernetes.io/component in \(($components | str join ',')\)" --field-selector=status.phase=Running -o json
+	let bare = (kubectl get pods -n $target_ns -l $"app.kubernetes.io/name=($workload_name),app.kubernetes.io/component in \(($components | str join ',')\)" --field-selector=status.phase=Running -o json
 		| from json | get items
 		| where {|p| $p.metadata.deletionTimestamp? == null and not ($p.spec.containers.name | any {|c| $c == "daprd" }) }
 		| get metadata.name)
@@ -1399,6 +1508,6 @@ export def main [
 		error make { msg: $"Pods running without their Dapr sidecar: ($bare | str join ', ')" }
 	}
 
-	print $"\n[SUCCESS] Released ($app_info.name) natively to ($cluster_env): https://($gateway_host)/"
+	print $"\n[SUCCESS] Released ($workload_name) natively to ($cluster_env): https://($gateway_host)/"
 }
 

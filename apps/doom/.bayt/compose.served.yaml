@@ -4,7 +4,7 @@ services:
     build:
       additional_contexts:
         doom-served-source: service:doom-served-source
-      context: ..
+      context: ".."
       dockerfile: .bayt/Dockerfile.served
       target: served
       tags:
@@ -23,7 +23,7 @@ services:
     build:
       additional_contexts:
         doom-served-source_bayt: service:doom-served-source_bayt
-      context: ..
+      context: ".."
       dockerfile: .bayt/Dockerfile.served
       target: served_bayt
       args:

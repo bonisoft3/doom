@@ -24,10 +24,19 @@ export async function writeEdgeSsr(out: string, omnishell: string, mecha: string
   let admin
   try { admin = JSON.parse(await Deno.readTextFile(path.join(out, 'src/admin.json'))) }
   catch (error) { if (!(error instanceof Deno.errors.NotFound)) throw error }
+  let recovery
+  try { recovery = JSON.parse(await Deno.readTextFile(path.join(out, 'src/recovery.json'))) }
+  catch (error) { if (!(error instanceof Deno.errors.NotFound)) throw error }
   let compute
   try { compute = JSON.parse(await Deno.readTextFile(path.join(out, 'src/compute.json'))) }
   catch (error) { if (!(error instanceof Deno.errors.NotFound)) throw error }
   if (compute && !compute.reader?.script_name) throw new Error('computation requires an immutable reader Worker')
+  let queries
+  try { queries = JSON.parse(await Deno.readTextFile(path.join(out, 'src/queries.json'))) }
+  catch (error) { if (!(error instanceof Deno.errors.NotFound)) throw error }
+  if (admin && !queries) throw new Error('Admin requires the query Worker')
+  // Admin's route runs in the entry Worker, whichever Worker holds the object.
+  const adminServices = admin ? [{ binding: queries.binding, service: queries.service }] : []
   const images = (config.r2_buckets as { binding?: string }[] | undefined)?.some(b => b.binding === 'BLOB_OBJECTS') ?? false
   const generated = path.join(out, 'renderer')
   const server = path.join(omnishell, 'server')
@@ -76,7 +85,8 @@ export default { fetch() { return new Response(null, { status: 404 }) } }
 import { RpcTarget } from 'cloudflare:workers'
 import { edgeObject, DataDirectoryLoading } from '${fromSrc(path.join(edge, 'object.ts'))}'
 ${separate ? `import { pokeCluster } from '${fromSrc(path.join(edge, 'clock.ts'))}'\n` : ''}import { PublicSnapshotCapacity } from '${fromSrc(path.join(edge, 'public-snapshot.ts'))}'
-${hasMachines ? "import machines from './machines.js'\n" : ''}${hasEffects ? "import effects from './effect-declarations.js'\n" : ''}import pgliteWasm from '../pglite/pglite.wasm'
+${hasMachines ? "import machines from './machines.js'\n" : ''}${hasEffects ? "import effects from './effect-declarations.js'\n" : ''}import config from './config.json'
+import pgliteWasm from '../pglite/pglite.wasm'
 import initdbWasm from '../pglite/initdb.wasm'
 import pgliteData from '../pglite/pglite.data'
 import icu from '../pglite/icu-root.tgz'
@@ -91,11 +101,13 @@ class SnapshotReader extends RpcTarget {
 }
 const Base = edgeObject({
   ${admin ? `admin: ${JSON.stringify(admin)},` : ''}
+  ${recovery ? `recovery: ${JSON.stringify(recovery)},` : ''}
   clock: ${JSON.stringify(clock)},
   assets: { pgliteWasm, initdbWasm, pgliteData, icu },
   tables: ${JSON.stringify(cfg.tables)},
   schema: ${JSON.stringify(cfg.schema ?? {})},
   drains: ${JSON.stringify(drains)},${hasMachines ? '\n  machines,' : ''}${hasEffects ? '\n  effects,' : ''}
+  config,
   ${compute ? 'compute: { computations: ' + JSON.stringify(compute.definitions) + ', machine: computeMachines.compute_batch, physicalSnapshots: true, reader: ' + JSON.stringify(compute.reader.script_name) + ' },' : ''}
   ${separate ? "storageFormat: { version: 1, blockSize: 131072, codec: 'deflate' }," : ''}
 })
@@ -153,9 +165,9 @@ ${separate ? "// The Cron Trigger pokes the object from the Worker that holds it
   catch (error) { if (!(error instanceof Deno.errors.NotFound)) throw error }
   const eventsCode = eventsRelease(events, fromSrc(fileURLToPath(new URL('edge-events.ts', import.meta.url))), fromSrc(path.join(mecha, 'services/lake/event.ts')), 'request')
   await Deno.writeTextFile(path.join(out, 'src/index.ts'), `
-${admin ? `import { adminEventReads, adminEventAuthorization } from '${fromSrc(fileURLToPath(new URL('edge-admin-events.ts', import.meta.url)))}'\n` : ''}${eventsCode.imports}import { edgeWorker } from '${fromSrc(path.join(edge, 'worker.ts'))}'
+${admin ? `import { adminAnalyticsRoute, adminEventAuthorization } from '${fromSrc(fileURLToPath(new URL('edge-admin-events.ts', import.meta.url)))}'\n` : ''}${eventsCode.imports}import { edgeWorker } from '${fromSrc(path.join(edge, 'worker.ts'))}'
 import { edgeHints } from '${fromSrc(fileURLToPath(new URL('edge-hints.ts', import.meta.url)))}'
-import { originAssets } from '${fromSrc(fileURLToPath(new URL('edge-templates.ts', import.meta.url)))}'
+import { faviconFallback, originAssets } from '${fromSrc(fileURLToPath(new URL('edge-templates.ts', import.meta.url)))}'
 ${images ? `import { edgeImage } from '${fromSrc(fileURLToPath(new URL('edge-images.ts', import.meta.url)))}'\n` : ''}import { acceptedLanguages, IMAGE_WIDTHS, routeAt, stripProgressiveReads } from '${fromSrc(path.join(omnishell, 'interpreter/fragment.js'))}'
 import hints from './hints.json' with { type: 'json' }
 ${separate ? '' : `export { Cluster${compute ? ", ComputeCoordinator" : ""} } from './database.ts'`}
@@ -170,10 +182,14 @@ export default {
 ${separate ? '' : '  scheduled: edgeWorker.scheduled,\n'}
   async fetch(request, env, ctx) {
     if (env.ASSETS) env = { ...env, ASSETS: originAssets(env.ASSETS, ${JSON.stringify(realmDocumentsOf(cfg))}${Object.keys(subdomainRealmsOf(cfg)).length ? `, ${JSON.stringify(subdomainRealmsOf(cfg))}` : ''}) }
+    if (env.ASSETS) {
+      const icon = await faviconFallback(request, env.ASSETS)
+      if (icon) return icon
+    }
 ${images ? '    const image = await edgeImage(request, env, caches.default, ctx, IMAGE_WIDTHS)\n    if (image) return image\n' : ''}    const url = new URL(request.url)
-${admin ? `    if (url.pathname === '/admin/events' || url.pathname === '/admin/events/object') {
+${admin ? `    if (url.pathname === '/admin/analytics') {
       const cluster = env.CLUSTER.get(env.CLUSTER.idFromName('cluster'))
-      return adminEventReads(env.ADMIN_EVENTS, 'events', adminEventAuthorization(req => cluster.fetch(req)))(request)
+      return adminAnalyticsRoute(env.QUERIES, adminEventAuthorization(req => cluster.fetch(req)))(request)
     }
     if (url.pathname === '/admin' || url.pathname.startsWith('/admin/')) return env.ASSETS.fetch(request)
 ` : ''}${eventsCode.route}    const preferred = acceptedLanguages(request.headers.get('accept-language') ?? '')
@@ -411,13 +427,14 @@ ${admin ? `    if (url.pathname === '/admin/events' || url.pathname === '/admin/
   config.assets.html_handling = 'drop-trailing-slash'
   if (separate) {
     delete config.containers
-    delete config.services
+    if (adminServices.length) config.services = adminServices
+    else delete config.services
     delete config.exports
     delete config.rules
     delete config.alias
   } else {
     delete config.containers
-    if (compute) config.services = compute.services
+    if (compute || admin) config.services = [...adminServices, ...(compute?.services ?? [])]
     if (triggers) config.triggers = triggers
     config.exports = databaseConfig.exports
     config.rules = databaseConfig.rules

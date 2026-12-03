@@ -3,7 +3,7 @@ import * as path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { writeEdgeSsr } from './edge-ssr.ts'
 import { edgeImage } from './edge-images.ts'
-import { originAssets } from './edge-templates.ts'
+import { faviconFallback, originAssets } from './edge-templates.ts'
 
 const policy = "script-src 'self'; frame-ancestors 'none'"
 
@@ -99,7 +99,7 @@ Deno.test('SSR database generation preserves the clock policy in both database m
         await writeEdgeSsr(out, omnishell, mecha, 'app', 'https://app.example', [], mode, clock)
         const source = await Deno.readTextFile(path.join(out, 'src/database.ts'))
         const options = source.slice(source.indexOf('const Base = edgeObject('), source.indexOf('export class Cluster'))
-        const captured = new Function('edgeObject', 'pgliteWasm', 'initdbWasm', 'pgliteData', 'icu', options + '\nreturn Base')(Object, null, null, null, null)
+        const captured = new Function('edgeObject', 'pgliteWasm', 'initdbWasm', 'pgliteData', 'icu', 'config', options + '\nreturn Base')(Object, null, null, null, null, null)
         assert.equal(captured.clock, clock)
       }
     }
@@ -757,9 +757,9 @@ Deno.test('SSR retains native images and origin-bound assets', async () => {
       const imageImport = source.match(/^import \{ edgeImage \} from '([^']+)'$/m)
       assert.ok(imageImport)
       assert.ok((await Deno.stat(path.resolve(out, 'src', imageImport[1]))).isFile)
-      const worker = new Function('edgeImage', 'IMAGE_WIDTHS', 'originAssets', 'edgeWorker', 'acceptedLanguages', 'routeAt', 'hints', 'edgeHints', 'caches', source
+      const worker = new Function('edgeImage', 'IMAGE_WIDTHS', 'originAssets', 'faviconFallback', 'edgeWorker', 'acceptedLanguages', 'routeAt', 'hints', 'edgeHints', 'caches', source
         .replace(/^import .+$/gm, '').replace(/^export \{.+$/gm, '').replace('export default', 'return'))(
-          edgeImage, [320, 640, 960], originAssets, { fetch: () => new Response('api') }, () => [], () => null, {}, () => null,
+          edgeImage, [320, 640, 960], originAssets, faviconFallback, { fetch: () => new Response('api') }, () => [], () => null, {}, () => null,
           { default: { match: () => Promise.resolve(undefined), put: () => Promise.resolve() } },
         )
       let transforms = 0
@@ -867,12 +867,19 @@ Deno.test('SSR preserves Admin policy and guards telemetry before rendering in b
       await Deno.mkdir(path.join(out, 'public/shell'), { recursive: true })
       await Deno.writeTextFile(path.join(out, 'public/shell/shell.json'), JSON.stringify({ routes: [], tables: [], schema: {} }))
       await securityHeaders(out)
-      const buckets = [{ binding: 'BLOB_OBJECTS', bucket_name: 'blobs' }, { binding: 'ADMIN_EVENTS', bucket_name: 'events' }]
+      const buckets = [{ binding: 'BLOB_OBJECTS', bucket_name: 'blobs' }]
+      const queries = { binding: 'QUERIES', service: 'app-queries-version', deployment: 'compute/queries/wrangler.jsonc' }
       await Deno.writeTextFile(path.join(out, 'wrangler.jsonc'), JSON.stringify({ assets: { directory: './public' }, r2_buckets: buckets }))
       await Deno.writeTextFile(path.join(out, 'src/admin.json'), JSON.stringify(admin))
+      await assert.rejects(writeEdgeSsr(out, omnishell, mecha, 'app', 'https://app.example', [], mode), /Admin requires the query Worker/)
+      await Deno.writeTextFile(path.join(out, 'src/queries.json'), JSON.stringify(queries))
       await writeEdgeSsr(out, omnishell, mecha, 'app', 'https://app.example', [], mode)
       assert.ok((await Deno.readTextFile(path.join(out, 'src/database.ts'))).includes(`admin: ${JSON.stringify(admin)}`))
-      assert.deepEqual(JSON.parse(await Deno.readTextFile(path.join(out, 'wrangler.jsonc'))).r2_buckets, buckets)
+      const entry = JSON.parse(await Deno.readTextFile(path.join(out, 'wrangler.jsonc')))
+      assert.deepEqual(entry.r2_buckets, buckets)
+      // The entry Worker answers /admin/analytics in both modes, so it holds the binding.
+      assert.deepEqual(entry.services, [{ binding: 'QUERIES', service: 'app-queries-version' }])
+      if (mode === 'separate') assert.equal(JSON.parse(await Deno.readTextFile(path.join(out, 'database.jsonc'))).services, undefined)
       await Deno.writeTextFile(path.join(out, 'src/hints.json'), JSON.stringify({ common: [], catalogues: {}, routes: [] }))
       const source = (await Deno.readTextFile(path.join(out, 'src/index.ts'))).replace(/^export \{ Cluster \} from .+$/m, '').replace(/^import \{ edgeWorker \} from '[^']+'$/m, 'const edgeWorker = { fetch() { throw new Error("unexpected fallback") } }')
       const entryPath = path.join(out, 'src/admin-test.ts')
@@ -883,16 +890,18 @@ Deno.test('SSR preserves Admin policy and guards telemetry before rendering in b
         CLUSTER: { idFromName: () => 'cluster', get: () => ({ fetch: (req: Request) => {
           assert.equal(new URL(req.url).pathname, '/auth/admin')
           assert.equal(req.headers.get('cookie'), 'session=fixture')
-          return Promise.resolve(allowed ? Response.json({ user: { id: 'operator' } }) : new Response(null, { status: 403 }))
+          return Promise.resolve(allowed ? Response.json({ user: { id: 'operator' }, asOf: '2026-11-30T12:00:00.000Z' }) : new Response(null, { status: 403 }))
         } }) },
-        ADMIN_EVENTS: { list: () => { reads++; return Promise.resolve({ objects: [], truncated: false }) } },
+        QUERIES: { fetch: async (req: Request) => { reads++; return Response.json({ window: await req.json() }) } },
         ASSETS: { fetch: () => Promise.resolve(new Response('admin asset')) },
       }
-      const request = () => new Request('https://app.example/admin/events?partition=2026-11-30', { headers: { cookie: 'session=fixture' } })
+      const request = () => new Request('https://app.example/admin/analytics', { method: 'POST', headers: { cookie: 'session=fixture', 'content-type': 'application/json' }, body: '{"days":1}' })
       assert.equal((await worker.fetch(request(), env, {})).status, 403)
       assert.equal(reads, 0)
       allowed = true
-      assert.equal((await worker.fetch(request(), env, {})).status, 200)
+      const answered = await worker.fetch(request(), env, {})
+      assert.equal(answered.status, 200)
+      assert.deepEqual(await answered.json(), { window: { from: '2026-11-30T00:00:00.000Z', to: '2026-11-30T12:00:00.000Z' } })
       assert.equal(reads, 1)
       const page = await worker.fetch(new Request('https://app.example/admin'), env, {})
       assert.equal(await page.text(), 'admin asset')

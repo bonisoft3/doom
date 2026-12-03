@@ -130,6 +130,9 @@ async function fixture(uuid = false) {
   const baselines: Row[][] = [];
   const calculated: string[] = [];
   let failCalculation = false;
+  let beforeCalculate:
+    | ((bucket: string) => Promise<Row[] | void>)
+    | undefined;
   let failAck = false;
   let overlap = false;
   let noise = false;
@@ -171,7 +174,14 @@ async function fixture(uuid = false) {
         sinkWrites: { sink: write },
         calculate: (value) => {
           const { totals } = value as { totals: Row[] };
-          calculated.push(totals.map((row) => String(row.bucket)).join(","));
+          const buckets = totals.map((row) => String(row.bucket)).join(",");
+          calculated.push(buckets);
+          if (beforeCalculate) {
+            return beforeCalculate(buckets).then((rows) => ({
+              sink: rows ??
+                totals.map((row) => ({ id: row.bucket, amount: row.amount })),
+            }));
+          }
           if (failCalculation) {
             throw new Error(
               "calculation interrupted after durable capture",
@@ -248,6 +258,7 @@ async function fixture(uuid = false) {
     poll,
     runtime: () => runtime,
     fail: (value: boolean) => failCalculation = value,
+    beforeCalculate: (hook: typeof beforeCalculate) => beforeCalculate = hook,
     failAck: (value: boolean) => failAck = value,
     overlap: (value: boolean) => overlap = value,
     noise: (value: boolean) => noise = value,
@@ -634,6 +645,84 @@ pgTest(
 );
 
 pgTest(
+  "native partitions publish as each finishes and a retry skips the published ones",
+  async () => {
+    await using f = await fixture();
+    await f.start();
+    await f.poll();
+    let seen: Row[] | undefined;
+    f.beforeCalculate(async (bucket) => {
+      if (bucket !== "b" || seen) return;
+      seen = (await f.db.query("SELECT id,amount::int FROM sink ORDER BY id"))
+        .rows;
+      throw new Error("calculation interrupted after a published partition");
+    });
+    await f.db.query(
+      "UPDATE item SET amount=20 WHERE id='a1'; UPDATE item SET amount=70 WHERE id='b1'",
+    );
+    const before = f.calculated.length;
+    await f.invalidate();
+    await f.failed();
+    // b's calculation already saw a's new total; the batch was not settled.
+    assertEquals(seen, [{ id: "a", amount: 23 }, { id: "b", amount: 7 }]);
+    await f.db.query("UPDATE graphile_worker._private_jobs SET run_at=now()");
+    await until(async () =>
+      (await f.db.query(
+        "SELECT requested=completed AS done FROM compute.batch",
+      )).rows[0].done
+    );
+    assertEquals(f.calculated.slice(before), ["a", "b", "b"]);
+    assertEquals(
+      (await f.db.query("SELECT id,amount::int FROM sink ORDER BY id")).rows,
+      [{ id: "a", amount: 23 }, { id: "b", amount: 70 }],
+    );
+    assertEquals(
+      (await f.db.query(
+        "SELECT count(*)::int AS n FROM compute.stream_partition WHERE dirty",
+      )).rows,
+      [{ n: 0 }],
+    );
+  },
+);
+
+pgTest(
+  "a row moving to a later slice's partition is updated in place, not deleted",
+  async () => {
+    await using f = await fixture();
+    await f.start();
+    await f.poll();
+    await f.db.query(`CREATE TABLE note(id text PRIMARY KEY,sink_id text NOT NULL REFERENCES sink(id) ON DELETE CASCADE ON UPDATE CASCADE);
+      INSERT INTO note VALUES ('n','a')`);
+    let renamed = "";
+    f.beforeCalculate(async (bucket) => {
+      if (bucket === "a") return [];
+      // Released by a but not yet claimed, the row's identity stays fixed.
+      renamed = await f.db.query("UPDATE sink SET id='z' WHERE id='a'").then(
+        () => "accepted",
+        (error) => error.message,
+      );
+      return [{ id: "a", amount: 70 }, { id: "b", amount: 70 }];
+    });
+    await f.db.query(
+      "UPDATE item SET amount=20 WHERE id='a1'; UPDATE item SET amount=70 WHERE id='b1'",
+    );
+    await f.poll();
+    assertEquals(
+      (await f.db.query("SELECT id,amount::int FROM sink ORDER BY id")).rows,
+      [{ id: "a", amount: 70 }, { id: "b", amount: 70 }],
+    );
+    assertEquals(renamed, "derived sink identities are immutable");
+    // A delete before the later slice claimed the row would have cascaded.
+    assertEquals((await f.db.query("SELECT id FROM note")).rows, [{ id: "n" }]);
+    assertEquals(
+      (await f.db.query("SELECT count(*)::int AS n FROM compute.stream_released"))
+        .rows,
+      [{ n: 0 }],
+    );
+  },
+);
+
+pgTest(
   "source and sink edits during calculation retain repairs outside the active partition",
   async () => {
     await using f = await fixture();
@@ -670,7 +759,9 @@ pgTest(
         [{ key: "a" }],
       );
       await f.poll();
-      assertEquals(f.calculated, ["a", "b", "b", "a", "b"]);
+      // The last batch runs b, whose source changed, before a, which only
+      // repairs a sink edit.
+      assertEquals(f.calculated, ["a", "b", "b", "b", "a"]);
       assertEquals(
         (await f.db.query("SELECT id,amount::int FROM sink ORDER BY id")).rows,
         [{ id: "a", amount: 5 }, { id: "b", amount: 11 }],
@@ -1016,6 +1107,7 @@ pgTest(
       let manyCalls = 0;
       let emitNaN = true;
       let acked = false;
+      let parent = "p-0200";
       const runtime = new NativeRuntime(
         db,
         "http://unused.invalid",
@@ -1049,7 +1141,7 @@ pgTest(
                       // Slice 0 references p-0200 from slice 1 to verify parent-first sink ordering across slices.
                       child_sink: totals.map((r) => ({
                         id: `c-${r.bucket}`,
-                        parent_id: "p-0200",
+                        parent_id: parent,
                         amount: r.amount,
                       })),
                     },
@@ -1069,6 +1161,15 @@ pgTest(
       runtime.engine.pending = () => Promise.resolve(!acked);
       runtime.engine.capture = async () => {
         if (acked) return { totals: [] };
+        if (parent === "p-0201") {
+          return {
+            totals: [
+              { row: { __partition: "p-0001", bucket: "p-0001", amount: 1 }, weight: -1 },
+              { row: { __partition: "p-0001", bucket: "p-0001", amount: 5 }, weight: 1 },
+              { row: { __partition: "p-0201", bucket: "p-0201", amount: 201 }, weight: 1 },
+            ],
+          };
+        }
         const { rows } = await db.query(
           `SELECT bucket AS __partition,bucket,amount FROM ${
             sourceSchema(version)
@@ -1116,6 +1217,26 @@ pgTest(
             "SELECT count(*)::int AS n FROM compute.stream_partition WHERE outputs <> '{}'::jsonb",
           )).rows,
           [{ n: 0 }],
+        );
+        // After adoption, p-0001's child references a parent only the later
+        // partition p-0201 produces; sinks that reference each other publish
+        // as one batch instead of one slice at a time.
+        parent = "p-0201";
+        acked = false;
+        await batches.invalidateNames(["totals"]);
+        await until(async () =>
+          (await db.query(
+            "SELECT requested=completed AS done FROM compute.batch",
+          )).rows[0].done
+        );
+        assertEquals(
+          (await db.query(
+            "SELECT id,parent_id,amount FROM child_sink WHERE id IN ('c-p-0001','c-p-0201') ORDER BY id",
+          )).rows,
+          [
+            { id: "c-p-0001", parent_id: "p-0201", amount: 5 },
+            { id: "c-p-0201", parent_id: "p-0201", amount: 201 },
+          ],
         );
       } finally {
         await batches.close();

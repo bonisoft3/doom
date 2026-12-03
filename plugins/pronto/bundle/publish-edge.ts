@@ -3,7 +3,8 @@ import { hatchEnvironment, refuseMissingHatchSecrets } from './edge-hatches.ts'
 // Makes an edge release live: deploys <out> (edge.ts's) with the wrangler
 // mecha's pglite-workerd pins, its secrets in the same version, and loads the
 // data directory into its object. JWT_SECRET is set once, since every session
-// is signed with it; IMPORT_TOKEN is new at every publish and lives only here.
+// is signed with it. /import/* is reached as the operator's own Cloudflare
+// login, which the Worker checks against its account (operatorCredential).
 // Secrets put after a deploy are a version of their own, which a request in
 // between does not see. The load resumes a partial one and leaves a complete
 // directory, live data, alone, unless --reset replaces it: the object answers
@@ -31,11 +32,12 @@ import { SEED_TYPES } from './edge-blobs.ts'
 import { releaseEvents } from './edge-events.ts'
 import { builtRelease, deployedRelease, holdIceServers, releasedIceServers, settledRelease } from './edge-ice.ts'
 import { migrateKeptDirectory, previousDeployment, rollbackRefusedMigration } from './publish-edge-state.ts'
-import { keptJwtSecrets, missingDispatcherSecrets, releaseRefusals, selectedRouteKeys, validateJwtMode } from './publish-edge-secrets.ts'
+import { dispatcherUploads, dropImportToken, keptJwtSecrets, missingDispatcherSecrets, operatorCredential, recoverySecrets, releaseRefusals, validateJwtMode } from './publish-edge-secrets.ts'
 import { prepareStorage } from './publish-edge-storage.ts'
 import { releaseJwtSecret } from './edge-jwt.ts'
 import { releaseSealKey } from './edge-seal.ts'
 import { requireLocalCluster } from './edge-deployment.ts'
+import { oidcSecrets } from './edge-signin.ts'
 
 /** One hop's deadline: a stalled stream to the data directory held a publish
  * for 36 minutes at 0% CPU (2026-11-08), past every retry the caller owns. */
@@ -114,6 +116,7 @@ if (args.length) fail(`unknown arguments ${args.join(' ')}`)
 validateJwtMode(keepJwtSecret, reset, temporary.length > 0)
 const refused = await releaseRefusals(out)
 if (refused.length) fail(refused.join('\n'))
+const signInSecrets = oidcSecrets(Deno.env.toObject())
 const workerd = path.join(mecha, 'packages/pglite-workerd')
 let config = path.join(out, 'wrangler.jsonc')
 await verifyPublicManifest(out)
@@ -188,19 +191,22 @@ if (!settings.durable_objects) {
   Deno.exit(0)
 }
 
-const token = random()
 if (temporary.length) fail('Cluster releases require a Cloudflare account to preserve deployed secrets')
+const { token, account } = await operatorCredential(runWrangler, Deno.env.get('CLOUDFLARE_ACCOUNT_ID'))
+const operator = ['--var', `CLOUDFLARE_ACCOUNT_ID:${account}`]
 const previous = await previousVersion(authConfig)
 const authSettings = JSON.parse(await Deno.readTextFile(authConfig))
 await requireLocalCluster({ config: authConfig, name: authSettings.name, previous, wrangler: runWrangler })
 const jwtSecret = keepJwtSecret
-  ? (await keptJwtSecrets(authConfig, token, runWrangler), undefined)
+  ? (await keptJwtSecrets(authConfig, runWrangler), undefined)
   : await releaseJwtSecret({ secret: Deno.env.get('JWT_SECRET'), config: authConfig, previous, wrangler: runWrangler, random })
-const oidcSecrets: Record<string, string> = {}
-for (const [k, v] of Object.entries(Deno.env.toObject())) {
-  if (/^OIDC_[A-Z0-9_]+$/.test(k) && v.trim()) oidcSecrets[k] = v
-}
-const secrets: Record<string, string> = { ...oidcSecrets, ...await hatchEnvironment(out, name => Deno.env.get(name)), IMPORT_TOKEN: token, ...(jwtSecret ? { JWT_SECRET: jwtSecret } : {}) }
+const recSecrets = await recoverySecrets({
+  notifyUrl: (authSettings.vars as Record<string, string> | undefined)?.SECURITY_NOTIFY_URL,
+  env: (name) => Deno.env.get(name),
+  deployedBefore: previous !== null,
+  held: async () => (JSON.parse(await runWrangler(['secret', 'list', '--config', authConfig, '--format', 'json'])) as { name: string }[]).map((b) => b.name),
+})
+const secrets: Record<string, string> = { ...signInSecrets, ...recSecrets, ...await hatchEnvironment(out, name => Deno.env.get(name)), ...(jwtSecret ? { JWT_SECRET: jwtSecret } : {}) }
 const turnId = Deno.env.get('CLOUDFLARE_TURN_KEY_ID')
 const turnToken = Deno.env.get('CLOUDFLARE_TURN_KEY_TOKEN')
 if (Boolean(turnId) !== Boolean(turnToken)) fail('Configure both Cloudflare TURN credentials together')
@@ -257,7 +263,7 @@ await prebuildContainers(config, 'this release')
 
 // The airlock's dispatcher (edge-dispatcher.ts): its queue exists before the
 // object's script names it, and the effects' secrets are the dispatcher's alone.
-let airlock: { queue: string; deployment: string; secrets: string[]; providers: string[][]; routes: Record<string, Record<string, string[][]>>; containers: string[]; isolates?: string[]; seal?: boolean } | undefined
+let airlock: { queue: string; deployment: string; secrets: string[]; optional: string[]; providers: string[][]; routes: Record<string, Record<string, string[][]>>; containers: string[]; isolates?: string[]; seal?: boolean } | undefined
 try { airlock = JSON.parse(await Deno.readTextFile(path.join(out, 'src/airlock.json'))) }
 catch (error) { if (!(error instanceof Deno.errors.NotFound)) throw error }
 if (airlock) {
@@ -318,21 +324,27 @@ const secretsFile = path.join(secretsDir, 'secrets.json')
 let deployedText: string
 try {
   await Deno.writeTextFile(secretsFile, JSON.stringify(secrets), { mode: 0o600 })
-  let compute
+  let queries, compute
+  try { queries = JSON.parse(await Deno.readTextFile(path.join(out, 'src/queries.json'))) }
+  catch (error) { if (!(error instanceof Deno.errors.NotFound)) throw error }
   try { compute = JSON.parse(await Deno.readTextFile(path.join(out, 'src/compute.json'))) }
   catch (error) { if (!(error instanceof Deno.errors.NotFound)) throw error }
-  for (const companion of compute?.deployments ?? []) {
+  if (compute && !queries) throw new Error('computations require the query Worker (src/queries.json)')
+  // The query Worker first: the execution Worker and the app bind it.
+  for (const companion of [...(queries ? [queries.deployment] : []), ...compute?.deployments ?? []]) {
     if (!/^compute\/(queries|execution|reader)\/wrangler\.jsonc$/.test(companion)) throw new Error(`invalid computation deployment: ${companion}`)
     console.log(await deploy(path.join(out, companion), '--durable-objects-code-update-mode', 'immediate'))
   }
   if (ssr) {
     console.log(await deploy(path.join(archive, 'renderer.jsonc'), '--durable-objects-code-update-mode', 'immediate'))
     if (authConfig !== config) {
-      console.log(await deploy(authConfig, '--secrets-file', secretsFile, '--durable-objects-code-update-mode', 'immediate'))
+      console.log(await deploy(authConfig, '--secrets-file', secretsFile, ...operator, '--durable-objects-code-update-mode', 'immediate'))
+      await dropImportToken(authConfig, runWrangler)
     }
   }
   // The object restarts on the new code rather than at its next idle.
-  deployedText = await deploy(config, '--secrets-file', secretsFile, '--durable-objects-code-update-mode', 'immediate')
+  deployedText = await deploy(config, '--secrets-file', secretsFile, ...operator, '--durable-objects-code-update-mode', 'immediate')
+  await dropImportToken(config, runWrangler)
 } finally {
   await Deno.remove(secretsDir, { recursive: true })
 }
@@ -459,7 +471,7 @@ if (airlock) {
   const dispatcherDir = await Deno.makeTempDir({ prefix: 'publish-edge-airlock-' })
   try {
     const dispatcherSecrets = path.join(dispatcherDir, 'airlock.json')
-    const names = [...airlock.secrets, ...airlock.providers.flat(), ...selectedRouteKeys(airlock.routes, name => Deno.env.get(name)).flat()]
+    const names = dispatcherUploads(airlock, name => Deno.env.get(name))
     await Deno.writeTextFile(dispatcherSecrets, JSON.stringify({ ...Object.fromEntries(names.flatMap(name => Deno.env.get(name) ? [[name, Deno.env.get(name)!]] : [])), ...sealDispatcher }), { mode: 0o600 })
     // An isolate's Worker exists before the dispatcher whose service binding
     // names it. Every path is checked before any deploys, so a bad one leaves

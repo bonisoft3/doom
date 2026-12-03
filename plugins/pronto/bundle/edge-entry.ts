@@ -14,7 +14,7 @@ export const entrySpecifier = (out: string, p: string): string => {
   return rel.startsWith('.') ? rel : `./${rel}`
 }
 
-export function clusterEntry({ out, name, mecha, omnishell, app, blobs, eventsCode, admin, compute, reader, hatches, containerHatches = [], raster, clock, shell, drains, realmDocuments, subdomainArgs, iceServers, machines, functions, effects }: {
+export function clusterEntry({ out, name, mecha, omnishell, app, blobs, eventsCode, admin, recovery, compute, reader, hatches, containerHatches = [], raster, clock, shell, drains, realmDocuments, subdomainArgs, iceServers, machines, functions, effects }: {
   out: string
   name: string
   mecha: string
@@ -22,7 +22,8 @@ export function clusterEntry({ out, name, mecha, omnishell, app, blobs, eventsCo
   app: string
   blobs: boolean
   eventsCode: { imports: string; route: string }
-  admin?: { emails: string[]; membership: {table: string; group: string; user: string} }
+  admin?: { emails: string[]; membership: {table: string; group: string; user: string}; conversions?: boolean }
+  recovery?: { delaySeconds: number }
   compute?: { paged?: unknown[]; services: { service: string }[]; definitions: unknown }
   reader?: { script_name: string }
   hatches: EdgeHatchSpec[]
@@ -45,13 +46,14 @@ export function clusterEntry({ out, name, mecha, omnishell, app, blobs, eventsCo
 import { edgeObject } from '${from(path.join(mecha, 'packages/mecha-edge/src/object.ts'))}'
 import { edgeWorker } from '${from(path.join(mecha, 'packages/mecha-edge/src/worker.ts'))}'
 ${needsBridge ? `import { Bridge } from '${from(path.join(mecha, 'packages/mecha-edge/src/bridge.ts'))}'\n` : ''}import { edgeHints } from '${from(path.join(here, 'edge-hints.ts'))}'
-import { originAssets } from '${from(path.join(here, 'edge-templates.ts'))}'
+import { faviconFallback, originAssets } from '${from(path.join(here, 'edge-templates.ts'))}'
 ${blobs ? `import { edgeImage } from '${from(path.join(here, 'edge-images.ts'))}'\n` : ''}import { acceptedLanguages, IMAGE_WIDTHS, routeAt } from '${from(path.join(omnishell, 'interpreter/fragment.js'))}'
 import hints from './hints.json'
-${admin ? `import { adminEventReads, adminEventAuthorization } from '${from(path.join(here, "edge-admin-events.ts"))}'\n` : ''}${eventsCode.imports}${compute ? `import { computeCoordinator } from '${from(path.join(mecha, "packages/mecha-edge/src/compute-coordinator.ts"))}'\nexport class ComputeCoordinator extends computeCoordinator(undefined, ${JSON.stringify(compute.paged ?? [])}, ${JSON.stringify(compute.services[0].service)}) {}\n` : ''}
+${admin ? `import { adminAnalyticsRoute, adminEventAuthorization } from '${from(path.join(here, "edge-admin-events.ts"))}'\n` : ''}${eventsCode.imports}${compute ? `import { computeCoordinator } from '${from(path.join(mecha, "packages/mecha-edge/src/compute-coordinator.ts"))}'\nexport class ComputeCoordinator extends computeCoordinator(undefined, ${JSON.stringify(compute.paged ?? [])}, ${JSON.stringify(compute.services[0].service)}) {}\n` : ''}
 ${compute ? "import computeMachines from './compute-machine.js'\n" : ''}
 ${workerHatches.map((h, i) => `import { createHatch as hatch${i} } from '${from(path.join(app, h.edge.src))}'`).join('\n')}
-${machines ? "import machines from './machines.js'\n" : ''}${functions ? "import functions from './functions.js'\n" : ''}${effects ? "import effects from './effect-declarations.js'\n" : ''}import pgliteWasm from '../pglite/pglite.wasm'
+${machines ? "import machines from './machines.js'\n" : ''}${functions ? "import functions from './functions.js'\n" : ''}${effects ? "import effects from './effect-declarations.js'\n" : ''}import config from './config.json'
+import pgliteWasm from '../pglite/pglite.wasm'
 import initdbWasm from '../pglite/initdb.wasm'
 import pgliteData from '../pglite/pglite.data'
 import icu from '../pglite/icu-root.tgz'
@@ -59,17 +61,21 @@ import icu from '../pglite/icu-root.tgz'
 export const Cluster = edgeObject({
   clock: ${JSON.stringify(clock)},
   ${admin ? `admin: ${JSON.stringify(admin)},` : ''}
+  ${recovery ? `recovery: ${JSON.stringify(recovery)},` : ''}
   hatches: [${workerHatches.map((h, i) => `{ route: ${JSON.stringify(h.edge.route)}, create: hatch${i} }`).join(',')}],
   assets: { pgliteWasm, initdbWasm, pgliteData, icu },
   tables: ${JSON.stringify(shell.tables)},
   schema: ${JSON.stringify(shell.schema ?? {})},
   ${compute ? 'compute: { computations: ' + JSON.stringify(compute.definitions) + ', machine: computeMachines.compute_batch, physicalSnapshots: true, reader: ' + JSON.stringify(reader!.script_name) + ' },' : ''}
   drains: ${JSON.stringify(drains)},${machines ? '\n  machines,' : ''}${functions ? '\n  functions,' : ''}${effects ? '\n  effects,' : ''}
+  config,
 })
 export default {
   scheduled: edgeWorker.scheduled,
   async fetch(req, env, ctx) {
     env = { ...env, ASSETS: originAssets(env.ASSETS, ${JSON.stringify(realmDocuments)}${subdomainArgs}) }
+    const icon = await faviconFallback(req, env.ASSETS)
+    if (icon) return icon
     const reqPath = new URL(req.url).pathname
 ${workerHatches.length ? `    if (${JSON.stringify(workerHatches.map(h => h.edge.route))}.some(route => reqPath === route || reqPath.startsWith(route + '/'))) return env.CLUSTER.get(env.CLUSTER.idFromName('cluster')).fetch(req)\n` : ''}${containerHatches.map(h => `    if (reqPath === ${JSON.stringify(h.route)} || reqPath.startsWith(${JSON.stringify(h.route + '/')})) return env.${h.binding}.get(env.${h.binding}.idFromName(${JSON.stringify(h.name)})).fetch(req)\n`).join('')}${blobs ? '    const image = await edgeImage(req, env, caches.default, ctx, IMAGE_WIDTHS)\n    if (image) return image\n' : ''}
 ${shell.presenter ? `    // A presenter's module import of this origin is answered by a static
@@ -93,9 +99,9 @@ ${shell.presenter ? `    // A presenter's module import of this origin is answer
       return new Response(null, { status: 403 })
     }
 ` : ''}    const url = new URL(req.url)
-${admin ? `    if (url.pathname === '/admin/events' || url.pathname === '/admin/events/object') {
+${admin ? `    if (url.pathname === '/admin/analytics') {
       const cluster = env.CLUSTER.get(env.CLUSTER.idFromName('cluster'))
-      return adminEventReads(env.ADMIN_EVENTS, 'events', adminEventAuthorization(request => cluster.fetch(request)))(req)
+      return adminAnalyticsRoute(env.QUERIES, adminEventAuthorization(request => cluster.fetch(request)))(req)
     }
 ` : ''}${eventsCode.route}    if (req.method === 'GET' && url.pathname === '/rtc-ice') {
       const baseIce = ${JSON.stringify(iceServers)}

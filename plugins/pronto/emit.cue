@@ -1437,6 +1437,17 @@ _sqlType: {
 // enters admits that move.
 #ReadAttempts: 5
 
+#recoveryDelaySeconds: {
+	delay: =~"^[1-9][0-9]*(s|m|h|d)$"
+	_mult: [
+		if strings.HasSuffix(delay, "d") {86400},
+		if strings.HasSuffix(delay, "h") {3600},
+		if strings.HasSuffix(delay, "m") {60},
+		1,
+	][0]
+	out: strconv.Atoi(strings.TrimRight(delay, "smhd")) * _mult
+}
+
 #stepUpSql: {
 	trusted: *"false" | string
 	policy: omnishell.#StepUp
@@ -2364,6 +2375,9 @@ _sqlType: {
 	// Rights 008_publication.sql gives the tables it publishes, once there are
 	// any: the sync of an entity reaches them as a request does.
 	publishedGrants: [...#accessGrant]
+	// Whether a role that replicates may get rds_replication in place of
+	// REPLICATION (state.database, #rdsReplication).
+	managed: bool
 }
 
 // The access model of a program, computed from its code alone so that the
@@ -2391,7 +2405,8 @@ _sqlType: {
 	// Whether the database's owner provisions it (state.provisioning).
 	_checked: [if M.code.state.provisioning != _|_ if M.code.state.provisioning == "checked" {true}, false][0]
 	out: #access & {
-		schema: "public"
+		schema:  "public"
+		managed: [if M.code.state.database != _|_ {M.code.state.database == "managed"}, false][0]
 		let base = list.Concat([["anon"], [if M._authOn {"app_user"}, if M._serviceOn {"service"}], [if M._serverOn {"electric"}]])
 		order: list.Concat([base, M._declaredRoles, ["authenticator"]])
 		for r in base if r != "electric" {
@@ -2453,8 +2468,28 @@ _sqlType: {
 	}
 }
 
-// A role's seven attributes as CREATE ROLE and ALTER ROLE spell them, always
-// all of them: the check compares them all, so its fix sets them all.
+// REPLICATION takes a superuser or a role that holds it, and a managed
+// Postgres gives neither (Amazon RDS and Aurora: "Only roles with the
+// REPLICATION attribute may change the REPLICATION attribute"); there the
+// provider's role, rds_replication, grants what logical replication needs.
+// The statements for each, chosen where they run.
+#rdsReplication: {
+	managed: [...string]
+	otherwise: string
+	out:       """
+		DO $$ BEGIN
+		  IF NOT (SELECT rolsuper OR rolreplication FROM pg_roles WHERE rolname = current_user)
+		    AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rds_replication') THEN
+		\(strings.Join([for m in managed {"    \(m)\n"}], ""))  ELSE
+		    \(otherwise)
+		  END IF;
+		END $$;
+
+		"""
+}
+
+// A role's seven attributes as CREATE ROLE spells them, always all of them: a
+// role created is the model's whole.
 #roleAttrs: {
 	role: #accessRole
 	out: strings.Join([
@@ -2501,8 +2536,17 @@ _sqlType: {
 		a:      access.roles[r]
 		sql:    (#roleName & {role: r, declared: a.declared}).out
 		attrs:  (#roleAttrs & {role: a}).out
-		create: "CREATE ROLE \(sql) WITH \(attrs);"
-		alter:  "ALTER ROLE \(sql) WITH \(attrs);"
+		// A role that replicates, on a managed Postgres, is created as the owner
+		// who runs it can (#rdsReplication).
+		let plain = "CREATE ROLE \(sql) WITH \(attrs);"
+		alter: "ALTER ROLE \(sql) WITH \(attrs);"
+		create: [if a.replication if access.managed {strings.TrimSuffix((#rdsReplication & {
+			managed: [
+				"CREATE ROLE \(sql) WITH \((#roleAttrs & {role: {for k, v in a if k != "replication" {(k): v}, replication: false}}).out);",
+				"GRANT rds_replication TO \(sql);",
+			]
+			otherwise: plain
+		}).out, "\n")}, plain][0]
 	}]
 	_edges: [for r in access.order for m in access.roles[r].memberOf {member: r, role: m}]
 	edges: [for i, x in R._edges {
@@ -2550,11 +2594,19 @@ _sqlType: {
 	let sname = (#sqlLit & {v: access.schema}).out
 	let names = "ARRAY[\(strings.Join([for r in access.order {(#sqlLit & {v: r}).out}], ", "))]::text[]"
 
+	// A replicating role's rds_replication, which a managed Postgres gives in
+	// place of REPLICATION (state.database).
+	let rdsMember = [if access.managed {"\n        AND NOT (pg_get_userbyid(m.roleid)::text = 'rds_replication' AND pg_get_userbyid(m.member)::text = ANY (\(replicating)))"}, ""][0]
+	let replicating = "ARRAY[\(strings.Join([for r in access.order if access.roles[r].replication {(#sqlLit & {v: r}).out}], ", "))]::text[]"
 	// Membership in authenticator also reaches the roles that it can SET.
 	let privileged = "ARRAY[\(strings.Join([for r in access.order if access.roles[r].bypassrls || access.roles[r].replication || access.roles[r].kind == "authenticator" {(#sqlLit & {v: r}).out}], ", "))]::text[]"
 	let roleTable = (#valuesOr & {
-		cols:   list.Concat([[{name: "ord", type: "int"}, {name: "name", type: "text"}], [for b in ["login", "inherit", "superuser", "createrole", "createdb", "bypassrls", "replication"] {name: b, type: "boolean"}], [{name: "create_fix", type: "text"}, {name: "alter_fix", type: "text"}]])
-		"rows": [for r in rows.roles {(#sqlRow & {vs: [r.ord, r.name, r.a.login, r.a.inherit, r.a.superuser, r.a.createrole, r.a.createdb, r.a.bypassrls, r.a.replication, r.create, r.alter]}).out}]
+		cols: list.Concat([[{name: "ord", type: "int"}, {name: "name", type: "text"}], [for b in ["login", "inherit", "superuser", "createrole", "createdb", "bypassrls", "replication"] {name: b, type: "boolean"}], [
+			if access.managed {{name: "role_sql", type: "text"}},
+			{name: "create_fix", type: "text"},
+			if !access.managed {{name: "alter_fix", type: "text"}},
+		]])
+		"rows": [for r in rows.roles {(#sqlRow & {vs: list.Concat([[r.ord, r.name, r.a.login, r.a.inherit, r.a.superuser, r.a.createrole, r.a.createdb, r.a.bypassrls, r.a.replication], [if access.managed {r.sql}, r.create, if !access.managed {r.alter}]])}).out}]
 	}).out
 	let edgeTable = (#valuesOr & {
 		cols:   [{name: "ord", type: "int"}, {name: "member", type: "text"}, {name: "role", type: "text"}, {name: "inherit", type: "boolean"}, {name: "fix", type: "text"}]
@@ -2573,12 +2625,39 @@ _sqlType: {
 		"rows": [for x in rows.schema {(#sqlRow & {vs: [x.ord, x.role, x.privilege, x.fix]}).out}]
 	}).out
 	let phases = [
-		"""
+		// On a managed Postgres (state.database), a fix alters only what differs:
+		// ALTER ROLE refuses an owner who lacks an attribute it names, even
+		// unchanged (its owner lacks SUPERUSER, CREATEDB and REPLICATION), and
+		// rds_replication, where it exists, stands for REPLICATION. Elsewhere the
+		// check is the one databases have applied, byte for byte.
+		[if access.managed {
+			"""
+				SELECT 1 AS phase, e.ord, CASE
+				        WHEN r.oid IS NULL THEN e.create_fix
+				        ELSE concat_ws(' ',
+				          CASE WHEN d.attrs <> '' THEN format('ALTER ROLE %s WITH %s;', e.role_sql, d.attrs) END,
+				          CASE WHEN e.replication AND NOT x.replicates AND rds.oid IS NOT NULL THEN format('GRANT rds_replication TO %s;', e.role_sql) END)
+				      END AS fix
+				      FROM \(roleTable) LEFT JOIN pg_roles r ON r.rolname = e.name
+				      LEFT JOIN pg_roles rds ON rds.rolname = 'rds_replication'
+				      CROSS JOIN LATERAL (SELECT r.rolreplication OR (e.replication AND EXISTS (SELECT FROM pg_auth_members m WHERE m.member = r.oid AND m.roleid = rds.oid)) AS replicates) x
+				      CROSS JOIN LATERAL (SELECT concat_ws(' ',
+				        CASE WHEN r.rolcanlogin <> e.login THEN CASE WHEN e.login THEN 'LOGIN' ELSE 'NOLOGIN' END END,
+				        CASE WHEN r.rolinherit <> e.inherit THEN CASE WHEN e.inherit THEN 'INHERIT' ELSE 'NOINHERIT' END END,
+				        CASE WHEN r.rolsuper <> e.superuser THEN CASE WHEN e.superuser THEN 'SUPERUSER' ELSE 'NOSUPERUSER' END END,
+				        CASE WHEN r.rolcreaterole <> e.createrole THEN CASE WHEN e.createrole THEN 'CREATEROLE' ELSE 'NOCREATEROLE' END END,
+				        CASE WHEN r.rolcreatedb <> e.createdb THEN CASE WHEN e.createdb THEN 'CREATEDB' ELSE 'NOCREATEDB' END END,
+				        CASE WHEN r.rolbypassrls <> e.bypassrls THEN CASE WHEN e.bypassrls THEN 'BYPASSRLS' ELSE 'NOBYPASSRLS' END END,
+				        CASE WHEN x.replicates <> e.replication AND NOT (e.replication AND rds.oid IS NOT NULL) THEN CASE WHEN e.replication THEN 'REPLICATION' ELSE 'NOREPLICATION' END END) AS attrs) d
+				      WHERE r.oid IS NULL OR ROW(r.rolcanlogin, r.rolinherit, r.rolsuper, r.rolcreaterole, r.rolcreatedb, r.rolbypassrls, x.replicates)
+				        IS DISTINCT FROM ROW(e.login, e.inherit, e.superuser, e.createrole, e.createdb, e.bypassrls, e.replication)
+				"""
+		}, """
 			SELECT 1 AS phase, e.ord, CASE WHEN r.oid IS NULL THEN e.create_fix ELSE e.alter_fix END AS fix
 			      FROM \(roleTable) LEFT JOIN pg_roles r ON r.rolname = e.name
 			      WHERE r.oid IS NULL OR ROW(r.rolcanlogin, r.rolinherit, r.rolsuper, r.rolcreaterole, r.rolcreatedb, r.rolbypassrls, r.rolreplication)
 			        IS DISTINCT FROM ROW(e.login, e.inherit, e.superuser, e.createrole, e.createdb, e.bypassrls, e.replication)
-			""",
+			"""][0],
 		"""
 			SELECT 2, 0, format('ALTER DATABASE %I OWNER TO %I;', current_database(), current_user)
 			      FROM pg_database WHERE datname = current_database() AND pg_get_userbyid(datdba)::text = ANY (\(names))
@@ -2612,8 +2691,15 @@ _sqlType: {
 			                      WHERE d.datname = current_database() AND owner.oid = m.member AND owner.rolcreaterole)
 			          AND EXISTS (SELECT FROM pg_roles grantor WHERE grantor.oid = m.grantor AND grantor.rolsuper)
 			        )
-			        AND NOT EXISTS (SELECT FROM \(pairTable) WHERE e.member = pg_get_userbyid(m.member)::text AND e.role = pg_get_userbyid(m.roleid)::text)
+			        AND NOT EXISTS (SELECT FROM \(pairTable) WHERE e.member = pg_get_userbyid(m.member)::text AND e.role = pg_get_userbyid(m.roleid)::text)\(rdsMember)
 			""",
+		// A replicating role's rds_replication carries no admin option; revoking
+		// that alone keeps its replication.
+		if access.managed {"""
+			SELECT 4, 1, format('REVOKE ADMIN OPTION FOR rds_replication FROM %I GRANTED BY %I;', pg_get_userbyid(m.member), pg_get_userbyid(m.grantor))
+			      FROM pg_auth_members m
+			      WHERE pg_get_userbyid(m.roleid)::text = 'rds_replication' AND pg_get_userbyid(m.member)::text = ANY (\(replicating)) AND m.admin_option
+			"""},
 		"""
 			SELECT 5, e.ord, e.fix FROM \(settingTable)
 			      WHERE (SELECT substr(c, length(e.key) + 2) FROM pg_db_role_setting s, unnest(s.setconfig) c
@@ -4022,58 +4108,6 @@ _traceHeader: include_patterns: ["^traceparent$"]
 	}
 }
 
-// The base URL of an effect's Dapr HTTPEndpoint on a release target: its
-// bridge's container by name and port, which a cluster's own name resolution
-// answers, the AI gateway, or its origin. Cluster-owned bridges and the AI
-// gateway use plain HTTP.
-#EndpointUrl: {
-	let U = self
-	sink:    _
-	target:  string
-	bridges: _
-	let at = (#SinkAt & {sink: U.sink, target: U.target}).out
-	out: [
-		if at.bridge != _|_ {"http://\(U.bridges[at.bridge].container):\(U.bridges[at.bridge].port)\([if U.bridges[at.bridge].action != _|_ {"/actions/\(U.bridges[at.bridge].action)"}, ""][0])"},
-		if at.ai != _|_ {"http://tsbifrost:\(mecha.#TsBifrostPort)"},
-		at.origin,
-	][0]
-}
-
-// The bridge an effect is settled by (mecha's services/airlock, "A bridge not
-// deployed"), as effects.json's `bridge`: its own, else the one its sink is
-// on a release target or the compose stack, where the airlock settles it not
-// deployed as it would its own. `out` is absent where it names none.
-#EffectBridge: {
-	let B = self
-	effect:  _
-	bridges: _
-	// The app's release targets (meta.targets).
-	targets: _
-	named: [
-		if B.effect.sink.bridge != _|_ {B.effect.sink.bridge},
-		for t in ["cloudflare", "k8s", "docker"] let at = (#SinkAt & {sink: B.effect.sink, target: t}).out if at != null if at.bridge != _|_ {at.bridge},
-	]
-	if len(named) > 0 {
-		let local = (#SinkAt & {sink: B.effect.sink, target: "docker"}).out
-		out: {
-			name: named[0]
-			// The release targets where the effect's sink there is reachable:
-			// an origin, the AI gateway, or a bridge that target runs; the
-			// app's own targets past those a bridge may name among them. The
-			// airlock settles the effect not deployed elsewhere, so an effect
-			// whose own bridge runs only on docker but whose k8s sink is an
-			// origin is called on k8s.
-			targets: [for t in list.Concat([#BridgeTargets, [for t in B.targets if t != "pages" if !list.Contains(#BridgeTargets, t) {t}]])
-			let at = (#SinkAt & {sink: B.effect.sink, target: t}).out
-			if at != null
-			if [if at.bridge != _|_ {list.Contains(B.bridges[at.bridge].targets, t)}, true][0] {t}]
-			// Whether the local stack, which takes docker's sink, calls it:
-			// an origin, or a bridge it runs a simulator of.
-			simulated: [if local != null if local.bridge != _|_ {B.bridges[local.bridge].simulator != _|_}, true][0]
-		}
-	}
-}
-
 // Default runtime instances, parameterized by the code. program.cue wires
 // them; overrides land in bayt.cue by unification.
 //
@@ -4259,6 +4293,25 @@ _traceHeader: include_patterns: ["^traceparent$"]
 			if _targetSet["gcp"] != _|_ {
 				sayYaml: {..., say: {..., verify: {..., rulemap: {..., gcp: {..., platform: "gcp", cmds: [{..., do: _distribution.verifyGcp}]}}}}}
 			}
+			// Each deployment's release and verify, its target's rules run as it.
+			let _rules = (#DeploymentRules & {
+				deployments: {for n, d in D.code._deployments.deployments if n != "dev" {(n): d}}
+				withheld: list.SortStrings([for k, _ in {
+					for _, ks in D.code._deployments.keys for k in ks.airlock {(k): true}
+					for _, rs in D.code._deployments.references for k in rs {(k): true}
+					for k in (#ProviderKeys & {code: D.code}).out {(k): true}
+					if D.code.capabilities.ai != _|_ {
+						for k in mecha.#AiProviderKeys {(k): true}
+						if D.code.capabilities.ai.targets != _|_ for _, t in D.code.capabilities.ai.targets for _, m in t for _, o in m if o.secret != _|_ {(o.secret): true}
+					}
+					for _, h in D.code.capabilities.hatches if h.edge != _|_ for k in list.Concat([h.edge.environment, h.edge.secrets]) {(k): true}
+					AIRLOCK_SEAL_KEY:          true
+					AIRLOCK_SEAL_KEY_PREVIOUS: true
+					JWT_SECRET:                true
+				} {k}])
+				rulemap: {release: sayYaml.say.release.rulemap, verify: sayYaml.say.verify.rulemap}
+			}).out
+			sayYaml: {..., say: {..., for verb, rules in _rules if len(rules) > 0 {(verb): {..., rulemap: {..., rules}}}}}
 			sayYaml: {
 				...
 				say: {
@@ -4306,6 +4359,10 @@ _traceHeader: include_patterns: ["^traceparent$"]
 			targets:     D.code.meta.targets
 			hatchDirs:   list.SortStrings([for d, _ in _hatchDirSet {d}])
 			releaseRefusals: D.code._envelope.conversions.releaseRefusals
+			dockerDeployments: [for n, d in D.code._deployments.deployments if d.target == "docker" {n}]
+			// The keys each of them requires: those of the effects it reaches.
+			dockerSecrets: {for n, d in D.code._deployments.deployments if d.target == "docker" {(n): D.code._deployments.keys[n].airlock}}
+			deploymentTargets: {for n, d in D.code._deployments.deployments if n != "dev" if n != d.target {(n): d.target}}
 			// The key the airlock signs Google's token with against the ads
 			// simulator, compose's default in containers (#conversionState).
 			if D.code.meta.ads != _|_ if D.code.meta.ads.buy != _|_ if D.code.meta.ads.buy.conversions != _|_ if D.code.meta.ads.buy.google != _|_ if D.code.meta.ads.buy.google.customer != _|_ {
@@ -4468,6 +4525,12 @@ _pgrollDir: "services/database/pgroll"
 				authStatementMs: resilience.resilience.timeouts.statement.client * 1000
 				tickerCallMs:    resilience.resilience.timeouts.tickerCall * 1000
 			}
+			configEnv: D.code._deployments.references.dev
+			let broker = D.code._deployments.config.deployments.dev.identity.broker
+			identityEnv: [if broker != _|_ for r in (#References & {s: broker}).out {r}]
+			// The deployments' config.json, whose running section gives the
+			// airlock its effects and auth its providers.
+			config: "config.json"
 		}
 		// The cluster's auth service and JWT envs follow the auth plane
 		// (#accessModel._authOn); the blob plane follows the program's flag;
@@ -4477,6 +4540,12 @@ _pgrollDir: "services/database/pgroll"
 		// emitter; #emit restates them as constraints.
 		capabilities: {
 			if D.code.capabilities.admin != _|_ {admin: (#adminPolicy & {code: D.code}).out}
+			if D.code.capabilities.auth != _|_ if D.code.capabilities.auth.recovery != _|_ {
+				recovery: {
+					delaySeconds: (#recoveryDelaySeconds & {delay: D.code.capabilities.auth.recovery.delay}).out
+					codes:        D.code.capabilities.auth.recovery.codes
+				}
+			}
 			auth: _model._authOn
 			if D.code.capabilities.auth != _|_ if D.code.capabilities.auth.providers != _|_ {
 				signIn: (#signIn & {auth: D.code.capabilities.auth}).out
@@ -4559,14 +4628,17 @@ _pgrollDir: "services/database/pgroll"
 			(#MachineTimerState & {code: D.code}).out
 			if D.code.meta.events != _|_ {events: vrl: _eventsVrl}
 
-			// The emitted manifest, endpoints and handlers sit where the
-			// cluster looks for them by default.
+			// The emitted manifest and handlers sit where the cluster looks for
+			// them by default.
 			effects: [if D.code.state.effects != _|_ for n, x in D.code.state.effects {
 				name: n
-				// The compose stack is the docker target's.
-				(#SinkAt & {sink: x.sink, target: "docker"}).out
+				// The compose stack runs the dev deployment, whose sink a stand-in
+				// bridge takes fake keys for.
+				let at = D.code._deployments._resolved.dev.effects[n].at
+				if at != null {at}
 				if x.request != _|_ {read: true}
-				if x.sink.targets != _|_ if x.sink.targets.docker != _|_ if x.sink.targets.docker.bridge != _|_ {simulated: true}
+				if at != null if at.bridge != _|_ if D.code._deployments._runs.dev[at.bridge] {standIn: true}
+				if at != null if at.bridge != _|_ if D.code._deployments._runs.dev[at.bridge] != _|_ if !D.code._deployments._runs.dev[at.bridge] {deployed: false}
 
 				// The credential's variable is required of the environment with
 				// the handler's secrets, and handed to the airlock alone.
@@ -4700,7 +4772,7 @@ _pgrollDir: "services/database/pgroll"
 					restart: "on-failure"
 				}
 			}
-			// A default, as a simulated effect's every secret is: a release reads
+			// A default, as a stand-in's every secret is: a release reads
 			// the key from its own environment, never compose's.
 			if D.code.meta.ads.buy.google.customer != _|_ {
 				surface: targets: airlock: compose: environment: GOOGLE_DATA_MANAGER_KEY: "${GOOGLE_DATA_MANAGER_KEY:-\(_adsFixtureKey)}"
@@ -4777,7 +4849,7 @@ _pgrollDir: "services/database/pgroll"
 						srcs: globs:                 ["\(dir)/*"]
 						entrypoint: {
 							shell: "nu"
-							do:    "for f in (glob '\(dir)/*') { let ext = ($f | path parse | get extension); let t = (match $ext { 'webp' => 'image/webp', 'png' => 'image/png', 'jpg' => 'image/jpeg', _ => { print -e $'no type for ($f)'; exit 1 } }); let name = ($f | path basename); http put --content-type $t $'($env.SEED_BLOBS_URL)/mecha-objects/seed/($name)' (open --raw $f | into binary) | ignore }"
+							do:    "for f in (do { cd \(json.Marshal(dir)); glob '*' }) { let ext = ($f | path parse | get extension); let t = (match $ext { 'webp' => 'image/webp', 'png' => 'image/png', 'jpg' => 'image/jpeg', _ => { print -e $'no type for ($f)'; exit 1 } }); let name = ($f | path basename); http put --content-type $t $'($env.SEED_BLOBS_URL)/mecha-objects/seed/($name)' (open --raw $f | into binary) | ignore }"
 							env: SEED_BLOBS_URL: {peer: "rclone-s3", port: "http", prefix: "http://"}
 							after: "rclone-s3":  "healthy"
 						}
@@ -6056,6 +6128,12 @@ _pgrollDir: "services/database/pgroll"
 	// these from the code, and a cluster that disagrees conflicts here.
 	cluster: state: (#MachineTimerState & {code: E.code}).out
 	if E.code.capabilities.admin != _|_ {cluster: capabilities: admin: (#adminPolicy & {code: E.code}).out}
+	if E.code.capabilities.auth != _|_ if E.code.capabilities.auth.recovery != _|_ {
+		cluster: capabilities: recovery: {
+			delaySeconds: (#recoveryDelaySeconds & {delay: E.code.capabilities.auth.recovery.delay}).out
+			codes:        E.code.capabilities.auth.recovery.codes
+		}
+	}
 	cluster: capabilities: auth: E._authOn
 	if E.code.capabilities.auth != _|_ if E.code.capabilities.auth.providers != _|_ {
 		cluster: capabilities: signIn: (#signIn & {auth: E.code.capabilities.auth}).out
@@ -6520,21 +6598,12 @@ _pgrollDir: "services/database/pgroll"
 				// migrations, where the program places them, and why it may.
 				if E.code.state.steps != _|_ {steps: {graphile: E._steps.graphile, airlock: E._steps.airlock, jobKey: E._steps.jobKey, note: E.code.state.steps.note}}
 
-				// Each effect's endpoint on k8s, by effect: the base URL the k8s
-				// release mounts over the one the airlock daprd's image holds,
-				// which is the compose stack's and so the docker target's. null
-				// where a target has no sink to reach: none, or an origin only
-				// cloudflare reads from a secret. A simulated environment takes
-				// docker's, the sinks the local stack reaches.
+				// What each k8s and gcp deployment requires of the release's
+				// environment (#Deployments keys): its airlock's keys, and the
+				// references its daprd expands. Its sinks are config.json's
+				// section, which the release reads by the deployment's name.
 				if E.code.state.effects != _|_ if len(E.code.state.effects) > 0 {
-					let bridges = [if E.code.state.bridges != _|_ {E.code.state.bridges}, {}][0]
-					endpoints: {for t in ["k8s", "docker"] {
-						(t): {for n, x in E.code.state.effects {
-							let at = (#SinkAt & {sink: x.sink, target: t}).out
-							let url = [if at != null {(#EndpointUrl & {sink: x.sink, target: t, "bridges": bridges}).out}, null][0]
-							(n): [if (url & string) != _|_ {url}, null][0]
-						}}
-					}}
+					deploymentKeys: {for n, d in E.code._deployments.deployments if d.target == "k8s" || d.target == "gcp" {(n): E.code._deployments.keys[n]}}
 				}
 
 				// The bridges a release lowers past the cluster: each container's
@@ -6583,7 +6652,7 @@ _pgrollDir: "services/database/pgroll"
 						}
 					}
 				}}
-				effects: {if E.code.state.effects != _|_ for en, e in E.code.state.effects let at = (#SinkAt & {sink: e.sink, target: "docker"}).out if at != null if at.bridge != _|_ {(en): at.bridge}}
+				effects: {if E.code.state.effects != _|_ for en, _ in E.code.state.effects let at = E.code._deployments._resolved.dev.effects[en].at if at != null if at.bridge != _|_ {(en): at.bridge}}
 			}
 		}
 		".pronto/check-inputs.json": {
@@ -6738,7 +6807,13 @@ _pgrollDir: "services/database/pgroll"
 				// No password: the deployment's secret sets it (mecha's
 				// #RolePasswordsStep), and a schema that set one would
 				// overwrite it whenever it ran.
-				_bypass: [for r in _a.order if _a.roles[r].kind != "authenticator" if _attrs[r] != "" {"\nALTER ROLE \((#roleName & {role: r, declared: _a.roles[r].declared}).out) \(_attrs[r]);\n"}]
+				_bypass: [for r in _a.order if _a.roles[r].kind != "authenticator" if _attrs[r] != "" {
+					let n = (#roleName & {role: r, declared: _a.roles[r].declared}).out
+					let rest = strings.Join([if _a.roles[r].bypassrls {"BYPASSRLS"}, if _a.roles[r].login {"LOGIN"}], " ")
+					[if _a.roles[r].replication if _a.managed {
+						"\n" + (#rdsReplication & {managed: [if rest != "" {"ALTER ROLE \(n) \(rest);"}, "GRANT rds_replication TO \(n);"], otherwise: "ALTER ROLE \(n) \(_attrs[r]);"}).out
+					}, "\nALTER ROLE \(n) \(_attrs[r]);\n"][0]
+				}]
 
 				// The innermost timeouts of a request (plugins/pronto/resilience), per token role.
 				_timeouts: [for r in _a.order if len(_a.roles[r].settings) > 0 {
@@ -6997,22 +7072,8 @@ _pgrollDir: "services/database/pgroll"
 							if i.effect.sink.credential != _|_ {credential: i.effect.sink.credential}
 							if i.effect.sink.contentType != _|_ {contentType: i.effect.sink.contentType}
 
-							// Where the edge's airlock goes: it has no daprd to read an endpoint from.
-							let edge = (#SinkAt & {sink: i.effect.sink, target: "cloudflare"}).out
-							if E._targetSet["cloudflare"] != _|_ if edge != null if edge.origin != _|_ {edgeOrigin: edge.origin}
-
-							// The bridge the effect is settled by (#EffectBridge).
-							let settledBy = #EffectBridge & {effect: i.effect, bridges: [if E.code.state.bridges != _|_ {E.code.state.bridges}, {}][0], targets: E.code.meta.targets}
-							let named = settledBy.named
-
-							// And the bridge the edge calls, where that is not it.
-							if E._targetSet["cloudflare"] != _|_ if edge != null if edge.bridge != _|_ if edge.bridge != named[0] {edgeBridge: edge.bridge}
-
-							// Or the AI gateway, where the bridge is another target's.
-							if E._targetSet["cloudflare"] != _|_ if edge != null if edge.ai != _|_ if len(named) > 0 {edgeAi: true}
 							if i.effect.endowments != _|_ {endowments: i.effect.endowments}
 							if i.effect.precondition != _|_ {precondition: i.effect.precondition}
-							if len(named) > 0 {bridge: settledBy.out}
 						}
 					}}
 					// The reads (mecha's services/airlock/read.ts): the request, and
@@ -7026,10 +7087,6 @@ _pgrollDir: "services/database/pgroll"
 									if i.effect.cacheControl != _|_ {cacheControl: i.effect.cacheControl}
 									if i.effect.got != _|_ {got: i.effect.got}
 									if i.effect.sink.credential != _|_ {credential: i.effect.sink.credential}
-
-									// The bridge the read is settled by, as a write's.
-									let settledBy = #EffectBridge & {effect: i.effect, bridges: [if E.code.state.bridges != _|_ {E.code.state.bridges}, {}][0], targets: E.code.meta.targets}
-									if len(settledBy.named) > 0 {bridge: settledBy.out}
 								}
 							}
 						}
@@ -7037,16 +7094,6 @@ _pgrollDir: "services/database/pgroll"
 				}
 			}
 			for i in _invoking {
-				"services/airlock/dapr/\(i.effect.name).yaml": {
-					format: "yaml"
-					data: {
-						apiVersion: "dapr.io/v1alpha1"
-						kind:       "HTTPEndpoint"
-						metadata: name: i.effect.name
-						// The compose stack is the docker target's.
-						spec: baseUrl: (#EndpointUrl & {sink: i.effect.sink, target: "docker", bridges: [if E.code.state.bridges != _|_ {E.code.state.bridges}, {}][0]}).out
-					}
-				}
 				if i.effect.request == _|_ if E._frameworkEffects[i.effect.name] == _|_ {
 					"effects/\(i.effect.name).js": {format: "jessie", src: "effects/\(i.effect.name).js"}
 				}
@@ -7955,6 +8002,12 @@ _pgrollDir: "services/database/pgroll"
 			format: "json"
 			data:   E.build.project
 		}
+		// Every deployment's runtime configuration (#Deployments), a whole
+		// section each, of which a runtime takes the one PRONTO_DEPLOYMENT names.
+		"config.json": {
+			format: "json"
+			data:   E.code._deployments.config
+		}
 		"bayt.cue": {
 			format: "cue"
 			text: """
@@ -8198,13 +8251,14 @@ _pgrollDir: "services/database/pgroll"
 				      - run: sayt verify@pages --target="${{ steps.deploy.outputs.page_url }}"\(pagesDir)
 				"""
 
-			// Bluesky's client is the origin, so a deployment holds nothing of its.
-			let authProviders = [if E.code.capabilities.auth != _|_ if E.code.capabilities.auth.providers != _|_ for p in E.code.capabilities.auth.providers if p != "bluesky" {strings.ToUpper(p)}]
 			let edgeEnvironment = {
 				for _, h in E.code.capabilities.hatches if h.edge != _|_ for binding in h.edge.environment {(binding): binding}
-				for p in authProviders for s in ["CLIENT_ID", "CLIENT_SECRET", "ISSUER"] {("OIDC_\(p)_\(s)"): "OIDC_\(p)_\(s)"}
+				for k in (#ProviderKeys & {code: E.code}).out {(k): k}
 			}
 			let edgeSecrets = strings.Join([for binding, _ in edgeEnvironment {"\n      \(binding): ${{ secrets.\(binding) }}"}], "")
+			// release@cloudflare decrypts its deployment's SOPS file with the age
+			// key the app's .sops.yaml names a recipient of, the mirror's secret.
+			let sopsKey = [if E.code._deployments.deployments.cloudflare.secrets != _|_ {"\n        env:\n          SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}"}, ""][0]
 			let cloudflareJob = """
 				  cloudflare:
 				    runs-on: ubuntu-24.04
@@ -8222,7 +8276,7 @@ _pgrollDir: "services/database/pgroll"
 				        run: |
 				          : "${CLOUDFLARE_API_TOKEN:?Set CLOUDFLARE_API_TOKEN}"
 				          : "${CLOUDFLARE_ACCOUNT_ID:?Set CLOUDFLARE_ACCOUNT_ID}"
-				      - run: sayt release@cloudflare\(pagesDir)
+				      - run: sayt release@cloudflare\(pagesDir)\(sopsKey)
 				      - run: sayt verify@cloudflare --target="$(cat dist/cloudflare/origin.txt)"\(pagesDir)
 				"""
 

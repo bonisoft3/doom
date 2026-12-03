@@ -245,14 +245,6 @@ import (
 					marker=$(psql -XtAc "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = current_database()")
 					if [ "$marker" = "pronto initdb" ]; then
 					  echo "initdb: already built"
-					  # Its re-runnable steps are the release's, though (emit.cue's): a new
-					  # entity's table, every policy, trigger and publication, and the mecha
-					  # machines' code run again, keeping every row; that step is found by its
-					  # suffix, wherever the program places it.
-					  for f in /docker-entrypoint-initdb.d/005_create_tables.sql /docker-entrypoint-initdb.d/006_policies.sql /docker-entrypoint-initdb.d/007_txid.sql /docker-entrypoint-initdb.d/008_publication.sql /docker-entrypoint-initdb.d/[0-7][0-9][0-9]_mecha_actors.sql; do
-					    case " \(strings.Join(release.database.applied, " ")) " in *" ${f##*/} "*) continue ;; esac
-					    if [ -f "$f" ]; then psql -v ON_ERROR_STOP=1 -Xq -f "$f"; fi
-					  done
 					  # The queue and the ledger are built with the database, which
 					  # predates a program's first schedule or effect where they are
 					  # missing, and the release's later steps would fail on them.
@@ -265,6 +257,31 @@ import (
 					      fi
 					    done
 					  done
+					  # Its re-runnable steps are the release's, though (emit.cue's), in
+					  # name order: a new entity's table, every policy, trigger and
+					  # publication, the row machines, the mecha machines and the signals
+					  # run again, keeping every row; the machine steps are found by their
+					  # suffix, wherever the program places them. A step the program holds
+					  # as applied bytes is history, carried on by its migrations.
+					  replayed=()
+					  for f in /docker-entrypoint-initdb.d/005_create_tables.sql /docker-entrypoint-initdb.d/006_policies.sql /docker-entrypoint-initdb.d/007_txid.sql /docker-entrypoint-initdb.d/008_publication.sql /docker-entrypoint-initdb.d/[0-7][0-9][0-9]_machines.sql /docker-entrypoint-initdb.d/[0-7][0-9][0-9]_mecha_actors.sql /docker-entrypoint-initdb.d/802_signals.sql; do
+					    case " \(strings.Join(release.database.applied, " ")) " in *" ${f##*/} "*) continue ;; esac
+					    if [ -f "$f" ]; then replayed+=("$f"); fi
+					  done
+					  # A timer interpreter the database runs changes only with its
+					  # deadlines' migration (emit.cue's timer check), which replaying the
+					  # step would pass by stamping the new one over deadlines it misreads.
+					  for f in "${replayed[@]}"; do
+					    while IFS= read -r line; do
+					      fn=${line#*\\"}; fn=${fn%%\\"*}; sig=${line#*\\'}; sig=${sig%\\'*}
+					      installed=$(psql -XtAc "SELECT obj_description(to_regprocedure('\\"$fn\\"()'), 'pg_proc')")
+					      if [ -n "$installed" ] && [ "$installed" != "$sig" ]; then
+					        echo "initdb: ${f##*/} changes $fn, a timer interpreter the database runs: migrate it and its state-entry deadlines, holding the step as applied" >&2
+					        exit 1
+					      fi
+					    done < <(grep '^COMMENT ON FUNCTION "[^"]*_timer_arm"() IS ' "$f")
+					  done
+					  for f in "${replayed[@]}"; do psql -v ON_ERROR_STOP=1 -Xq -f "$f"; done
 					  exit 0
 					fi
 					source /usr/local/bin/docker-entrypoint.sh
@@ -759,7 +776,19 @@ import (
 							},
 							{name: "WEBAUTHN_RP_ID", value: authRpId},
 							{name: "WEBAUTHN_ORIGIN", value: authOrigin},
+							// The providers on: the deployment's section's
+							// (mecha's services/auth/deployment.ts).
+							if release.auth.deployment != _|_ {{name: "PRONTO_CONFIG", value: release.auth.deployment.config}},
+							if release.auth.deployment != _|_ {{name: "PRONTO_DEPLOYMENT", value: release.auth.deployment.name}},
+							for k, v in release.auth.env {{name: k, value: v}},
 							for k, v in release.auth.oidc {{name: k, value: v}},
+								for k in release.auth.secrets {{
+									name: k
+									valueFrom: secretKeyRef: {
+										name: "\(release.name)-oidc"
+										key: k
+									}
+								}},
 								for k in release.auth.oidcSecrets {{
 									name: k
 									valueFrom: secretKeyRef: {
@@ -1322,6 +1351,52 @@ import (
 		},
 	]
 
+	let authNotifyRefused = [
+		if release.type == "pronto" if release.auth.env.SECURITY_NOTIFY_URL != _|_ if release.auth.env.SECURITY_NOTIFY_URL != "" if !list.Contains(release.auth.secrets, "SECURITY_NOTIFY_SECRET") {
+			"SECURITY_NOTIFY_SECRET is required when SECURITY_NOTIFY_URL is configured"
+		},
+		if release.type == "pronto" if release.auth.env.SECURITY_NOTIFY_URL != _|_ if release.auth.env.SECURITY_NOTIFY_URL != "" if !strings.HasPrefix(release.auth.env.SECURITY_NOTIFY_URL, "https://") {
+			"SECURITY_NOTIFY_URL must use https://"
+		},
+		if release.type == "pronto" if release.auth.env.SECURITY_NOTIFY_URL != _|_ if release.auth.env.SECURITY_NOTIFY_URL != "" if release.auth.env.SECURITY_NOTIFY_URL =~ "^https://(\\[[^\\]]+\\]|[^/:]+):([0-9]+)(/|$)" if !(release.auth.env.SECURITY_NOTIFY_URL =~ "^https://(\\[[^\\]]+\\]|[^/:]+):443(/|$)") {
+			"SECURITY_NOTIFY_URL must use standard HTTPS port 443 for Kubernetes NetworkPolicy egress"
+		},
+	]
+
+	let authNotifyNetworkPolicyObj = [
+		if release.type == "pronto" && release.networkPolicy.enabled && release.auth.env.SECURITY_NOTIFY_URL != _|_ {
+			if release.auth.env.SECURITY_NOTIFY_URL != "" {
+				apiVersion: "networking.k8s.io/v1"
+				kind:       "NetworkPolicy"
+				metadata: {
+					name:      "\(release.name)-auth-notify-netpol"
+					namespace: release.namespace
+					labels:    appLabels & {"app.kubernetes.io/component": "auth"}
+				}
+				spec: {
+					podSelector: matchLabels: {
+						"app.kubernetes.io/name":      release.name
+						"app.kubernetes.io/component": "auth"
+					}
+					policyTypes: ["Egress"]
+					egress: [{
+						to: [
+							{ipBlock: {
+								cidr: "0.0.0.0/0"
+								except: ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"]
+							}},
+							{ipBlock: {
+								cidr: "::/0"
+								except: ["::1/128", "fc00::/7", "fe80::/10"]
+							}},
+						]
+						ports: [{port: 443, protocol: "TCP"}]
+					}]
+				}
+			}
+		},
+	]
+
 	let databaseNetworkPolicyObj = [
 		if release.networkPolicy.enabled {
 			apiVersion: "networking.k8s.io/v1"
@@ -1436,6 +1511,7 @@ import (
 	// objects collects all generated Kubernetes API definitions in standard order
 	objects: [
 		for list in [
+			[for r in authNotifyRefused {error(r)}],
 			namespaceObj,
 			prontoSecretGeneratorObj,
 			prontoExternalSecretObj,
@@ -1462,6 +1538,7 @@ import (
 			backendTrafficPolicyObj,
 			caddyNetworkPolicyObj,
 			backendsNetworkPolicyObj,
+			authNotifyNetworkPolicyObj,
 			databaseNetworkPolicyObj,
 		]
 		for item in list {item},

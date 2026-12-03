@@ -2,7 +2,7 @@
 services:
   workspaceroot-pronto-sources:
     build:
-      context: ..
+      context: ".."
       dockerfile: .bayt/Dockerfile.pronto-sources
       target: pronto-sources
       tags:
@@ -24,7 +24,7 @@ services:
     scale: 0
   workspaceroot-pronto-sources_bayt:
     build:
-      context: ..
+      context: ".."
       dockerfile: .bayt/Dockerfile.pronto-sources
       target: pronto-sources_bayt
       args:
@@ -43,7 +43,7 @@ services:
     scale: 0
   workspaceroot-pronto-sources_srcs:
     build:
-      context: ..
+      context: ".."
       dockerfile: .bayt/Dockerfile.pronto-sources
       target: pronto-sources_srcs
       args:

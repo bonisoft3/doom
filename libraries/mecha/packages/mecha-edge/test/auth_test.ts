@@ -530,9 +530,8 @@ Deno.test({
       await db.exec('ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app_user;')
 
       const providers = providersFrom((k) => ({
-        OIDC_PROVIDERS: 'google',
         OIDC_GOOGLE_CLIENT_ID: 'origin',
-      }[k]))
+      }[k]), { providers: ['google'] })
       const cluster = await createEdgeCluster({
         db,
         tables: ['note', 'board'],
@@ -737,7 +736,7 @@ Deno.test({
         GRANT SELECT, INSERT, UPDATE, DELETE ON deck TO app_user;
       `)
 
-      const providers = providersFrom((k) => ({ OIDC_PROVIDERS: 'google', OIDC_GOOGLE_CLIENT_ID: 'origin' }[k]))
+      const providers = providersFrom((k) => ({ OIDC_GOOGLE_CLIENT_ID: 'origin' }[k]), { providers: ['google'] })
       const cluster = await createEdgeCluster({
         db,
         tables: ['note', 'board', 'deck'],
@@ -967,12 +966,11 @@ Deno.test({
       await db.exec('ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app_user;')
 
       const providers = providersFrom((k) => ({
-        OIDC_PROVIDERS: 'google,email',
         OIDC_GOOGLE_ISSUER: brokerIssuer,
         OIDC_GOOGLE_CLIENT_ID: 'client-google',
         OIDC_EMAIL_ISSUER: brokerIssuer,
         OIDC_EMAIL_CLIENT_ID: 'client-email',
-      }[k]))
+      }[k]), { providers: ['google', 'email'] })
       const cluster = await createEdgeCluster({
         db,
         tables: ['note', 'board'],
@@ -1040,7 +1038,7 @@ Deno.test({
   },
 })
 
-Deno.test('Admin checks current membership and verified email in the edge database on every request', async () => {
+Deno.test('Admin enrolls on the first visit and checks membership and verified email in the edge database on every request', async () => {
   const db = await PGlite.create()
   const origin = 'https://test.local'
   const secret = 'edge-admin-secret'
@@ -1050,7 +1048,7 @@ Deno.test('Admin checks current membership and verified email in the edge databa
     await db.exec(await Deno.readTextFile(new URL('fixture.sql', import.meta.url)))
     await db.exec('CREATE TABLE admin_member (group_id text, user_id uuid);')
     const cluster = await createEdgeCluster({ db, tables: [], secret, origin, rpId: 'test.local',
-      providers: providersFrom(k => ({ OIDC_PROVIDERS: 'email', OIDC_EMAIL_CLIENT_ID: 'origin', OIDC_EMAIL_ISSUER: 'https://id.example.test' }[k])),
+      providers: providersFrom(k => ({ OIDC_EMAIL_CLIENT_ID: 'origin', OIDC_EMAIL_ISSUER: 'https://id.example.test' }[k]), { providers: ['email'] }),
       admin: { emails: ['operator@example.test'], membership: { table: 'admin_member', group: 'group_id', user: 'user_id' } },
       log: (line) => messages.push(line), fail: (error) => { throw error },
     })
@@ -1058,14 +1056,15 @@ Deno.test('Admin checks current membership and verified email in the edge databa
     const id = guest.user.id
     await db.query("INSERT INTO mecha_auth.webauthn_credential (id,user_id,public_key) VALUES ('credential',$1,'\\x01')", [id])
     await db.query("INSERT INTO mecha_auth.identity_link (provider,issuer,sub,user_id,email) VALUES ('email','https://id.example.test','operator',$1,'operator@example.test')", [id])
-    await db.query("INSERT INTO admin_member VALUES ('pronto/app/admin',$1)", [id])
+    // A standing session from yesterday, never stepped up: Admin asks for no passkey proof.
     const now = Math.floor(Date.now() / 1000)
-    const cookie = await signJwt(secret, { purpose: 'device-session', sub: id, way: { kind: 'passkey', credential: 'credential' }, since: now,
-      acr: 'phr', amr: ['pop', 'mfa'], auth_time: now, exp: now + 3600 })
+    const cookie = await signJwt(secret, { purpose: 'device-session', sub: id, way: { kind: 'passkey', credential: 'credential' }, since: now - 86400, exp: now + 3600 })
     const at = () => cluster.handle(new Request(`${origin}/auth/admin`, { method: 'POST', headers: { cookie: `${SESSION_COOKIE}=${cookie}`, origin } }))
     assert.equal((await at()).status, 200)
+    assert.deepEqual((await db.query('SELECT group_id FROM admin_member WHERE user_id = $1', [id])).rows, [{ group_id: 'pronto/app/admin' }])
     await db.query('DELETE FROM admin_member WHERE user_id = $1', [id])
     assert.equal((await at()).status, 403)
+    assert.equal((await db.query('SELECT 1 FROM admin_member')).rows.length, 0)
     await db.query("INSERT INTO admin_member VALUES ('pronto/app/admin',$1)", [id])
     await db.query('UPDATE mecha_auth.identity_link SET email = null WHERE user_id = $1', [id])
     assert.equal((await at()).status, 403)

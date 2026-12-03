@@ -4,7 +4,7 @@ services:
     build:
       additional_contexts:
         doom-caddy: service:doom-caddy
-      context: ..
+      context: ".."
       dockerfile: .bayt/Dockerfile.launch
       target: launch
       tags:
@@ -36,7 +36,7 @@ services:
       additional_contexts:
         doom-build_bayt: service:doom-build_bayt
         doom-caddy_bayt: service:doom-caddy_bayt
-      context: ..
+      context: ".."
       dockerfile: .bayt/Dockerfile.launch
       target: launch_bayt
       args:

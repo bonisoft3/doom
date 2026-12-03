@@ -9,7 +9,8 @@
 // at a failed drain's retry, which an evicted isolate's timer would not keep.
 // A hatch's sweep runs on the poke, whatever an alarm does.
 // The environment: CLUSTER, the object's namespace; JWT_SECRET, the tokens'
-// secret; IMPORT_TOKEN, the bearer /import/* takes; CF_VERSION_METADATA, the
+// secret; CLOUDFLARE_ACCOUNT_ID or IMPORT_TOKEN, who /import/* admits
+// (operator.ts); CF_VERSION_METADATA, the
 // Worker's version; ASSETS, the static files, where it has any; AIRLOCK_QUEUE,
 // the queue an effect's run is handed to the dispatcher Worker on (dispatch.ts);
 // AIRLOCK_SEAL_PUBLIC, where an effect reads a secret field, the public half
@@ -26,8 +27,11 @@ import { type EdgeFunctions, type EdgeMachines, installEngines, installHostStep 
 import { createEdgeAirlock, die, type EdgeAirlock, type EdgeEffectDeclarations } from './airlock.ts'
 import { SealedValues } from './sealed.ts'
 import type { ClaimedRun, DispatchedRun, RunAnswer } from './dispatch.ts'
+import { edgeDeployment } from './deployment.ts'
+import { type Config, identityOf } from '../../../services/airlock/config.ts'
 import { hatchAt, type EdgeHatch } from './hatches.ts'
 import { verifyJwt } from '../../../services/auth/jwt.ts'
+import { resolveRecoveryConfig } from '../../../services/auth/core.ts'
 import { providersFrom } from '../../../services/auth/oidc.ts'
 import { blobKeyOf, SIGNAL_MAX_BYTES, withoutAuthCookies } from './door.ts'
 import { applyScripts, ChangedScript, NoLedger, OutOfOrderScript, type Script, UnrunnableScript } from '../../pglite-workerd/scripts.ts'
@@ -42,7 +46,9 @@ import { PUBLISH_SEAL_SQL, SEAL_TABLES_SQL } from '../../../services/airlock/sea
 export interface EdgeEnv {
   CLUSTER: DurableObjectNamespace
   JWT_SECRET: string
-  IMPORT_TOKEN: string
+  /** /import/*'s operator (operator.ts): a deployed Worker's account, or a local runtime's token. */
+  CLOUDFLARE_ACCOUNT_ID?: string
+  IMPORT_TOKEN?: string
   CF_VERSION_METADATA: { id: string }
   ASSETS?: Fetcher
   COMPUTE_READER?: DurableObjectNamespace<InstanceType<ReturnType<typeof computeReader>>>
@@ -53,12 +59,20 @@ export interface EdgeEnv {
   BLOB_URL?: string
   AIRLOCK_QUEUE?: { send(body: DispatchedRun): Promise<unknown> }
   AIRLOCK_SEAL_PUBLIC?: string
+  /** The deployment of config.json the object runs as (dispatch.ts edgeDeployment). */
+  PRONTO_DEPLOYMENT?: string
   ANDROID_APK_KEY_HASHES?: string
   NATIVE_SCHEMES?: string
+  AUTH_RECOVERY_DELAY_S?: string
+  AUTH_RECOVERY_CODES?: string
+  SECURITY_NOTIFY_URL?: string
+  SECURITY_NOTIFY_SECRET?: string
+  RECOVERY_CODE_SECRET?: string
 }
 
 export interface EdgeOptions {
   admin?: EdgeClusterConfig['admin']
+  recovery?: EdgeClusterConfig['recovery']
   assets: Assets
   /** Server tables that carry shapes, and the shell's schema (shell.json). */
   tables: string[]
@@ -68,8 +82,12 @@ export interface EdgeOptions {
   machines?: EdgeMachines
   /** The app's database functions by name, each the module its migration declares. */
   functions?: EdgeFunctions
-  /** The app's external effects by name: each declaration and target, the handlers being the dispatcher Worker's. */
+  /** The app's external effects by name: each declaration, the handlers being the dispatcher Worker's. */
   effects?: EdgeEffectDeclarations
+  /** The config.json the release was built with, whose section the object's
+   * PRONTO_DEPLOYMENT names: the providers and broker its sign-in turns on,
+   * and which effects it reaches. */
+  config: Config
   /** A frozen archive retains its schedules and runs none. */
   clock?: 'ticker' | 'disabled'
   drains?: Drain[]
@@ -92,10 +110,15 @@ const canonicalKey = (v: unknown) => {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(text) ? text.toLowerCase() : text
 }
 
-const earliest = (a: number | null, b: number | null): number | null =>
-  a === null ? b : b === null ? a : Math.min(a, b)
+const earliest = (...times: (number | null)[]): number | null => {
+  let min: number | null = null
+  for (const t of times) {
+    if (t !== null && (min === null || t < min)) min = t
+  }
+  return min
+}
 
-export function edgeObject({ assets, tables, schema, admin, storageFormat, machines = {}, functions = {}, effects = {}, clock: clockMode = 'ticker', drains = [], hatches = [], compute }: EdgeOptions) {
+export function edgeObject({ assets, tables, schema, admin, recovery, storageFormat, machines = {}, functions = {}, effects = {}, config, clock: clockMode = 'ticker', drains = [], hatches = [], compute }: EdgeOptions) {
   if (compute?.physicalSnapshots && !compute.reader) throw new Error('physical snapshots require an immutable reader owner')
   // pgl_step reaches the step through the isolate: one set of machines per Worker.
   installHostStep(machines, functions)
@@ -148,12 +171,24 @@ export function edgeObject({ assets, tables, schema, admin, storageFormat, machi
           const v = (this.env as unknown as Record<string, unknown>)[name]
           return typeof v === 'string' ? v : undefined
         }
-        // A provider turned on without the settings to sign in through it
-        // refuses the object's start (providersFrom), as the service's does:
-        // the release writes each setting the program gives (bundle/edge.ts).
-        const providers = providersFrom(env)
+        // The deployment's section turns its providers on, as the auth
+        // service's does; one without the settings to sign in through it
+        // refuses the object's start (providersFrom), and the release writes
+        // each setting the program gives (bundle/edge.ts).
+        const deployment = edgeDeployment(config, this.env as unknown as Record<string, unknown>)
+        const strings = Object.fromEntries(Object.entries(this.env).filter(([, v]) => typeof v === 'string')) as Record<string, string>
+        const providers = providersFrom(env, identityOf(deployment, strings) ?? { providers: [] })
+        const resolvedRecovery = resolveRecoveryConfig({
+          envDelay: env('AUTH_RECOVERY_DELAY_S'),
+          envCodes: env('AUTH_RECOVERY_CODES'),
+          envNotifyUrl: env('SECURITY_NOTIFY_URL'),
+          envNotifySecret: env('SECURITY_NOTIFY_SECRET'),
+          envCodeSecret: env('RECOVERY_CODE_SECRET'),
+          override: recovery,
+        })
         const cluster = await createEdgeCluster({
           db, tables, schema, admin, secret: this.env.JWT_SECRET, log: console.error, drains, providers,
+          recovery: resolvedRecovery,
           androidApkKeyHashes: env('ANDROID_APK_KEY_HASHES'),
           nativeSchemes: env('NATIVE_SCHEMES'),
           ...(compute ? { compute: {
@@ -178,6 +213,8 @@ export function edgeObject({ assets, tables, schema, admin, storageFormat, machi
           db,
           serialize: (fn, priority) => cluster.serialize(fn, priority),
           effects,
+          // Read where effects are, so a release missing its section refuses to boot.
+          ...(hasAirlock ? { deployment } : {}),
           // The object never waits on an effect's network: a run is enqueued
           // for the dispatcher Worker, and its answer arrives as effectAnswer.
           dispatch: async (run) => { await queue!.send(run) },
@@ -597,8 +634,10 @@ export function edgeObject({ assets, tables, schema, admin, storageFormat, machi
     override async alarm(): Promise<void> {
       if (!this.#dir.complete || !this.#dir.storageReady) return
       // A frozen archive with no drains or effects owes nothing an alarm could
-      // stand at: one left standing is cleared without booting the directory.
-      if (clockMode === 'disabled' && drains.length === 0 && !hasAirlock) return this.ctx.storage.deleteAlarm()
+      // stand at: one left standing is cleared without booting.
+      if (clockMode === 'disabled' && drains.length === 0 && !hasAirlock) {
+        return this.ctx.storage.deleteAlarm()
+      }
       const { cluster, clock, airlock, ticks } = await this.#boot()
       // A failed drain's retry is called within the alarm, not on a timer an
       // eviction would drop.

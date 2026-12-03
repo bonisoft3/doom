@@ -1,7 +1,7 @@
 // What a cluster refuses of the steps its database runs at initdb, which
 // services its change feed brings, and where it places the airlock.
 //
-//   deno test --no-config --no-lock --allow-read --allow-run=cue cluster_test.ts
+//   deno test --no-config --no-lock --allow-read --allow-write --allow-env --allow-run=cue,nu cluster_test.ts
 
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
@@ -9,7 +9,7 @@ import { ENDOWABLE } from "./services/compute/language.ts";
 
 const MECHA = fileURLToPath(new URL(".", import.meta.url));
 
-type Effect = { name: string; origin?: string; bridge?: string; ai?: "text" | "image"; tier?: "cheap" | "heavy"; handler?: string; endpoint?: string; secrets?: string[]; simulated?: true };
+type Effect = { name: string; origin?: string; bridge?: string; ai?: "text" | "image"; tier?: "cheap" | "heavy"; handler?: string; secrets?: string[]; standIn?: true; deployed?: false };
 type Bridge = { name: string; container: string; port?: number; action?: string; targets?: string[]; instance_type?: string; simulator?: Record<string, unknown>; appliance?: Record<string, unknown> };
 type State = {
   migrations: string[];
@@ -24,14 +24,16 @@ type State = {
   bridges?: Bridge[];
 };
 
-const cluster = (state: Partial<State>, capabilities: Record<string, unknown>) => {
+const cluster = (state: Partial<State>, capabilities: Record<string, unknown>, meta: Record<string, unknown> = {}) => {
   const given: State = { migrations: [], pipelines: [], schedules: [], computations: [], ...(state.effects?.length ? { effectInterpreters: "SELECT 1;" } : {}), ...state };
-  return `#Cluster & {meta: {app: "t", images: [string]: name: "img", bounds: {authStatementMs: 5000, tickerCallMs: 35000}}, state: ${JSON.stringify(given)}, capabilities: ${JSON.stringify(capabilities)}}`;
+  // Effects name their sinks in a consumer's config.json.
+  const config = state.effects?.length ? { config: "config.json" } : {};
+  return `#Cluster & {meta: {app: "t", images: [string]: name: "img", bounds: {authStatementMs: 5000, tickerCallMs: 35000}} & ${JSON.stringify({ ...config, ...meta })}, state: ${JSON.stringify(given)}, capabilities: ${JSON.stringify(capabilities)}}`;
 };
 
 /** `field` of a cluster given `state` and `capabilities`, as `cue export` answers it. */
-async function exported(state: Partial<State>, field: string, capabilities: Record<string, unknown> = {}) {
-  return await evaluated(`(${cluster(state, capabilities)}).${field}`);
+async function exported(state: Partial<State>, field: string, capabilities: Record<string, unknown> = {}, meta: Record<string, unknown> = {}) {
+  return await evaluated(`(${cluster(state, capabilities, meta)}).${field}`);
 }
 
 /** `field` of the cluster lowered into a bayt project named `p`. */
@@ -221,8 +223,8 @@ type Targets = Record<string, {
   compose: { depends_on?: Record<string, unknown>; environment?: Record<string, string>; networks?: unknown };
 }>;
 
-async function targets(state: Partial<State>): Promise<Targets> {
-  const got = await exported(state, "surface.targets");
+async function targets(state: Partial<State>, meta: Record<string, unknown> = {}): Promise<Targets> {
+  const got = await evaluated(`(${cluster(state, {}, meta)}).surface.targets`);
   assert.equal(got.ok, true, got.stderr);
   return got.value;
 }
@@ -253,22 +255,27 @@ Deno.test("an effect places the airlock and its daprd, and the ticker and clock 
   assert.equal(t.ticker.compose.environment?.WAKE_URLS, "http://airlock:9997/healthz");
   assert.equal((await targets({ schedules: ["tick"] })).ticker.compose.environment?.WAKE_URLS, "http://mesh-events:3500/v1.0/healthz/outbound");
   assert.equal((await targets({ schedules: ["tick"], effects: [PROBE] })).ticker.compose.environment?.WAKE_URLS, "http://mesh-events:3500/v1.0/healthz/outbound,http://airlock:9997/healthz");
-  assert.deepEqual(Object.keys(t.airlock.compose.environment ?? {}).sort(), ["AIRLOCK_DIR", "DATABASE_URL", "MESH_URL", "ORIGIN"]);
+  assert.deepEqual(Object.keys(t.airlock.compose.environment ?? {}).sort(), ["AIRLOCK_DIR", "DATABASE_URL", "MESH_URL", "ORIGIN", "PRONTO_DEPLOYMENT"]);
   assert.deepEqual(t.airlock.dockerfile.cmd, [
     "run", "--frozen", "--unstable-worker-options", "--allow-net=database:5432,airlock-mesh:3500,0.0.0.0:9997",
     "--allow-read", "--allow-env", "--allow-sys", "main.ts",
   ]);
   assert.deepEqual(t.airlock.dockerfile.copy, [
     { srcs: ["services/airlock/effects.json"], dst: "/airlock/effects.json" },
+    { srcs: ["config.json"], dst: "/airlock/config.json" },
     { srcs: ["effects/probe.js"], dst: "/airlock/effects/probe.js" },
   ]);
-  // The daprd holds the program's bindings and mecha's bindings-only allowlist,
-  // and runs under it.
+  // The daprd holds mecha's bindings-only allowlist and runs under it, on the
+  // airlock's image, which renders the running deployment's endpoints from
+  // the configuration it was built with before daprd starts.
   assert.deepEqual(t["airlock-mesh"].dockerfile.copy?.map(({ srcs, dst, from }) => ({ srcs, dst, from: from !== undefined })), [
+    { srcs: ["/daprd"], dst: "/daprd", from: true },
     { srcs: ["/app/airlock/dapr.yaml"], dst: "/dapr/config.yaml", from: true },
-    { srcs: ["services/airlock/dapr/probe.yaml"], dst: "/dapr/airlock/probe.yaml", from: false },
+    { srcs: ["config.json"], dst: "/airlock/config.json", from: false },
   ]);
-  assert.ok((t["airlock-mesh"].dockerfile.entrypoint ?? []).join(" ").includes("--config /dapr/config.yaml"));
+  const meshStart = (t["airlock-mesh"].dockerfile.entrypoint ?? []).join(" ");
+  assert.match(meshStart, /render\.ts \/airlock\/config\.json \/dapr\/airlock\/effects compose && exec \/daprd /);
+  assert.ok(meshStart.includes("--config /dapr/config.yaml"));
   assert.equal(t["airlock-mesh"].compose.environment?.AIRLOCK_ORIGINS, "https://sink.example.test");
   const staged = (t.database.dockerfile.copy ?? []).filter((c) => c.from !== undefined);
   // The schedule table rides inside 012 (bayt.cue), ahead of a caller's steps.
@@ -361,8 +368,8 @@ Deno.test("an effect whose name is not a DNS label is refused", async () => {
 });
 
 Deno.test("a key a simulator takes has a default, since no account stands behind it", async () => {
-  const t = await targets({ effects: [{ ...PROBE, simulated: true, secrets: ["SIMULATED_KEY"] }, { ...PROBE, name: "other", secrets: ["REAL_KEY"] }] });
-  assert.equal(t.airlock.compose.environment?.SIMULATED_KEY, "${SIMULATED_KEY:-simulator}");
+  const t = await targets({ effects: [{ ...PROBE, standIn: true, secrets: ["STAND_IN_KEY"] }, { ...PROBE, name: "other", secrets: ["REAL_KEY"] }] });
+  assert.equal(t.airlock.compose.environment?.STAND_IN_KEY, "${STAND_IN_KEY:-simulator}");
   assert.equal(t.airlock.compose.environment?.REAL_KEY, "${REAL_KEY:?REAL_KEY is required: an effect declares it}");
 });
 
@@ -379,10 +386,50 @@ Deno.test("a secret reaches the airlock as a required variable, with no default,
 // A release tells a secret from the airlock's wiring by name, so one named as
 // the wiring would be written into a manifest as wiring.
 Deno.test("an effect's secret is never named as the airlock's own environment", async () => {
-  for (const secret of ["BLOB_URL", "PORT", "ORIGIN", "AIRLOCK_TARGET", "AIRLOCK_DIR", "MESH_URL", "DATABASE_URL", "PGPASSWORD", "PGOPTIONS", "AIRLOCK_APP_DIR", "BAYT_LOCAL_WORK_DIR", "SAYT_PLATFORM", "HTTPS_PROXY", "DENO_DIR", "LD_PRELOAD", "PATH"]) {
+  for (const secret of ["BLOB_URL", "PORT", "ORIGIN", "PRONTO_DEPLOYMENT", "AIRLOCK_DIR", "MESH_URL", "DATABASE_URL", "PGPASSWORD", "PGOPTIONS", "AIRLOCK_APP_DIR", "BAYT_LOCAL_WORK_DIR", "SAYT_PLATFORM", "HTTPS_PROXY", "DENO_DIR", "LD_PRELOAD", "PATH"]) {
     const got = await exported({ effects: [{ ...PROBE, secrets: [secret] }] }, "surface.targets");
     assert.equal(got.ok, false, secret);
   }
+});
+
+// A shell left naming a release's deployment sent the local stack's effects
+// to that deployment's vendors: launch on the host inherits the caller's
+// environment, and render.ts ran the deployment it named.
+Deno.test("the local stack's airlock and its daprd run the dev deployment, whatever the caller's environment names", async () => {
+  const t = await targets({ effects: [PROBE] });
+  for (const n of ["airlock", "airlock-mesh"]) assert.equal(t[n].compose.environment?.PRONTO_DEPLOYMENT, "dev", n);
+  assert.match((t["airlock-mesh"].dockerfile.entrypoint ?? []).join(" "), /render\.ts \/airlock\/config\.json \/dapr\/airlock\/effects compose && exec \/daprd /);
+  const host = await exported({ effects: [PROBE] }, `surface.targets["airlock-mesh"].entrypoint.do`);
+  assert.ok(String(host.value).includes("render.ts') 'config.json' ($dir | path join 'airlock' 'effects') compose;"), host.value);
+});
+
+// An effect's endpoint renders into a directory of its own, made afresh at
+// each start: one the deployment no longer reaches stayed behind and daprd
+// kept serving it.
+Deno.test("the daprd loads its fixed resources and the effects' endpoints from directories of their own", async () => {
+  const t = await targets({ effects: [PROBE] });
+  const start = (t["airlock-mesh"].dockerfile.entrypoint ?? []).join(" ");
+  assert.ok(start.includes("--resources-path /dapr/airlock --resources-path /dapr/airlock/effects"), start);
+  const host = String((await exported({ effects: [PROBE] }, `surface.targets["airlock-mesh"].entrypoint.do`)).value);
+  assert.ok(host.includes("--resources-path ($dir | path join 'airlock') --resources-path ($dir | path join 'airlock' 'effects')"), host);
+});
+
+// A dev section's reference to a variable compose's daprd was never handed
+// rendered its default in compose while the host honoured it.
+Deno.test("the daprd takes each variable the dev deployment's configuration names from the caller, where the stack sets none", async () => {
+  const t = await targets({ effects: [PROBE] }, { configEnv: ["ACQUIRER_ORIGIN", "TSBIFROST_URL"] });
+  const env = t["airlock-mesh"].compose.environment ?? {};
+  assert.equal(env.ACQUIRER_ORIGIN, "${ACQUIRER_ORIGIN:-}");
+  assert.equal(env.TSBIFROST_URL, undefined, "a variable the stack sets is its own");
+  assert.equal(t.airlock.compose.environment?.ACQUIRER_ORIGIN, undefined, "the airlock reads no sink");
+});
+
+// A dev start stopped for the key of an effect the dev deployment settles not
+// deployed, whose bridge has no stand-in.
+Deno.test("a key of an effect the dev deployment does not reach is not required of the local stack", async () => {
+  const t = await targets({ effects: [{ ...PROBE, secrets: ["PROBE_KEY"] }, { ...PROBE, name: "other", secrets: ["UNREACHED_KEY"], deployed: false }] });
+  assert.equal(t.airlock.compose.environment?.PROBE_KEY, "${PROBE_KEY:?PROBE_KEY is required: an effect declares it}");
+  assert.equal(t.airlock.compose.environment?.UNREACHED_KEY, undefined);
 });
 
 // `{}`: the container itself is the local stand-in, as for a runner whose
@@ -418,10 +465,7 @@ Deno.test("Activepieces is an ordinary container serving an Airlock bridge", asy
   assert.equal(t["airlock-mesh"].compose.environment.AIRLOCK_ORIGINS, "https://sink.example.test");
 });
 
-Deno.test("the local stack runs a bridge only as its simulator, and tells the airlock it stands on local", async () => {
-  const live = await runtimeWith({effects: [PROBE, CONFIRM], bridges: [MAIL]}, `{smtp: ${activepiecesTarget()}}`);
-  assert.equal(live.ok, true, live.stderr);
-  assert.equal(live.value.airlock.compose.environment.AIRLOCK_TARGET, "local");
+Deno.test("the local stack runs a bridge only as its simulator", async () => {
   // A simulator replaces the fields it names and keeps the rest of the
   // container: its name, port, environment and bridge networks.
   const stub = await runtimeWith(
@@ -439,10 +483,6 @@ Deno.test("the local stack runs a bridge only as its simulator, and tells the ai
   assert.equal(bare.value.smtp, undefined);
   assert.equal(bare.value["airlock-mesh"].compose.environment.AIRLOCK_BRIDGES, "");
   assert.deepEqual(bare.value["airlock-mesh"].compose.depends_on, {});
-  assert.equal(bare.value.airlock.compose.environment.AIRLOCK_TARGET, "local");
-  const none = await runtimeWith({effects: [PROBE]}, "{}");
-  assert.equal(none.ok, true, none.stderr);
-  assert.equal(none.value.airlock.compose.environment.AIRLOCK_TARGET, undefined);
 });
 
 Deno.test("Activepieces container requires valid secret names", async () => {
@@ -777,15 +817,15 @@ Deno.test("the blob store runs rclone's own image", async () => {
   assert.match(got.value.entrypoint.join(" "), /mkdir -p .*RCLONE_LOCAL_BUCKET.* && exec rclone serve s3/);
 });
 
-Deno.test("a cluster requires the core published images; Activepieces and pglite-workerd stay outside #Cluster.meta.images", async () => {
+Deno.test("a cluster requires the core published images; Activepieces, pglite-workerd, and duckdb-workerd stay outside #Cluster.meta.images", async () => {
   const out = await new Deno.Command("cue", {
     args: ["export", ".:cluster", "-e", "{images: [for k, _ in #Cluster.meta.images {k}], published: #Images}"],
     cwd: MECHA, stdout: "piped", stderr: "piped",
   }).output();
   assert.equal(out.success, true, new TextDecoder().decode(out.stderr));
   const { images, published } = JSON.parse(new TextDecoder().decode(out.stdout));
-  assert.deepEqual([...images].sort(), published.filter((s: string) => s !== "activepieces" && s !== "pglite-workerd").sort());
-  assert.deepEqual([...published].sort(), ["activepieces", "airlock", "auth", "clock", "compute", "conduit", "database", "extensions", "mesh", "pglite-workerd", "ticker"]);
+  assert.deepEqual([...images].sort(), published.filter((s: string) => s !== "activepieces" && s !== "pglite-workerd" && s !== "duckdb-workerd").sort());
+  assert.deepEqual([...published].sort(), ["activepieces", "airlock", "auth", "clock", "compute", "conduit", "database", "duckdb-workerd", "extensions", "mesh", "pglite-workerd", "ticker"]);
 });
 
 Deno.test("#PgliteWorkerd is a valid pinned release image", async () => {
@@ -797,26 +837,54 @@ Deno.test("#PgliteWorkerd is a valid pinned release image", async () => {
   assert.match(new TextDecoder().decode(out.stdout).trim(), /^bonitao\/mecha-pglite-workerd:[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?@sha256:[0-9a-f]{64}$/);
 });
 
+Deno.test("#DuckdbWorkerd is a valid pinned release image", async () => {
+  const out = await new Deno.Command("cue", {
+    args: ["export", ".:cluster", "-e", "#DuckdbWorkerd", "--out", "text"],
+    cwd: MECHA, stdout: "piped", stderr: "piped",
+  }).output();
+  assert.equal(out.success, true, new TextDecoder().decode(out.stderr));
+  assert.match(new TextDecoder().decode(out.stdout).trim(), /^bonitao\/mecha-duckdb-workerd:[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?@sha256:[0-9a-f]{64}$/);
+});
+
 // A provider's settings are the deployment's, over defaults the program may
-// give: a compose run inside a container that is handed no environment still
-// starts, with no provider on, and one turned on whose client nobody gives
-// fails at the auth service's start.
+// give; one turned on whose client nobody gives fails at the auth service's
+// start (services/auth/oidc.ts).
 Deno.test("a sign-in provider turns auth on and reaches it as one the deployment turns on, and an unknown one is refused", async () => {
   const on = await exported({}, "surface.targets.auth.compose.environment", { signIn: { google: {} } });
   assert.equal(on.ok, true, on.stderr);
-  // Off until the deployment turns it on, as a release does; then the
-  // service refuses to start without its client (services/auth/oidc.ts).
-  assert.equal(on.value.OIDC_PROVIDERS, "${OIDC_PROVIDERS:-}");
   assert.equal(on.value.OIDC_GOOGLE_CLIENT_ID, "${OIDC_GOOGLE_CLIENT_ID:-}");
   // The rest are the deployment's to set or leave, an issuer in Google's place among them.
   assert.equal(on.value.OIDC_GOOGLE_ISSUER, "${OIDC_GOOGLE_ISSUER:-}");
   assert.equal(on.value.OIDC_GOOGLE_AUTHORIZE_PARAMS, "${OIDC_GOOGLE_AUTHORIZE_PARAMS:-}");
   const off = await exported({}, "surface.targets.auth.compose.environment", { auth: true });
   assert.equal(off.ok, true, off.stderr);
-  assert.equal(off.value.OIDC_PROVIDERS, "${OIDC_PROVIDERS:-}");
   assert.equal("OIDC_GOOGLE_CLIENT_ID" in off.value, false);
   assert.equal((await exported({}, "capabilities", { signIn: { google: {} }, auth: false })).ok, false);
   assert.equal((await exported({}, "capabilities", { signIn: { myspace: {} } })).ok, false);
+});
+
+// A cluster outside pronto turned its providers on from OIDC_PROVIDERS, a
+// second source beside config.json: every auth service reads its
+// deployment's section, mecha's own config.json where its consumer gives none.
+Deno.test("auth reads its deployment's section of config.json: the consumer's, else mecha's own of its sign-in", async () => {
+  for (const env of [
+    await exported({}, "surface.targets.auth.compose.environment", { signIn: { google: {} } }),
+    await exported({}, "surface.targets.auth.compose.environment", { signIn: { google: {} } }, { config: "config.json" }),
+  ]) {
+    assert.equal(env.ok, true, env.stderr);
+    assert.deepEqual([env.value.PRONTO_CONFIG, env.value.PRONTO_DEPLOYMENT, "OIDC_PROVIDERS" in env.value], ["/auth/config.json", "dev", false]);
+  }
+  const own = await exported({}, "surface.targets.auth", { signIn: { google: {}, bluesky: {} } });
+  assert.equal(own.ok, true, own.stderr);
+  const body = '{"deployments":{"dev":{"identity":{"providers":["google","bluesky"]}}}}';
+  assert.equal(own.value.dockerfile.epilogue[0], `COPY <<'CONFIG' /auth/config.json\n${body}\nCONFIG`);
+  assert.equal(own.value.srcs, undefined);
+  assert.match(own.value.entrypoint.do, new RegExp(`'${body.replace(/[[\]{}]/g, "\\$&")}' \\| save -f \\$config; with-env \\{PRONTO_CONFIG: \\$config\\}`));
+  const given = await exported({}, "surface.targets.auth", { auth: true }, { config: "config.json" });
+  assert.equal(given.ok, true, given.stderr);
+  assert.deepEqual(given.value.dockerfile.copy, [{ srcs: ["config.json"], dst: "/auth/config.json" }]);
+  assert.deepEqual(given.value.srcs.globs, ["config.json"]);
+  assert.match(given.value.entrypoint.do, /let config = \('config\.json' \| path expand\); with-env \{PRONTO_CONFIG: \$config\}/);
 });
 
 Deno.test("a provider's program defaults stand until the deployment sets its own, and a secret is never one", async () => {
@@ -971,4 +1039,238 @@ Deno.test("bus budgets cap PostgreSQL slots, configure Redis noeviction, and rec
   assert.match(t.conduit.dockerfile.cmd.join(" "), /slot_reset/);
   assert.match(t.conduit.dockerfile.cmd.join(" "), /slot_reset_pending/);
   assert.match(t.conduit.dockerfile.cmd.join(" "), /COMMENT ON PUBLICATION/);
+});
+
+async function stubNuBin(bin: string, name: string, script: string) {
+  if (Deno.build.os === "windows") {
+    await Deno.writeTextFile(`${bin}/${name}.nu`, script);
+    await Deno.writeTextFile(`${bin}/${name}.cmd`, `@nu "%~dp0${name}.nu" %*\r\n`);
+  } else {
+    const file = `${bin}/${name}`;
+    await Deno.writeTextFile(file, `#!/usr/bin/env nu\n${script}\n`);
+    await Deno.chmod(file, 0o755);
+  }
+}
+
+const withPath = (bin: string, extra: Record<string, string> = {}): Record<string, string> => ({
+  ...Deno.env.toObject(),
+  PATH: `${bin}${Deno.build.os === "windows" ? ";" : ":"}${Deno.env.get("PATH") ?? ""}`,
+  ...extra,
+});
+
+// caddy adapt outputs compact JSON where a root path may hold a comma or wax
+// metacharacters, and a global file_system storage block also carries a root.
+Deno.test("caddy host entrypoint writes etags under comma and bracketed HTTP roots alone", async () => {
+  const got = await exported({}, "surface.targets.caddy.entrypoint.do");
+  assert.equal(got.ok, true, got.stderr);
+  const work = await Deno.makeTempDir({ prefix: "mecha-caddy-nu-" });
+  const bin = `${work}/bin`;
+  const site = `${work}/site,with[1](a)`;
+  const storage = `${work}/storage[0]`;
+  await Deno.mkdir(`${site}/sub[2]`, { recursive: true });
+  await Deno.mkdir(storage, { recursive: true });
+  await Deno.mkdir(bin);
+  await Deno.writeTextFile(`${site}/sub[2]/asset.txt`, "content");
+  await Deno.writeTextFile(`${storage}/cert.pem`, "secret");
+  await Deno.writeTextFile(`${work}/Caddyfile`, ":8080\n");
+  await stubNuBin(
+    bin,
+    "caddy",
+    `def --wrapped main [...args: string] { if ($args.0? == "adapt") { print ({storage: {module: "file_system", root: $env.TEST_STORAGE_ROOT}, apps: {http: {servers: {srv0: {routes: [{handle: [{handler: "vars", root: $env.TEST_SITE_ROOT}]}]}}}}} | to json -r) } }`,
+  );
+  try {
+    const out = await new Deno.Command("nu", {
+      args: ["-c", got.value],
+      cwd: MECHA,
+      env: withPath(bin, {
+        ORIGIN: "http://localhost:8080",
+        BAYT_LOCAL_WORK_DIR: work,
+        CADDY_CONFIG_FILE: `${work}/Caddyfile`,
+        TEST_SITE_ROOT: site,
+        TEST_STORAGE_ROOT: storage,
+      }),
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assert.equal(out.success, true, new TextDecoder().decode(out.stderr));
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("content"));
+    const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+    assert.equal(await Deno.readTextFile(`${site}/sub[2]/asset.txt.etag`), `"${hex}"`);
+    await assert.rejects(() => Deno.stat(`${storage}/cert.pem.etag`), Deno.errors.NotFound);
+  } finally {
+    await Deno.remove(work, { recursive: true });
+  }
+});
+
+// ls over *.yaml failed with no_matches_found on an empty subscriptions
+// directory and misparsed wax metacharacters in the directory path.
+Deno.test("mesh-events host entrypoint accepts empty and bracketed subscription directories", async () => {
+  const got = await exported({}, "surface.targets[\"mesh-events\"].entrypoint.do", { capture: true });
+  assert.equal(got.ok, true, got.stderr);
+  const work = await Deno.makeTempDir({ prefix: "mecha-mesh-nu-" });
+  const bin = `${work}/bin`;
+  const empty = `${work}/empty[1]`;
+  const subs = `${work}/subs[1](a)`;
+  await Deno.mkdir(bin);
+  await Deno.mkdir(empty);
+  await Deno.mkdir(subs);
+  await Deno.writeTextFile(`${subs}/orders.yaml`, "kind: Subscription\n");
+  await Deno.writeTextFile(`${subs}/ignore.txt`, "ignored\n");
+  await stubNuBin(
+    bin,
+    "daprd",
+    `def --wrapped main [...args: string] { let idx = ($args | enumerate | where item == "--resources-path" | get 0.index); let dir = ($args | get ($idx + 1)); do { cd $dir; glob "*" --no-dir } | each { path basename } | sort | to json -r | print }`,
+  );
+  const run = async (subscriptions: string) => {
+    const out = await new Deno.Command("nu", {
+      args: ["-c", got.value],
+      cwd: MECHA,
+      env: withPath(bin, {
+        BAYT_LOCAL_WORK_DIR: work,
+        MESH_SUBSCRIPTIONS_DIR: subscriptions,
+        CADDY_PORT: "8080",
+        DAPR_HTTP_PORT: "3500",
+        DAPR_INTERNAL_GRPC_PORT: "50002",
+      }),
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assert.equal(out.success, true, new TextDecoder().decode(out.stderr));
+    return JSON.parse(new TextDecoder().decode(out.stdout).trim()) as string[];
+  };
+  try {
+    assert.deepEqual(await run(empty), ["redis-streams.yaml", "resiliency.yaml"]);
+    assert.deepEqual(await run(subs), ["orders.yaml", "redis-streams.yaml", "resiliency.yaml"]);
+    const missing = await new Deno.Command("nu", {
+      args: ["-c", got.value],
+      cwd: MECHA,
+      env: withPath(bin, {
+        BAYT_LOCAL_WORK_DIR: work,
+        MESH_SUBSCRIPTIONS_DIR: `${work}/does-not-exist`,
+        CADDY_PORT: "8080",
+        DAPR_HTTP_PORT: "3500",
+        DAPR_INTERNAL_GRPC_PORT: "50002",
+      }),
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assert.equal(missing.success, false, "configured missing MESH_SUBSCRIPTIONS_DIR must fail loudly");
+  } finally {
+    await Deno.remove(work, { recursive: true });
+  }
+});
+
+async function stubShBin(bin: string, name: string, shScript: string) {
+  const file = `${bin}/${name}`;
+  await Deno.writeTextFile(file, `#!/bin/sh\n${shScript}\n`);
+  await Deno.chmod(file, 0o755);
+}
+
+// Unescaped glob over path join treated [1] and (a) in BAYT_LOCAL_WORK_DIR or a
+// checkout path as wax patterns and silently skipped migrations and initdb SQL.
+Deno.test({ name: "migrate.nu and database entrypoint.nu run files inside bracketed directories", ignore: Deno.build.os === "windows", async fn() {
+  const work = await Deno.makeTempDir({ prefix: "mecha-nu-paths-" });
+  const bin = `${work}/bin`;
+  const migDir = `${work}/pgroll[1](a)`;
+  const initDir = `${work}/initdb[1](a)`;
+  await Deno.mkdir(bin);
+  await Deno.mkdir(migDir);
+  await Deno.mkdir(initDir);
+  await Deno.writeTextFile(`${migDir}/01_first.json`, "{}");
+  await Deno.writeTextFile(`${migDir}/roles.sql`, "SELECT 1;");
+  await Deno.writeTextFile(`${migDir}/reconcile.sql`, "SELECT 1;");
+  await Deno.writeTextFile(`${initDir}/001_init.sql`, "SELECT 1;");
+  await Deno.writeTextFile(`${initDir}/899_role_passwords.sh`, "");
+  await stubShBin(bin, "pgroll", `[ "$1" = start ] && basename "$2" >> "$TEST_APPLIED"\nexit 0`);
+  await stubShBin(
+    bin,
+    "psql",
+    [
+      `printf '%s\\n' "$*" >> "$TEST_PSQL_LOG"`,
+      `for a in "$@"; do case "$a" in --file=*|-f|-c) exit 0 ;; esac; done`,
+      `sql=$(cat)`,
+      `case "$sql" in`,
+      `  *"to_regclass('pgroll.migrations')"*) echo t ;;`,
+      `  *"migration_type = 'baseline'"*) echo 1 ;;`,
+      `  *"SELECT count(*) FROM pgroll.migrations"*) [ -f "$TEST_APPLIED" ] && echo 1 || echo 0 ;;`,
+      `esac`,
+    ].join("\n"),
+  );
+  await stubShBin(bin, "pg_ctl", `[ "$1" = initdb ] && mkdir -p "$3"\nexit 0`);
+  await stubShBin(bin, "postgres", `exit 0`);
+  try {
+    const mig = await new Deno.Command("nu", {
+      args: [`${MECHA}services/migrate/migrate.nu`, migDir, "00_initdb"],
+      cwd: MECHA,
+      env: withPath(bin, {
+        DATABASE_URL: "postgres://localhost/test",
+        TEST_APPLIED: `${work}/applied.log`,
+        TEST_PSQL_LOG: `${work}/migrate-psql.log`,
+      }),
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assert.equal(mig.success, true, new TextDecoder().decode(mig.stderr));
+    assert.equal((await Deno.readTextFile(`${work}/applied.log`)).trim(), "01_first.json");
+    const migPsql = await Deno.readTextFile(`${work}/migrate-psql.log`);
+    assert.match(migPsql, /roles\.sql/);
+    assert.match(migPsql, /reconcile\.sql/);
+
+    const db = await new Deno.Command("nu", {
+      args: [`${MECHA}services/database/entrypoint.nu`, initDir, "postgres"],
+      cwd: MECHA,
+      env: withPath(bin, {
+        BAYT_LOCAL_WORK_DIR: work,
+        ELECTRIC_PASSWORD: "elec",
+        AUTHENTICATOR_PASSWORD: "auth",
+        TEST_APPLIED: `${work}/applied.log`,
+        TEST_PSQL_LOG: `${work}/db-psql.log`,
+      }),
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assert.equal(db.success, true, new TextDecoder().decode(db.stderr));
+    const dbPsql = await Deno.readTextFile(`${work}/db-psql.log`);
+    assert.match(dbPsql, /001_init\.sql/);
+    assert.match(dbPsql, /--set=electric=elec/);
+  } finally {
+    await Deno.remove(work, { recursive: true });
+  }
+}});
+
+// Docker Compose v2/v5 emits PascalCase State in JSON, and Nushell's 1..0
+// evaluates to [1, 0] rather than an empty range.
+Deno.test("benchmark.nu reads PascalCase compose State and refuses non-positive iterations", async () => {
+  const work = await Deno.makeTempDir({ prefix: "mecha-bench-nu-" });
+  const bin = `${work}/bin`;
+  await Deno.mkdir(bin);
+  await stubNuBin(
+    bin,
+    "docker",
+    `def --wrapped main [...args: string] { if ("ps" in $args) { print ([{"State": "running"} {"State": "exited"}] | each { to json -r } | str join (char nl)) } }`,
+  );
+  try {
+    for (const args of [["--iterations", "0"], ["crud", "--iterations", "0"], ["cdc", "--iterations", "-1"]]) {
+      const bad = await new Deno.Command("nu", {
+        args: [`${MECHA}scripts/benchmark.nu`, ...args],
+        cwd: MECHA,
+        env: withPath(bin),
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      assert.equal(bad.success, false, args.join(" "));
+      assert.match(new TextDecoder().decode(bad.stderr), /--iterations must be >= 1/);
+    }
+    const startup = await new Deno.Command("nu", {
+      args: [`${MECHA}scripts/benchmark.nu`, "startup"],
+      cwd: MECHA,
+      env: withPath(bin),
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assert.equal(startup.success, true, new TextDecoder().decode(startup.stderr));
+    assert.match(new TextDecoder().decode(startup.stdout), /services:\s+1\b/);
+  } finally {
+    await Deno.remove(work, { recursive: true });
+  }
 });

@@ -6,7 +6,7 @@ services:
         libraries_mecha-auth-image: service:libraries_mecha-auth-image
         libraries_mecha-database: service:libraries_mecha-database
         libraries_mecha-migrate: service:libraries_mecha-migrate
-      context: ..
+      context: ".."
       dockerfile: .bayt/Dockerfile.auth
       target: auth
       tags:
@@ -23,6 +23,7 @@ services:
         condition: service_completed_successfully
     environment:
       PORT: "9999"
+      PRONTO_CONFIG: /auth/config.json
       DATABASE_URL: >-
         postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@database:5432/${POSTGRES_DB:-mecha}
       AUTH_STATEMENT_TIMEOUT_MS: "5000"
@@ -31,7 +32,7 @@ services:
       WEBAUTHN_ORIGIN: ${WEBAUTHN_ORIGIN:-https://localhost:*}
       ANDROID_APK_KEY_HASHES: ${ANDROID_APK_KEY_HASHES:-}
       NATIVE_SCHEMES: ${NATIVE_SCHEMES:-}
-      OIDC_PROVIDERS: ${OIDC_PROVIDERS:-}
+      PRONTO_DEPLOYMENT: dev
     image: bayt-libraries_mecha-auth:${BAYT_IMAGE_TAG:-${COMPOSE_PROJECT_NAME}}
     networks:
       default:
@@ -43,7 +44,7 @@ services:
         libraries_mecha-auth-image_bayt: service:libraries_mecha-auth-image_bayt
         libraries_mecha-database_bayt: service:libraries_mecha-database_bayt
         libraries_mecha-migrate_bayt: service:libraries_mecha-migrate_bayt
-      context: ..
+      context: ".."
       dockerfile: .bayt/Dockerfile.auth
       target: auth_bayt
       args:
@@ -55,7 +56,7 @@ services:
     build:
       additional_contexts:
         libraries_mecha-auth-image_srcs: service:libraries_mecha-auth-image_srcs
-      context: ..
+      context: ".."
       dockerfile: .bayt/Dockerfile.auth
       target: auth_srcs
       args:

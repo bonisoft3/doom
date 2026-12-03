@@ -35,6 +35,7 @@ type Calculated = {
   capture: Capture;
   outputs: Record<string, Relations>;
   persisted?: boolean;
+  published?: boolean;
 };
 type StepsCalculated = {
   capture: Capture;
@@ -89,7 +90,7 @@ export class NativeRuntime {
     private readonly program: IncrementalProgram,
     private readonly version: string,
     uri: string,
-    claims: Parameters<typeof publish>[3],
+    private readonly claims: Parameters<typeof publish>[3],
     private readonly steps?: NativeSteps,
   ) {
     this.names = Object.keys(program.outputs);
@@ -117,7 +118,9 @@ export class NativeRuntime {
           ALTER TABLE compute.stream_partition ADD COLUMN IF NOT EXISTS dirty boolean NOT NULL DEFAULT true;
           CREATE INDEX IF NOT EXISTS stream_partition_dirty ON compute.stream_partition(name,key) WHERE dirty;
           ALTER TABLE compute.stream_state ADD COLUMN IF NOT EXISTS version text NOT NULL DEFAULT '';
-          ALTER TABLE compute.stream_state ADD COLUMN IF NOT EXISTS last_capture_id text NOT NULL DEFAULT ''`,
+          ALTER TABLE compute.stream_state ADD COLUMN IF NOT EXISTS last_capture_id text NOT NULL DEFAULT '';
+          ALTER TABLE compute.stream_partition ADD COLUMN IF NOT EXISTS published_capture text;
+          CREATE TABLE IF NOT EXISTS compute.stream_released(name text NOT NULL,sink text NOT NULL,id text NOT NULL,PRIMARY KEY(name,sink,id))`,
         );
         await client.query(
           "INSERT INTO compute.stream_state(name) VALUES($1) ON CONFLICT DO NOTHING",
@@ -132,6 +135,10 @@ export class NativeRuntime {
             "UPDATE compute.stream_partition SET dirty=true WHERE name=$1",
             [computation.name],
           );
+          await client.query(
+            "DELETE FROM compute.stream_released WHERE name=$1",
+            [computation.name],
+          );
         }
         await client.query(
           `CREATE OR REPLACE FUNCTION compute.repair_sink() RETURNS trigger
@@ -139,8 +146,10 @@ export class NativeRuntime {
           DECLARE affected boolean := false;
           BEGIN
             IF TG_OP='UPDATE' THEN
-              IF OLD.id IS DISTINCT FROM NEW.id AND EXISTS(SELECT FROM compute.stream_owner
-                WHERE name=TG_ARGV[0] AND sink=TG_TABLE_NAME AND id=OLD.id::text) THEN
+              IF OLD.id IS DISTINCT FROM NEW.id AND (EXISTS(SELECT FROM compute.stream_owner
+                WHERE name=TG_ARGV[0] AND sink=TG_TABLE_NAME AND id=OLD.id::text)
+                OR EXISTS(SELECT FROM compute.stream_released
+                WHERE name=TG_ARGV[0] AND sink=TG_TABLE_NAME AND id=OLD.id::text)) THEN
                 RAISE EXCEPTION 'derived sink identities are immutable';
               END IF;
             END IF;
@@ -246,7 +255,21 @@ export class NativeRuntime {
         for (const row of obsolete) keys.add(row.key);
         if (!state.initialized && keys.size === 0) keys.add("");
         const id = crypto.randomUUID();
-        const sortedKeys = [...keys].sort();
+        // A reader's own edit changes several of a partition's relations; a
+        // global dependency (ratings) usually reaches the rest through one.
+        // Published first, the edited partition stops waiting on the others.
+        const touched = new Map<string, Set<string>>();
+        for (const [name, rows] of Object.entries(delta)) {
+          for (const { row } of rows) {
+            const key = row.__partition as string;
+            if (!touched.has(key)) touched.set(key, new Set());
+            touched.get(key)!.add(name);
+          }
+        }
+        const sortedKeys = [...keys].sort((a, b) =>
+          (touched.get(b)?.size ?? 0) - (touched.get(a)?.size ?? 0) ||
+          (a < b ? -1 : a > b ? 1 : 0)
+        );
         if (this.steps && sortedKeys.some((key) => key !== "")) {
           throw new Error(
             "bounded step computations require global partitioning",
@@ -384,7 +407,15 @@ export class NativeRuntime {
           }),
         );
       },
-      calculate: async (value) => {
+      published: async (value) => {
+        const capture = value as Capture;
+        const { rows: [row] } = await this.db.query<{ published: boolean }>(
+          "SELECT EXISTS(SELECT FROM compute.stream_partition WHERE name=$1 AND published_capture=$2) AS published",
+          [computation.name, capture.id],
+        );
+        return row.published;
+      },
+      calculate: async (value, progress) => {
         const capture = value as Capture;
         if (this.steps) {
           if (capture.keys.length === 0) {
@@ -408,17 +439,7 @@ export class NativeRuntime {
           }
         }
         const cached = this.pendingInputs.get(capture.id);
-        const persistOutputs = capture.keys.length > CALCULATE_MANY_BATCH;
-        const outputs: Record<string, Relations> = {};
-        for (
-          let offset = 0;
-          offset < capture.keys.length;
-          offset += CALCULATE_MANY_BATCH
-        ) {
-          const slice = capture.keys.slice(
-            offset,
-            offset + CALCULATE_MANY_BATCH,
-          );
+        const calculateSlice = async (slice: string[]) => {
           const sliceMap = new Map<string, Relations>();
           const missing: string[] = [];
           for (const key of slice) {
@@ -468,6 +489,58 @@ export class NativeRuntime {
               batchOut[key] = await computation.calculate(inputs) as Relations;
             }
           }
+          return batchOut;
+        };
+        // Slices commit apart, so a sink row could reference a row a later
+        // slice produces, or a released row could still hold a unique value a
+        // later slice needs. Sinks that reference each other or carry a unique
+        // key besides id publish the capture as one batch.
+        const { rows: [linked] } = await this.db.query<{ linked: boolean }>(
+          `SELECT EXISTS(SELECT FROM pg_constraint WHERE contype='f'
+              AND conrelid=ANY($1::regclass[]) AND confrelid=ANY($1::regclass[]))
+            OR EXISTS(SELECT FROM pg_index WHERE indrelid=ANY($1::regclass[])
+              AND indisunique AND NOT indisprimary)
+            OR EXISTS(SELECT FROM pg_constraint WHERE contype='x' AND conrelid=ANY($1::regclass[]))
+            AS linked`,
+          [computation.to.map((sink) => `public.${sqlIdentifier(sink)}`)],
+        );
+        if (
+          progress && !linked.linked && !capture.initial &&
+          capture.keys.length > 0
+        ) {
+          const { rows: done } = await this.db.query<{ key: string }>(
+            "SELECT key FROM compute.stream_partition WHERE name=$1 AND published_capture=$2",
+            [computation.name, capture.id],
+          );
+          const published = new Set(done.map((r) => r.key));
+          const remaining = capture.keys.filter((key) => !published.has(key));
+          // Slices double from one partition, so the first published waits on
+          // nothing else while later small partitions still share a call.
+          for (
+            let offset = 0, size = 1;
+            offset < remaining.length;
+            offset += size, size = Math.min(size * 2, CALCULATE_MANY_BATCH)
+          ) {
+            const slice = remaining.slice(offset, offset + size);
+            const batchOut = await calculateSlice(slice);
+            await progress.publish((client) =>
+              this.publishPartitions(client, capture.id, slice, batchOut)
+            );
+          }
+          return { capture, outputs: {}, published: true } satisfies Calculated;
+        }
+        const persistOutputs = capture.keys.length > CALCULATE_MANY_BATCH;
+        const outputs: Record<string, Relations> = {};
+        for (
+          let offset = 0;
+          offset < capture.keys.length;
+          offset += CALCULATE_MANY_BATCH
+        ) {
+          const slice = capture.keys.slice(
+            offset,
+            offset + CALCULATE_MANY_BATCH,
+          );
+          const batchOut = await calculateSlice(slice);
           if (persistOutputs) {
             for (
               let i = 0;
@@ -568,8 +641,56 @@ export class NativeRuntime {
         }
         : {}),
       publish: async (client, value) => {
-        const { capture, outputs, persisted } = value as Calculated;
+        const { capture, outputs, persisted, published } = value as Calculated;
         if (capture.keys.length === 0) {
+          this.pendingInputs.delete(capture.id);
+          return;
+        }
+        if (published) {
+          const { rows: [unpublished] } = await client.query(
+            "SELECT count(*)::int AS n FROM compute.stream_partition WHERE name=$1 AND key=ANY($2::text[]) AND published_capture IS DISTINCT FROM $3",
+            [computation.name, capture.keys, capture.id],
+          );
+          if (unpublished.n !== 0) {
+            throw new Error(
+              `${unpublished.n} partitions of ${capture.id} were not published`,
+            );
+          }
+          const { rows: released } = await client.query<
+            { sink: string; id: string }
+          >(
+            `DELETE FROM compute.stream_released r WHERE r.name=$1 RETURNING r.sink,r.id`,
+            [computation.name],
+          );
+          const { rows: claimed } = await client.query<
+            { sink: string; id: string }
+          >(
+            `SELECT sink,id FROM compute.stream_owner
+            WHERE name=$1 AND (sink,id) IN (SELECT * FROM unnest($2::text[],$3::text[]))`,
+            [
+              computation.name,
+              released.map((r) => r.sink),
+              released.map((r) => r.id),
+            ],
+          );
+          const kept = new Set(claimed.map((r) => `${r.sink}\0${r.id}`));
+          await publishDelta(
+            client,
+            computation,
+            Object.fromEntries(
+              computation.to.map((sink) => [sink, {
+                upserts: [],
+                deletes: released.filter((r) =>
+                  r.sink === sink && !kept.has(`${r.sink}\0${r.id}`)
+                ).map((r) => r.id),
+              }]),
+            ),
+            claims,
+          );
+          await client.query(
+            "UPDATE compute.stream_state SET initialized=true WHERE name=$1",
+            [computation.name],
+          );
           this.pendingInputs.delete(capture.id);
           return;
         }
@@ -853,6 +974,106 @@ export class NativeRuntime {
   private emptySinks(): Relations {
     return Object.fromEntries(this.computation.to.map((name) => [name, []]));
   }
+  // One slice's partitions with all their sinks, so a reader never sees a
+  // partition half published. A row may move from a partition of this capture
+  // still unpublished; any other prior owner is an overlap. A row the slice
+  // no longer produces may move to a later slice, so it is only released here
+  // and deleted at the capture's last commit if nothing claimed it.
+  private async publishPartitions(
+    client: pg.PoolClient,
+    captureId: string,
+    keys: string[],
+    outputs: Record<string, Relations>,
+  ) {
+    const { computation, claims } = this;
+    const { rows: removed } = await client.query<{ sink: string; id: string }>(
+      "DELETE FROM compute.stream_owner WHERE name=$1 AND partition=ANY($2::text[]) RETURNING sink,id",
+      [computation.name, keys],
+    );
+    const delta: Delta = {};
+    for (const sink of computation.to) {
+      const upserts: Row[] = [];
+      const ownerRecs: string[] = [];
+      const ownerParts: string[] = [];
+      for (const key of keys) {
+        const rows = outputs[key]?.[sink];
+        if (!Array.isArray(rows)) {
+          throw new Error(`missing partition sink ${sink}`);
+        }
+        for (const row of rows) {
+          upserts.push(row);
+          ownerRecs.push(JSON.stringify({ id: row.id }));
+          ownerParts.push(key);
+        }
+      }
+      const owned = new Set<string>();
+      for (
+        let offset = 0;
+        offset < ownerRecs.length;
+        offset += OWNER_INSERT_BATCH
+      ) {
+        let rows: { id: string }[];
+        try {
+          ({ rows } = await client.query<{ id: string }>(
+            `INSERT INTO compute.stream_owner AS o(name,sink,id,partition)
+          SELECT $1,$2,(jsonb_populate_record(NULL::public.${
+              sqlIdentifier(sink)
+            },u.rec::jsonb)).id::text,u.part
+          FROM unnest($3::text[],$4::text[]) AS u(rec,part)
+          ON CONFLICT(name,sink,id) DO UPDATE SET partition=EXCLUDED.partition
+          WHERE NOT o.partition=ANY($6::text[]) AND EXISTS(
+            SELECT FROM compute.stream_partition p WHERE p.name=o.name AND p.key=o.partition
+              AND p.capture_id=$5 AND p.published_capture IS DISTINCT FROM $5)
+          RETURNING id`,
+            [
+              computation.name,
+              sink,
+              ownerRecs.slice(offset, offset + OWNER_INSERT_BATCH),
+              ownerParts.slice(offset, offset + OWNER_INSERT_BATCH),
+              captureId,
+              keys,
+            ],
+          ));
+        } catch (error) {
+          if (error instanceof pg.DatabaseError && error.code === "21000") {
+            throw new Error(`overlapping partition ownership: ${sink}`);
+          }
+          throw error;
+        }
+        for (const row of rows) {
+          if (owned.has(row.id)) {
+            throw new Error(`overlapping partition ownership: ${sink}`);
+          }
+          owned.add(row.id);
+        }
+      }
+      if (owned.size !== upserts.length) {
+        throw new Error(`overlapping partition ownership: ${sink}`);
+      }
+      const released = removed.filter((r) =>
+        r.sink === sink && !owned.has(r.id)
+      ).map((r) => r.id);
+      if (computation.sinkWrites?.[sink] !== "upsert" && released.length > 0) {
+        await client.query(
+          `INSERT INTO compute.stream_released(name,sink,id) SELECT $1,$2,unnest($3::text[])
+          ON CONFLICT DO NOTHING`,
+          [computation.name, sink, released],
+        );
+      }
+      delta[sink] = { upserts, deletes: [] };
+    }
+    await publishDelta(
+      client,
+      { ...computation, onComplete: undefined },
+      delta,
+      claims,
+    );
+    await client.query(
+      "UPDATE compute.stream_partition SET dirty=false,published_capture=$3 WHERE name=$1 AND key=ANY($2::text[])",
+      [computation.name, keys, captureId],
+    );
+  }
+
   private async loadPartitions(
     db: { query: pg.Pool["query"] },
     keys?: string[],
@@ -977,15 +1198,26 @@ export class NativeRuntime {
       : "";
     const attachment = state?.version === this.version
       ? await this.engine.tryAttach(this.db, lastCaptureId)
-      : { attached: false as const, reason: state ? "computation_version_changed" : "stream_state_missing" };
-    console.log(JSON.stringify({ event: "native_attachment", computation: this.computation.name, ...attachment }));
+      : {
+        attached: false as const,
+        reason: state ? "computation_version_changed" : "stream_state_missing",
+      };
+    console.log(
+      JSON.stringify({
+        event: "native_attachment",
+        computation: this.computation.name,
+        ...attachment,
+      }),
+    );
     if (attachment.attached) {
       this.initialization = { mode: "attached" };
       this.ready.resolve();
       return;
     }
     if (attachment.reason === "ddl_in_progress") {
-      throw new Error(`native pipeline ${this.computation.name} has unfinished DDL; refusing to discard reconstruction in progress`);
+      throw new Error(
+        `native pipeline ${this.computation.name} has unfinished DDL; refusing to discard reconstruction in progress`,
+      );
     }
     const rows = await this.loadPartitions(this.db, undefined, this.version);
     const baseline = Object.fromEntries(
@@ -1000,11 +1232,23 @@ export class NativeRuntime {
       rows.map((r) => r.capture_id),
       lastCaptureId,
     );
-    this.initialization = { mode: "rebuilt", reason: attachment.reason, ...("object" in attachment ? { object: attachment.object } : {}) };
-    console.log(JSON.stringify({ event: "native_initialized", computation: this.computation.name, ...this.initialization }));
+    this.initialization = {
+      mode: "rebuilt",
+      reason: attachment.reason,
+      ...("object" in attachment ? { object: attachment.object } : {}),
+    };
+    console.log(
+      JSON.stringify({
+        event: "native_initialized",
+        computation: this.computation.name,
+        ...this.initialization,
+      }),
+    );
     this.ready.resolve();
   }
-  async close() { await this.engine.close(); }
+  async close() {
+    await this.engine.close();
+  }
   async check() {
     if (this.failure) throw this.failure.error;
     await this.engine.check();

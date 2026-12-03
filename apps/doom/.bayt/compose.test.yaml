@@ -4,7 +4,7 @@ services:
     build:
       additional_contexts:
         doom-build: service:doom-build
-      context: ..
+      context: ".."
       dockerfile: .bayt/Dockerfile.test
       target: test
       tags:
@@ -22,7 +22,7 @@ services:
         doom-build_bayt: service:doom-build_bayt
         doom-generate_bayt: service:doom-generate_bayt
         doom-setup_bayt: service:doom-setup_bayt
-      context: ..
+      context: ".."
       dockerfile: .bayt/Dockerfile.test
       target: test_bayt
       args:
@@ -37,7 +37,7 @@ services:
         doom-build_srcs: service:doom-build_srcs
         doom-generate_srcs: service:doom-generate_srcs
         doom-setup_srcs: service:doom-setup_srcs
-      context: ..
+      context: ".."
       dockerfile: .bayt/Dockerfile.test
       target: test_srcs
       args:

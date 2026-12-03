@@ -1,25 +1,50 @@
 import assert from 'node:assert/strict'
-import { keptJwtSecrets, releaseRefusals, selectedRouteKeys, validateJwtMode } from './publish-edge-secrets.ts'
+import { dropImportToken, keptJwtSecrets, operatorCredential, recoverySecrets, releaseRefusals, selectedRouteKeys, validateJwtMode } from './publish-edge-secrets.ts'
 
-Deno.test('kept JWT preflight only lists the auth Worker and rotates only the import token', async () => {
+Deno.test('kept JWT preflight only lists the auth Worker and sets no secret', async () => {
   for (const config of ['/release/wrangler.jsonc', '/release/database.jsonc']) {
     const commands: string[][] = []
-    const secrets = await keptJwtSecrets(config, 'new-import-token', async (args) => {
+    const secrets = await keptJwtSecrets(config, async (args) => {
       commands.push(args)
-      return JSON.stringify([{ name: 'JWT_SECRET', type: 'secret_text' }, { name: 'IMPORT_TOKEN', type: 'secret_text' }])
+      return JSON.stringify([{ name: 'JWT_SECRET', type: 'secret_text' }])
     })
     assert.deepEqual(commands, [['secret', 'list', '--config', config]])
-    assert.deepEqual(secrets, { IMPORT_TOKEN: 'new-import-token' })
-    assert.equal(Object.hasOwn(secrets, 'JWT_SECRET'), false)
+    assert.deepEqual(secrets, {})
   }
+})
+
+Deno.test('the operator releases as their own login, into its one account or the one they chose', async () => {
+  const wrangler = (accounts: string[]) => async (args: string[]) =>
+    args[0] === 'auth' ? JSON.stringify({ type: 'oauth', token: 'login-token' }) : JSON.stringify({ accounts: accounts.map((id) => ({ id })) })
+  assert.deepEqual(await operatorCredential(wrangler(['acct-1']), undefined), { token: 'login-token', account: 'acct-1' })
+  assert.deepEqual(await operatorCredential(wrangler(['acct-1', 'acct-2']), 'acct-2'), { token: 'login-token', account: 'acct-2' })
+  await assert.rejects(() => operatorCredential(wrangler(['acct-1', 'acct-2']), undefined), /set CLOUDFLARE_ACCOUNT_ID/)
+  await assert.rejects(() => operatorCredential(wrangler(['acct-1']), 'acct-9'), /not among this login's accounts/)
+  await assert.rejects(() => operatorCredential(async (args) => args[0] === 'auth' ? '{}' : '{"accounts":[]}', undefined), /wrangler login/)
+})
+
+// A deploy keeps unnamed secrets, so a Worker released before the account
+// decided who imports still carries the token every release used to mint.
+Deno.test('a left-over import token is deleted once, and nothing else', async () => {
+  const commands: string[][] = []
+  const held = [{ name: 'IMPORT_TOKEN' }, { name: 'JWT_SECRET' }]
+  const wrangler = async (args: string[]) => {
+    commands.push(args)
+    if (args[1] === 'delete') held.splice(held.findIndex((s) => s.name === args[2]), 1)
+    return JSON.stringify(held)
+  }
+  assert.equal(await dropImportToken('/release/wrangler.jsonc', wrangler), true)
+  assert.equal(await dropImportToken('/release/wrangler.jsonc', wrangler), false)
+  assert.deepEqual(commands, [['secret', 'list', '--config', '/release/wrangler.jsonc'], ['secret', 'delete', 'IMPORT_TOKEN', '--config', '/release/wrangler.jsonc'], ['secret', 'list', '--config', '/release/wrangler.jsonc']])
+  assert.deepEqual(held, [{ name: 'JWT_SECRET' }])
 })
 
 Deno.test('kept JWT preflight refuses absent, mismatched and unreadable bindings', async () => {
   for (const listing of [[], [{ name: 'OTHER', type: 'secret_text' }], [{ name: 'JWT_SECRET', type: 'plain_text' }], [{ name: 'JWT_SECRET' }]]) {
-    await assert.rejects(() => keptJwtSecrets('/release/database.jsonc', 'token', async () => JSON.stringify(listing)), /existing JWT_SECRET secret_text binding/)
+    await assert.rejects(() => keptJwtSecrets('/release/database.jsonc', async () => JSON.stringify(listing)), /existing JWT_SECRET secret_text binding/)
   }
-  await assert.rejects(() => keptJwtSecrets('/release/database.jsonc', 'token', async () => '{}'), /no secret list/)
-  await assert.rejects(() => keptJwtSecrets('/release/database.jsonc', 'token', async () => { throw new Error('secret listing failed') }), /secret listing failed/)
+  await assert.rejects(() => keptJwtSecrets('/release/database.jsonc', async () => '{}'), /no secret list/)
+  await assert.rejects(() => keptJwtSecrets('/release/database.jsonc', async () => { throw new Error('secret listing failed') }), /secret listing failed/)
 })
 
 Deno.test('kept JWT mode cannot reset data or deploy a temporary Worker', () => {
@@ -55,4 +80,42 @@ Deno.test('a publish reads the refusals its build carried, and a build without t
   } finally {
     await Deno.remove(out, { recursive: true })
   }
+})
+
+Deno.test('recoverySecrets forwards recovery secrets, accepts held webhook secret on redeploy, and rejects incomplete webhook config', async () => {
+  const from = (vars: Record<string, string>) => (name: string) => vars[name]
+  assert.deepEqual(
+    await recoverySecrets({
+      notifyUrl: 'https://notify.example.com/hook',
+      env: from({ SECURITY_NOTIFY_URL: 'https://notify.example.com/hook', SECURITY_NOTIFY_SECRET: 's1', RECOVERY_CODE_SECRET: 'c1' }),
+      deployedBefore: false,
+      held: async () => [],
+    }),
+    { SECURITY_NOTIFY_SECRET: 's1', RECOVERY_CODE_SECRET: 'c1' },
+  )
+  assert.deepEqual(
+    await recoverySecrets({
+      notifyUrl: 'https://notify.example.com/hook',
+      env: from({}),
+      deployedBefore: true,
+      held: async () => ['SECURITY_NOTIFY_SECRET'],
+    }),
+    {},
+  )
+  await assert.rejects(
+    () => recoverySecrets({ notifyUrl: 'https://notify.example.com/hook', env: from({}), deployedBefore: false, held: async () => [] }),
+    /SECURITY_NOTIFY_SECRET is required/,
+  )
+  await assert.rejects(
+    () => recoverySecrets({ notifyUrl: 'https://notify.example.com/hook', env: from({}), deployedBefore: true, held: async () => [] }),
+    /SECURITY_NOTIFY_SECRET is required/,
+  )
+  await assert.rejects(
+    () => recoverySecrets({ notifyUrl: 'http://notify.example.com/hook', env: from({ SECURITY_NOTIFY_SECRET: 's1' }), deployedBefore: false, held: async () => [] }),
+    /not an https URL/,
+  )
+  await assert.rejects(
+    () => recoverySecrets({ notifyUrl: undefined, env: from({ SECURITY_NOTIFY_URL: 'https://notify.example.com/hook', SECURITY_NOTIFY_SECRET: 's1' }), deployedBefore: false, held: async () => [] }),
+    /differs from the built bundle/,
+  )
 })

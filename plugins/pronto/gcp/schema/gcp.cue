@@ -99,6 +99,8 @@ import (
 	// on GCP via GEMINI_API_KEY in Secret Manager).
 	airlock: {
 		enabled:   *false | bool
+		// The deployment it runs as (k8s/release.nu release-deployment).
+		deployment?: =~"^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$"
 		tsbifrost: *false | bool
 		aiModels:  *"" | string
 		// Provider API keys (e.g. GEMINI_API_KEY) mounted into tsbifrost/airlock
@@ -118,6 +120,10 @@ import (
 	// Those the program declares for another issuer's tokens, which crud tells
 	// the floor at every request; filled by the release, empty where none.
 	database: declaredRoles: *[] | [...string]
+	// The initdb scripts the program holds as applied bytes
+	// (state.rawMigrations), which a built database never runs again; filled
+	// by the release.
+	database: applied: *[] | [...=~"^[0-9A-Za-z_.-]+$"]
 	// Additional PostgreSQL databases on the same Cloud SQL instance, each given
 	// its own `<id>-<db>-dsn` Secret Manager secret.
 	database: extra: *[] | [...=~"^[a-z][a-z0-9_]{0,62}$"]
@@ -213,15 +219,24 @@ import (
 	_scrapedApart: [for n, c in R._apart if c.metrics != _|_ if R.preview == "" {n}]
 
 	auth: {
-		// The providers compose gives the auth service, filled by the release;
-		// overrides here win, as a deployment's environment does in compose.
-		oidc: *{} | {[=~"^OIDC_[A-Z0-9_]+$"]: string}
+		// Each provider's client compose gives the auth service, filled by the
+		// release; overrides here win, as a deployment's environment does in
+		// compose.
+		oidc: *{} | {[=~"^OIDC_[A-Z0-9_]+$" & !="OIDC_PROVIDERS"]: string}
+		// The deployment whose section turns the providers on, which the
+		// service reads from the configuration its image holds (the compose
+		// project's PRONTO_CONFIG, mecha's services/auth/deployment.ts), and
+		// those providers; filled by the release.
+		deployment?: {name: =~"^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$", config: string}
+		providers: *[] | [...=~"^[a-z][a-z0-9]*$"]
 		// What the program must not hold (a provider's client secret), by the
 		// Secret Manager secret that holds it.
 		oidcSecrets: *{} | {[=~"^OIDC_[A-Z0-9_]+$"]: string}
-		// The auth service's own settings compose gives it (mecha's AUTH_*, such as
-		// its statement bound), filled by the release.
-		env: *{} | {[=~"^AUTH_[A-Z0-9_]+$"]: string}
+		// The auth service's own settings compose gives it (mecha's AUTH_* and
+		// SECURITY_NOTIFY_URL), filled by the release.
+		env: *{} | {[=~"^(AUTH_[A-Z0-9_]+|SECURITY_NOTIFY_URL)$"]: string}
+		// Auth recovery secrets stored in Secret Manager, keyed by environment variable name.
+		secrets: *{} | {[=~"^(SECURITY_NOTIFY_SECRET|RECOVERY_CODE_SECRET)$"]: string}
 	}
 
 	// Where this release's resources are: a preview's project when it has one.
@@ -437,7 +452,8 @@ import (
 						// The service refuses to start without its statement bound: compose's
 						// where it gives one, else resilience's client statement, in ms.
 						[if R.auth.env.AUTH_STATEMENT_TIMEOUT_MS == _|_ {{name: "AUTH_STATEMENT_TIMEOUT_MS", value: "\(bounds.statement.client*1000)"}}],
-						[for k, v in R.auth.env {name: k, value: v}], [for k, v in R.auth.oidc {name: k, value: v}], [for k, v in R.auth.oidcSecrets {(secretOf & {env: k, secret: v}).out}]])
+						[if R.auth.deployment != _|_ for e in [{name: "PRONTO_CONFIG", value: R.auth.deployment.config}, {name: "PRONTO_DEPLOYMENT", value: R.auth.deployment.name}] {e}],
+						[for k, v in R.auth.env {name: k, value: v}], [for k, v in R.auth.oidc {name: k, value: v}], [for k, v in R.auth.oidcSecrets {(secretOf & {env: k, secret: v}).out}], [for k, v in R.auth.secrets {(secretOf & {env: k, secret: v}).out}]])
 					startupProbe: {tcpSocket: port: P.auth, periodSeconds: 2, failureThreshold: 60}
 				}, {
 					name:  "electric"
@@ -496,10 +512,10 @@ import (
 							(secretOf & {env: "DATABASE_URL", secret: sq.AUTH_DATABASE_URL}).out,
 							{name: "MESH_URL", value: "http://127.0.0.1:\(meshPort)"},
 							{name: "AIRLOCK_DIR", value: "/airlock"},
-							// The target an effect's bridge is settled by, which no
-							// bridge names: an effect whose sink here is the gateway
-							// is called, one whose sink is a bridge is not deployed.
-							{name: "AIRLOCK_TARGET", value: "gcp"},
+							// The deployment whose sinks settle an effect not deployed:
+							// an effect whose sink here is the gateway is called, one
+							// whose sink is a bridge is not deployed.
+							{name: "PRONTO_DEPLOYMENT", value: R.airlock.deployment},
 							// A release, which takes no development seal key (seal.ts sealLocal).
 							{name: "AIRLOCK_RELEASE", value: "gcp"},
 							if R._origin != "" {{name: "ORIGIN", value: R._origin}},
@@ -680,13 +696,26 @@ import (
 							psql -v ON_ERROR_STOP=1 -XqAc "ALTER ROLE postgres BYPASSRLS"
 							marker=$(psql -XtAc "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = current_database()")
 							if [ "$marker" = "pronto initdb" ]; then echo "initdb: already built"
-							  # Its re-runnable steps are the release's, though (emit.cue's): a new
-							  # entity's table, every policy, trigger and publication, and the mecha
-							  # machines' code run again, keeping every row; that step is found by its
-							  # suffix, wherever the program places it.
-							  for f in /docker-entrypoint-initdb.d/005_create_tables.sql /docker-entrypoint-initdb.d/006_policies.sql /docker-entrypoint-initdb.d/007_txid.sql /docker-entrypoint-initdb.d/008_publication.sql /docker-entrypoint-initdb.d/[0-7][0-9][0-9]_mecha_actors.sql; do
-							    if [ -f "$f" ]; then psql -v ON_ERROR_STOP=1 -Xq -f "$f"; fi
+							  # Its re-runnable steps are the release's, though (k8s.cue's list).
+							  replayed=()
+							  for f in /docker-entrypoint-initdb.d/005_create_tables.sql /docker-entrypoint-initdb.d/006_policies.sql /docker-entrypoint-initdb.d/007_txid.sql /docker-entrypoint-initdb.d/008_publication.sql /docker-entrypoint-initdb.d/[0-7][0-9][0-9]_machines.sql /docker-entrypoint-initdb.d/[0-7][0-9][0-9]_mecha_actors.sql /docker-entrypoint-initdb.d/802_signals.sql; do
+							    case " \(strings.Join(R.database.applied, " ")) " in *" ${f##*/} "*) continue ;; esac
+							    if [ -f "$f" ]; then replayed+=("$f"); fi
 							  done
+							  # A timer interpreter the database runs changes only with its
+							  # deadlines' migration (emit.cue's timer check), which replaying the
+							  # step would pass by stamping the new one over deadlines it misreads.
+							  for f in "${replayed[@]}"; do
+							    while IFS= read -r line; do
+							      fn=${line#*\\"}; fn=${fn%%\\"*}; sig=${line#*\\'}; sig=${sig%\\'*}
+							      installed=$(psql -XtAc "SELECT obj_description(to_regprocedure('\\"$fn\\"()'), 'pg_proc')")
+							      if [ -n "$installed" ] && [ "$installed" != "$sig" ]; then
+							        echo "initdb: ${f##*/} changes $fn, a timer interpreter the database runs: migrate it and its state-entry deadlines, holding the step as applied" >&2
+							        exit 1
+							      fi
+							    done < <(grep '^COMMENT ON FUNCTION "[^"]*_timer_arm"() IS ' "$f")
+							  done
+							  for f in "${replayed[@]}"; do psql -v ON_ERROR_STOP=1 -Xq -f "$f"; done
 							else
 							  source /usr/local/bin/docker-entrypoint.sh
 							  docker_process_sql() { psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --no-password --no-psqlrc --dbname "$POSTGRES_DB" "$@"; }
@@ -710,8 +739,7 @@ import (
 	// A provider configured against a developer's machine sends every reader to their own
 	// machine, which refuses the release. One the program offers and this deployment leaves
 	// off is drawn nowhere: the terminal draws what the auth service names (GET /auth/oidc).
-	let served = [for p in strings.Split([if R.auth.oidc.OIDC_PROVIDERS != _|_ {R.auth.oidc.OIDC_PROVIDERS}, ""][0], ",") if p != "" {p}]
-	let atDeveloper = [for p in served for k in ["ISSUER", "INTERNAL"]
+	let atDeveloper = [for p in R.auth.providers for k in ["ISSUER", "INTERNAL"]
 	let key = "OIDC_\(strings.ToUpper(p))_\(k)"
 	if R.auth.oidc[key] != _|_
 	if R.auth.oidc[key] =~ "//(localhost|127\\.0\\.0\\.1|\\[::1\\]|host\\.docker\\.internal)([:/]|$)" {"\(key) is \(R.auth.oidc[key])"}]
@@ -767,8 +795,16 @@ import (
 				uri:      "https://\(R.runHost)/poke?caller=cloud-scheduler"
 			}
 		}
+		if R.auth.env.SECURITY_NOTIFY_URL != _|_ {
+			if R.auth.env.SECURITY_NOTIFY_URL != "" && R.auth.secrets.SECURITY_NOTIFY_SECRET == _|_ {
+				authNotifySecret: error("GCP.auth.secrets.SECURITY_NOTIFY_SECRET is required when SECURITY_NOTIFY_URL is configured")
+			}
+			if R.auth.env.SECURITY_NOTIFY_URL != "" && !strings.HasPrefix(R.auth.env.SECURITY_NOTIFY_URL, "https://") {
+				authNotifyHttps: error("SECURITY_NOTIFY_URL must use https://")
+			}
+		}
 		let extraDbSecrets = [for _, s in R.names.extraDatabaseSecrets {s}]
-		oidcSecretKeys: list.Concat([[for _, v in R.auth.oidcSecrets {v}], [for _, v in R.airlock.secrets {v}]])
+		oidcSecretKeys: list.Concat([[for _, v in R.auth.oidcSecrets {v}], [for _, v in R.auth.secrets {v}], [for _, v in R.airlock.secrets {v}]])
 		sidecarSecretKeys: list.SortStrings([for s, _ in {
 			for _, c in R.sidecars for _, v in c.secrets if !list.Contains(extraDbSecrets, v) {(v): true}
 		} {s}])

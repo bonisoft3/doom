@@ -124,9 +124,9 @@ authorization code flow with PKCE, by redirect, so no provider script runs in
 a page the door serves:
 
 - `GET /auth/oidc` answers `{"providers": [...], "credential": {...}}`: the
-  providers this deployment turns on (`OIDC_PROVIDERS`), the ways in the
-  terminal draws (a release turns on its program's, a local stack none), and
-  for each signing in by its own button, the client the button asks with.
+  providers this deployment's identity turns on, the ways in the terminal
+  draws, and for each signing in by its own button, the client the button asks
+  with.
 - **A provider's FedCM sign-in with redirect fallback** (`OIDC_<NAME>_CREDENTIAL=true`,
   Google's native Web FedCM): signs in on the page with no redirect when the
   browser supports FedCM, and falls back to `/auth/oidc/<name>/start` otherwise.
@@ -146,7 +146,7 @@ a page the door serves:
   cannot run, it posts `{fallback: "redirect", provider, add}` so the terminal
   continues via the OIDC redirect flow. Its client is one registered to the
   page's origins, never `origin`.
-- **Bluesky** (`OIDC_PROVIDERS` naming `bluesky`, `atproto.ts`) signs in by
+- **Bluesky** (an identity naming `bluesky`, `atproto.ts`) signs in by
   AT Protocol's OAuth through `@atproto/oauth-client`, not OpenID Connect: a
   public client whose id is this origin's
   `GET /auth/oidc/bluesky/client-metadata.json`, asking for the `atproto`
@@ -306,7 +306,7 @@ bound.
   this device came in by (409): signing in by another removes it. A session
   that came in by a way removed ends at its next exchange.
 - **Set up recovery** is asked (`recovery: true`) of an account with one way
-  in that had an external effect before this sign-in. The effect is stamped
+  in (and no unused recovery codes) that had an external effect before this sign-in. The effect is stamped
   where the airlock claims it: the service puts a trigger on the airlock's
   ledger (`STAMP_EFFECTS`, `schema.ts`), whose insert runs under the claims
   of the request that moved the machine, so a person's write stamps their
@@ -314,9 +314,19 @@ bound.
   none, nor does a subject naming no account, whose effect goes on. A way by a
   provider this deployment no longer signs in by does not count. `POST /auth/ways/later` is Not now: asked again after a day, then
   two, four, … up to 64.
+- **Recovery codes** (`mecha_auth.recovery_code`, Crockford base32 codes stored as domain-separated HKDF-SHA256 HMACs under `RECOVERY_CODE_SECRET` or `PGRST_JWT_SECRET`, enabled when `AUTH_RECOVERY_DELAY_S` is set and `AUTH_RECOVERY_CODES` is not `false`):
+  - `POST /auth/ways/recovery-codes` (requires recent strong/authorized session, or a ready notified delayed recovery on the initiating session) revokes any previous batch except the acting `recovery_code` session's `codeId` and returns 10 fresh single-use codes once (`{codes, total, remaining, createdAt}`).
+  - `POST /auth/ways/recovery-codes/revoke` revokes all unrevoked codes and invalidates active `recovery_code` sessions on their next exchange.
+  - `POST /auth/recovery/code {code}` atomically consumes one unused, unrevoked code and issues a `recovery_code` session (`acr: "1"`, `amr: ["otp"]`, never `phr`/`mfa`), returning `409 login_required` held offer if a guest token for another account was presented.
+- **Delayed recovery and cancellation** (`mecha_auth.pending_recovery`, enabled only when recovery is opted in via `AUTH_RECOVERY_DELAY_S`):
+  - `POST /auth/recovery/request` (requires a recent standing non-passkey session on an account that holds a passkey, a configured notification channel, and at least one independent contactable recipient) delivers the `recovery_requested` security event carrying a single-use `cancelToken` synchronously before scheduling the waiting period (`ready_at = now() + AUTH_RECOVERY_DELAY_S`, default 86400s, expiring after 7 days) and binding the initiating `session_binding`. If webhook delivery fails, it fails loudly with `503` without creating a pending recovery so the user can retry cleanly.
+  - Once `ready_at <= now()` and before expiry, the initiating standing session (or a recent non-passkey session) may complete credential-recovery actions (`POST /auth/ways/passkey/verify`, `POST /auth/ways/remove`, `add` provider, or recovery code management) without fresh passkey proof; Admin refuses `recovery_code` sessions.
+  - `POST /auth/recovery/cancel` cancels an active pending recovery via either `{token}` (single-use notification cancellation token, no session required) or any standing session of the account.
+- **Security notifications** (`mecha_auth.security_event`, `notify.ts`):
+  - Every credential addition/removal (`https://schemas.openid.net/secevent/caep/event-type/credential-change`) and recovery lifecycle transition (`https://schemas.openid.net/secevent/risc/event-type/recovery-information-changed`) records an event row in `mecha_auth.security_event` and resolves `recipients` across bound `identity_link` emails, flagging links with a distinct normalized inbox from the acting `Way` as `independent: true`.
+  - When `SECURITY_NOTIFY_URL` (with separate `SECURITY_NOTIFY_SECRET`) or `recovery.onSecurityEvent` is configured, notifications and signed Security Event Tokens are POSTed synchronously with a 5s deadline; `notified_at` is stamped on success. Post-commit notifications (`recovery_codes_generated`, `recovery_code_used`, `recovery_cancelled`, etc.) log delivery failures without blocking sign-in or cancellation. `recoverable` in `POST /auth/ways` uses `selectRecipients` to distinguish backup sign-in from passkey restoration so a single-passkey account still surfaces missing prerequisites (`recoveryPrerequisite`: `"contact"` or `"notifier"`) even after creating backup codes.
 
-Not built yet: telling an account's other ways when one is added or removed,
-and the broker's ways (email, phone, password, recovery codes).
+Not built yet: unified broker-method management (Kratos email/password changes).
 
 ## Provider settings
 - `POST /auth/oidc/session` serves a native host: when `/start` ran with
@@ -333,8 +343,15 @@ and the broker's ways (email, phone, password, recovery codes).
   Nothing moves between them; left alone, the ticket expires and the guest
   stays. An app sends no guest token for a guest that wrote nothing.
 
-`OIDC_PROVIDERS` names the providers on, a deployment's alone: the cluster
-leaves it empty, and a release sets it to its program's. A provider is found
+The providers on are the deployment's alone, read from `config.json` as the
+airlock reads its effects (`deployment.ts`): `PRONTO_CONFIG` is the file,
+`PRONTO_DEPLOYMENT` the section (`dev` in the local stack), whose
+`identity.providers` are on and whose `identity.broker` stands in for every
+provider naming no issuer or brokered by the origin's client. The service
+refuses to start without either variable, and with `OIDC_PROVIDERS` set. A
+cluster outside pronto is given a `config.json` whose `dev` section names its
+`capabilities.signIn` (mecha's `cluster.cue`); the edge object reads the same
+section of the `config.json` its release embeds. A provider is found
 by its discovery document. Each setting is `signIn`'s
 default for the provider (`issuer`, `internal`, `client`, `scope`, `params`),
 which the deployment's variable overrides; a secret is the deployment's alone,
@@ -382,22 +399,32 @@ refuses unassigned rows because the provider label cannot identify their issuer.
 
 ## Admin authorization
 
-`AuthCoreConfig.admin` opts in to `POST /auth/admin`, with an `AdminPolicy`
-containing `emails` and `membership: {table, group, user}` for the app's existing
-service-written membership table. The endpoint accepts the current HttpOnly
-device session, never an asserted browser identity. It requires membership in
-`pronto/app/admin`, a verified email linked through the currently configured
-email provider and issuer in `mecha_auth.identity_link` and still in the allowlist, and fresh passkey proof within ten minutes. It returns
-`{user: {id}, asOf}`, where `asOf` is the authorization server’s UTC time. Missing policy returns 404, missing session 401, absent
-membership or allowed email 403, and insufficient proof the step-up 401.
-Database errors fail the request; no membership decision is cached.
+`AuthCoreConfig.admin` opts in to `POST /auth/admin` and
+`POST /auth/admin/conversions`, with an `AdminPolicy` containing `emails`,
+`membership: {table, group, user}` for the app's service-written membership
+table, and `conversions`, whether the program declares conversions. Both
+accept the current HttpOnly device session, never an asserted browser
+identity, and refuse `recovery_code` sessions. An operator holds a link in
+`mecha_auth.identity_link` whose verified email is on the allowlist
+(case-insensitive) and whose issuer is the configured `email` or `google`
+provider's: Google's own or the broker a deployment puts in its place. The
+service stores only an address its issuer marks verified. No passkey proof is
+asked.
 
-`POST /auth/admin/status` reports `{enrolled, passkey, recent, setupRecent}` after checking
-eligibility. `setupRecent` reports whether the current sign-in is recent enough
-for first-time setup without a passkey. `POST /auth/admin/enter` requires a recent authorized sign-in
-(and step-up if a passkey exists), takes the account's credential-change lock,
-and writes membership once. A sealed `admin_enrollment` record prevents later
-entry from restoring a deleted membership. Status and read authorization
-never provision. The compiler supplies the policy through `ADMIN_POLICY` in
+The first request of such an account takes its credential-change lock, writes
+the sealed `admin_enrollment` record and the `pronto/app/admin` membership in
+one transaction; once enrolled, a deleted membership is never restored. Every
+request checks membership, link and allowlist again; no decision is cached and
+database errors fail the request. Missing policy returns 404, no session or a
+guest 401, anyone else not an operator 403.
+
+`POST /auth/admin` returns `{user: {id}, asOf}`, `asOf` the server's UTC time.
+`POST /auth/admin/conversions {from, to}` (UTC `YYYY-MM-DD` days, inclusive, at
+most 90; otherwise 400) returns `{from, to, rows: [{day, name, destination,
+status, count}]}`, counting `public.conversion` rows per day, name and
+destination (`google`, `meta`) by status column, a `sent` one the airlock's
+ledger records as skipped being `skipped:<reason>`. It reads in a read-only
+transaction and returns nothing of a person; with `conversions` false it
+returns no rows. The compiler supplies the policy through `ADMIN_POLICY` in
 containers and the bound cluster configuration at the edge. See
 [[../../../../plugins/pronto/docs/admin|Admin]].

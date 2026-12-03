@@ -48,7 +48,7 @@ import (
 
 #Toolchain: {
 	...
-	tools:     {"github:bonisoft3/bayt": "0.75.0", ...}
+	tools:     {"github:bonisoft3/bayt": "0.76.0", ...}
 	hostTools: {"github:F1bonacc1/process-compose": "v1.124.0", ...}
 	say: say: {
 		...
@@ -85,6 +85,16 @@ import (
 		// What the program refuses to every release (#conversionPlan), which
 		// the appliance, built for a release alone, refuses at its build.
 		releaseRefusals: *[] | [...string]
+		// The deployments the appliance may run as, those whose target is
+		// docker: it runs as the one PRONTO_DEPLOYMENT names, at its build
+		// or its start.
+		dockerDeployments: *[] | [...string]
+		// The keys each of them requires of the environment: those of the
+		// effects it reaches.
+		dockerSecrets: *{} | {[string]: [...string]}
+		// The declared deployments released at a platform of their own
+		// (#DeploymentRules), each to its target, whose gates it takes.
+		deploymentTargets: *{} | {[string]: string}
 		// What a launch or integrate on the host sets where its environment
 		// does not, as compose's defaults do in containers: the local stack's
 		// fixtures, which process-compose's file, the appliance's too, never holds.
@@ -187,7 +197,7 @@ import (
 		let pw_dir = (if (($env.PLAYWRIGHT_BROWSERS_PATH? | default "") != "") { $env.PLAYWRIGHT_BROWSERS_PATH } else { $default_pw })
 		mkdir $pw_dir
 		let marker = ($pw_dir | path join "\#(#Playwright.marker)")
-		let has_chromium = ((glob ($pw_dir | path join "chromium-*" | str replace -a (char -u 5c) "/") | length) > 0)
+		let has_chromium = ((do { cd $pw_dir; glob "chromium-*" } | length) > 0)
 		if (not ($marker | path exists)) or (not $has_chromium) {
 		  ^mise x -- deno run -A --node-modules-dir=none npm:playwright@\#(#Playwright.version) install chromium
 		  "" | save -f $marker
@@ -244,13 +254,13 @@ import (
 		  } | ignore
 		  for d in $serving.attributes {
 		    mut matched = false
-		    for f in (glob ($tree_dir | path join "**/*.html" | str replace -a (char -u 5c) "/")) {
+		    for f in (do { cd $tree_dir; glob "**/*.html" }) {
 		      let raw = (open --raw $f)
-		      let pat = ('(\\s' + $d.name + '=)\\x22[^\\x22]*\\x22')
-		      let rep = ('$1' + (char dquote) + $d.value + (char dquote))
+		      let pat = ('(\\s' + ($d.name | str escape-regex) + '=)\\x22[^\\x22]*\\x22')
+		      let rep = ('$1' + (char dquote) + ($d.value | str replace -a '$' '$$') + (char dquote))
 		      let next = ($raw | str replace -a -r $pat $rep)
 		      if $next != $raw { $next | save --raw -f $f }
-		      if ($next =~ ('[\\s]' + $d.name + '=' + (char dquote) + $d.value + (char dquote))) { $matched = true }
+		      if ($next =~ ('[\\s]' + ($d.name | str escape-regex) + '=' + (char dquote) + ($d.value | str escape-regex) + (char dquote))) { $matched = true }
 		    }
 		    if not $matched { error make { msg: $"no document carries ($d.name) for door hatch ($d.hatch)" } }
 		  }
@@ -258,11 +268,11 @@ import (
 		  let result = ($served_dir | path join "prepare-result.json")
 		  {version: 1, operation: 'finalize', tree: $tree_dir, scripts: $scripts_out, binding: {frames: $serving.frames}} | to json | save -f $request
 		  ^mise x -- deno run --frozen --lock ($omnishell | path join "server/deno.lock") --config ($omnishell | path join "server/deno.json") --allow-read --allow-write ($omnishell | path join "server/prepare.ts") --request $request --result $result
-		  glob ($tree_dir | path join "*" | str replace -a (char -u 5c) "/") | each {|item| cp -rf $item $srv_dir } | ignore
+		  do { cd $tree_dir; glob "*" } | each {|item| cp -rf $item $srv_dir } | ignore
 		  if (($tree_dir | path join "omnishell") | path exists) { cp -rf ($tree_dir | path join "omnishell") $omni_dir }
 		  for rdir in [$srv_dir $omni_dir] {
 		    if ($rdir | path exists) {
-		      glob ($rdir | path join "**/*" | str replace -a (char -u 5c) "/") | where ($it | path type) == "file" and (not ($it | str ends-with ".etag")) | each {|f|
+		      do { cd $rdir; glob "**/*" } | where ($it | path type) == "file" and (not ($it | str ends-with ".etag")) | each {|f|
 		        let h = (open --raw $f | hash sha256)
 		        ((char dquote) + $h + (char dquote)) | save --raw -f $"($f).etag"
 		      } | ignore
@@ -292,7 +302,7 @@ import (
 		def cleanup-work [w: string] {
 		  if ($w | is-empty) or (not ($w | path exists)) { return }
 		  let w_fwd = ($w | str replace -a (char -u 5c) "/")
-		  for pf in (glob $"($w_fwd)/pg-*/postmaster.pid") {
+		  for pf in (do { cd $w; glob "pg-*/postmaster.pid" }) {
 		    try { ^mise x -- pg_ctl -D ($pf | path dirname) -m immediate -w stop | ignore } catch { }
 		  }
 		  try {
@@ -306,8 +316,9 @@ import (
 		if ("--watch" in $arguments) or ("-w" in $arguments) { error make {msg: "Native watch is disabled; use sayt launch --watch for Docker"} }
 		let os = (match $nu.os-info.name { "macos" => "macos", "windows" => "windows", _ => "linux" })
 		let h = (pwd | hash sha256)
+		let h_int = ($"0x($h | str substring 0..6)" | into int)
 		let sock = ($nu.temp-dir | path join $"bayt-launch-($h | str substring 0..12).sock")
-		let def_port = (28000 + (($h | str substring 0..6 | into int -r 16) mod 9000) | into string)
+		let def_port = (28000 + ($h_int mod 9000) | into string)
 		let state_file = ($nu.temp-dir | path join $"bayt-launch-($h | str substring 0..12).work")
 		mut prev_work = ""
 		mut prev_port = $def_port
@@ -343,7 +354,7 @@ import (
 		\(B._prepareHostWork)
 		$"log_location: ($work_fwd)/proc.log\n" | save -f ($work | path join "pc-logs.yaml")
 		let pvars = (open --raw .bayt/process-compose.yaml | lines | parse -r '(?<var>[A-Z0-9_]+_PORT):-(?<def>[0-9]+)' | where (($it.def | into int) >= 10000) and ($it.var != "\(B.cluster.meta.door.env)") | get var | uniq | sort | append (if $os == "windows" { ["_PC_PORT"] } else { [] }))
-		let start_p = (20000 + (($h | str substring 0..6 | into int -r 16) mod 7000))
+		let start_p = (20000 + ($h_int mod 7000))
 		let alloc = (^mise x -- deno eval --no-config 'const vars = JSON.parse(Deno.args[0]); let p = Number(Deno.args[1]); const out = {}; for (const k of vars) { while (true) { try { const l = Deno.listen({ hostname: "127.0.0.1", port: p }); l.close(); break; } catch { p++; } } out[k] = String(p++); } console.log(JSON.stringify(out));' ($pvars | to json -r) ($start_p | into string) | from json)
 		let port = ($alloc._PC_PORT? | default $def_port)
 		let pc_conn = (if $os == "windows" { ["-p" $port] } else { ["-U" "-u" $sock] })
@@ -470,7 +481,7 @@ import (
 		    } catch {|err|
 		      $err
 		    })
-		    for pf in (glob $"($sdir_fwd)/pg-*/postmaster.pid") {
+		    for pf in (do { cd $sdir; glob "pg-*/postmaster.pid" }) {
 		      try { ^mise x -- pg_ctl -D ($pf | path dirname) -m immediate -w stop | ignore } catch { }
 		    }
 		    try {
@@ -697,7 +708,10 @@ import (
 			build:     {default: true, platforms: [for p in B.meta.native if p == "android" || p == "ios" {p}]}
 			launch:    {default: true, platforms: ["host", "compose", "cloudflare"]}
 			integrate: {default: true, platforms: ["host"]}
-			release:   {default: false, platforms: [for t in B.meta.targets if t == "pages" || t == "cloudflare" || t == "k8s" {t}]}
+			release: {default: false, platforms: list.Concat([
+				[for t in B.meta.targets if t == "pages" || t == "cloudflare" || t == "k8s" {t}],
+				[for n, t in B.meta.deploymentTargets if t == "pages" || t == "cloudflare" || t == "k8s" {n}],
+			])}
 		}
 		_bundleGate: {priority: -2, cmds: [{do: "\(_omnishellBundle); omnishell-bundle"}]}
 		if len(B.meta.native) > 0 {
@@ -737,7 +751,10 @@ import (
 				test:      {default: true, platforms: []}
 				launch:    {default: true, platforms: ["host", "compose", "cloudflare"]}
 				integrate: {default: true, platforms: ["host"]}
-				release:   {default: false, platforms: [for t in B.meta.targets if t == "cloudflare" || t == "docker" || t == "k8s" {t}]}
+				release: {default: false, platforms: list.Concat([
+					[for t in B.meta.targets if t == "cloudflare" || t == "docker" || t == "k8s" {t}],
+					[for n, t in B.meta.deploymentTargets if t == "cloudflare" || t == "docker" || t == "k8s" {n}],
+				])}
 			}
 			files: "say.yaml": say: {for verb, g in _hatchGates if g.default || len(g.platforms) > 0 {
 				(verb): rulemap: {
@@ -1039,7 +1056,8 @@ import (
 				"check-\(name)": {
 					// The plane is an image-only dep, as visual lint's is.
 					deps: [base, ":launch:outs"]
-					srcs: globs:                 list.Concat([["tests/**"], c.srcs])
+					// The tests grade the cluster .pronto/cluster.json describes.
+					srcs: globs:                 list.Concat([["tests/**", ".pronto/cluster.json"], c.srcs])
 					"process-compose": activate: "mise x --"
 					entrypoint: {
 						shell: "nu"
@@ -1137,6 +1155,9 @@ import (
 				// address (127.0.0.1) under each service's compose name.
 				let _renders = B.cluster.surface.targets.render != _|_
 				let _effects = len(B.cluster.state.effects) > 0
+				// Whether a process reads the running deployment's section: the
+				// airlock, and auth for its providers.
+				let _deployed = _effects || B.cluster.capabilities.auth
 				let _ai = _effects && (len([for e in B.cluster.state.effects if e.ai != _|_ {e}]) > 0 || B.cluster.capabilities.ai != _|_)
 				let _bridges = [for b in B.cluster.state.bridges if list.Contains(b.targets, "docker") {b}]
 
@@ -1181,15 +1202,9 @@ import (
 				let _events = B.cluster.state.events != _|_
 				let _blobs = B.cluster.capabilities.blobs
 
-				// What an effect declares it reads, which compose refuses to start
-				// without (the airlock's environment there).
-				// A secret field's seal key among them: a released appliance holds a
-				// key of its own, never the repository's development one
-				// (mecha.#DevSealKey).
-				let _secrets = list.Concat([
-					[for e in B.cluster.state.effects if e.secrets != _|_ for k in e.secrets {k}],
-					[if len([for e in B.cluster.state.effects if e.secretFields != _|_ {e}]) > 0 {"AIRLOCK_SEAL_KEY"}],
-				])
+				// A secret field's seal key: a released appliance holds a key of its
+				// own, never the repository's development one (mecha.#DevSealKey).
+				let _secrets = [if len([for e in B.cluster.state.effects if e.secretFields != _|_ {e}]) > 0 {"AIRLOCK_SEAL_KEY"}]
 
 				// A computation's files, by the paths the processes' environment
 				// names them, relative to the app.
@@ -1200,7 +1215,10 @@ import (
 				// reads the schema already waits on, over the migrate image's files.
 				let _pgroll = B.cluster.surface.schema.pgroll
 				let _requiredTables = [if len(B.cluster.state.schedules) > 0 {"schedule"}, ""][0]
-				let _db = "postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@database:5432/${POSTGRES_DB:-\(B.meta.app)}"
+				// process-compose expands ${VAR} in its files as it loads them, before
+				// the YAML: a secret there (a quote in a password) breaks the file, so the
+				// commands expand theirs in the shell ($$), and the admin URL is the one
+				// appliance-entrypoint.sh encodes.
 				let _ready = {period_seconds: 1, timeout_seconds: 5, failure_threshold: 120}
 
 				// process-compose.yaml declares these processes too: an override's
@@ -1238,7 +1256,7 @@ import (
 						}
 						electric: {
 							readiness_probe: _ready & {exec: command: "httpcheck http://127.0.0.1:3002/v1/health"}
-							command: (_command & {args: ["sh", "-c", "set -eu; case \"$${PGHOST:-}\" in /*) echo \"electric: PGHOST is a Unix socket directory ($$PGHOST); Electric requires TCP (use the Cloud SQL Auth Proxy sidecar with PGHOST=127.0.0.1)\" >&2; exit 1;; esac; db=\"$${PRONTO_ADMIN_DB_URL:-\(_db)}\"; edb=\"$${PRONTO_ELECTRIC_DB_URL:-postgresql://electric:$${ELECTRIC_PASSWORD:-dev-electric-password}@127.0.0.1:5432/$${POSTGRES_DB:-\(B.meta.app)}?sslmode=disable}\"; edir=\"$${PRONTO_ELECTRIC_STORAGE_DIR:-$${PGDATA:-/var/lib/pgsql/data}/electric}\"; lost=$$(psql \"$$db\" -XAt -v ON_ERROR_STOP=1 -c \"SELECT 1 FROM pg_replication_slots WHERE slot_name = 'electric_slot_default' AND wal_status = 'lost';\"); if [ \"$$lost\" = \"1\" ]; then echo 'electric: slot electric_slot_default was lost; dropping it and clearing shape storage to rebuild' >&2; psql \"$$db\" -X -v ON_ERROR_STOP=1 -c \"SELECT pg_drop_replication_slot('electric_slot_default');\"; rm -rf \"$$edir\"; fi; exec env \"DATABASE_URL=$$edb\" \"ELECTRIC_SECRET=${ELECTRIC_SECRET:-dev-electric-secret}\" ELECTRIC_MANUAL_TABLE_PUBLISHING=true ELECTRIC_PORT=3002 \"ELECTRIC_STORAGE_DIR=$$edir\" LD_LIBRARY_PATH=/electric-libs ELIXIR_ERL_OPTIONS=+fnu /electric-app/bin/entrypoint start"]}).out
+							command: (_command & {args: ["sh", "-c", "set -eu; case \"$${PGHOST:-}\" in /*) echo \"electric: PGHOST is a Unix socket directory ($$PGHOST); Electric requires TCP (use the Cloud SQL Auth Proxy sidecar with PGHOST=127.0.0.1)\" >&2; exit 1;; esac; db=\"$${PRONTO_ADMIN_DB_URL:?appliance-entrypoint.sh sets it}\"; edb=\"$${PRONTO_ELECTRIC_DB_URL:-postgresql://electric:$${ELECTRIC_PASSWORD:-dev-electric-password}@127.0.0.1:5432/$${POSTGRES_DB:-\(B.meta.app)}?sslmode=disable}\"; edir=\"$${PRONTO_ELECTRIC_STORAGE_DIR:-$${PGDATA:-/var/lib/pgsql/data}/electric}\"; lost=$$(psql \"$$db\" -XAt -v ON_ERROR_STOP=1 -c \"SELECT 1 FROM pg_replication_slots WHERE slot_name = 'electric_slot_default' AND wal_status = 'lost';\"); if [ \"$$lost\" = \"1\" ]; then echo 'electric: slot electric_slot_default was lost; dropping it and clearing shape storage to rebuild' >&2; psql \"$$db\" -X -v ON_ERROR_STOP=1 -c \"SELECT pg_drop_replication_slot('electric_slot_default');\"; rm -rf \"$$edir\"; fi; exec env \"DATABASE_URL=$$edb\" \"ELECTRIC_SECRET=$${ELECTRIC_SECRET:-dev-electric-secret}\" ELECTRIC_MANUAL_TABLE_PUBLISHING=true ELECTRIC_PORT=3002 \"ELECTRIC_STORAGE_DIR=$$edir\" LD_LIBRARY_PATH=/electric-libs ELIXIR_ERL_OPTIONS=+fnu /electric-app/bin/entrypoint start"]}).out
 						}
 						// Large subset predicates exceed Bandit's HTTP/1 request line bound.
 						caddy: environment: ["PRONTO_UPSTREAM_ELECTRIC=h2c://127.0.0.1:3002", if _renders {"PRONTO_UPSTREAM_RENDER=127.0.0.1:8090"}]
@@ -1253,7 +1271,7 @@ import (
 						}
 						if _effects {
 							"airlock-upgrade": {
-								command: (_command & {args: ["sh", "-c", "exec psql \"$${PRONTO_ADMIN_DB_URL:-\(_db)}\" -X --set=ON_ERROR_STOP=1 --single-transaction --file=/airlock-upgrade.sql"]}).out
+								command: (_command & {args: ["sh", "-c", "exec psql \"$${PRONTO_ADMIN_DB_URL:?appliance-entrypoint.sh sets it}\" -X --set=ON_ERROR_STOP=1 --single-transaction --file=/airlock-upgrade.sql"]}).out
 								depends_on: database: condition: "process_healthy"
 							}
 							for c, a in _containers {
@@ -1264,15 +1282,16 @@ import (
 								}
 							}
 							"airlock-mesh": {
-								// As compose runs it: every listener on loopback, metrics and
-								// profiling off.
-								command:    (_command & {args: ["/daprd", "--app-id", "airlock", "--dapr-listen-addresses", "127.0.0.1", "--dapr-internal-grpc-listen-address", "127.0.0.1", "--resources-path", "/dapr/airlock", "--config", "/dapr/config.yaml", "--dapr-http-port", "\(mecha.#AppliancePort.meshHttp)", "--dapr-grpc-port", "\(mecha.#AppliancePort.meshGrpc)", "--dapr-internal-grpc-port", "\(mecha.#AppliancePort.meshInternal)", "--metrics-port", "0", "--profile-port", "0", "--log-level", "info"]}).out
+								// As compose runs it: its deployment's endpoints rendered, then
+								// every listener on loopback, metrics and profiling off.
+								command:    (_command & {args: ["sh", "-c", "airlock-deno run --no-config --allow-read --allow-env --allow-write=/dapr/airlock/effects /app/airlock/render.ts /airlock/config.json /dapr/airlock/effects docker && exec /daprd --app-id airlock --dapr-listen-addresses 127.0.0.1 --dapr-internal-grpc-listen-address 127.0.0.1 --resources-path /dapr/airlock --resources-path /dapr/airlock/effects --config /dapr/config.yaml --dapr-http-port \(mecha.#AppliancePort.meshHttp) --dapr-grpc-port \(mecha.#AppliancePort.meshGrpc) --dapr-internal-grpc-port \(mecha.#AppliancePort.meshInternal) --metrics-port 0 --profile-port 0 --log-level info"]}).out
 								depends_on: {for c, _ in _containers {(c): condition: "process_healthy"}}
-								// Each binding reads its bridge's address from the environment.
-								environment: [for b in _bridges {
+								// Each endpoint reads its bridge's address from the environment:
+								// the bridge's process, on its appliance port.
+								environment: list.Concat([["DENO_DIR=/airlock-deno-dir"], [for b in _bridges {
 									let _act = [if b.action != _|_ {"/actions/\(b.action)"}, ""][0]
 									"BRIDGE_\(strings.ToUpper(strings.Replace(b.name, "-", "_", -1)))_URL=http://\(b.container):\(b.appliance.port)\(_act)"
-								}]
+								}]])
 								readiness_probe: _ready & {exec: command: "portcheck --port \(mecha.#AppliancePort.meshHttp)"}
 								availability:    {restart: "on_failure", exit_on_end: true}
 							}
@@ -1282,10 +1301,7 @@ import (
 								// A release's airlock, which takes no development seal key
 								// whatever the base's environment says (seal.ts sealLocal):
 								// process-compose appends this list to the base's.
-								environment: list.Concat([
-									["DATABASE_URL=${PRONTO_ADMIN_DB_URL}", "MESH_URL=http://airlock-mesh:\(mecha.#AppliancePort.meshHttp)", "AIRLOCK_DIR=/airlock", "DENO_DIR=/airlock-deno-dir", "PORT=\(mecha.#AppliancePort.airlock)", "AIRLOCK_RELEASE=docker", "AIRLOCK_SEAL_DEV="],
-									[if len(B.cluster.state.bridges) > 0 {"AIRLOCK_TARGET=docker"}],
-								])
+								environment: ["DATABASE_URL=${PRONTO_ADMIN_DB_URL}", "MESH_URL=http://airlock-mesh:\(mecha.#AppliancePort.meshHttp)", "AIRLOCK_DIR=/airlock", "DENO_DIR=/airlock-deno-dir", "PORT=\(mecha.#AppliancePort.airlock)", "AIRLOCK_RELEASE=docker", "AIRLOCK_SEAL_DEV="]
 								depends_on: {
 									"airlock-upgrade": condition: "process_completed_successfully"
 									"airlock-mesh": condition:    "process_healthy"
@@ -1383,10 +1399,19 @@ import (
 					}
 				}
 
-				// The secrets an effect declares, which the airlock inherits from the
-				// container: the appliance does not start without one, as compose's
-				// airlock does not (process-compose substitutes no `:?` refusal).
-				let _secretCheck = [if len(_secrets) > 0 {"'for k in \(strings.Join(_secrets, " ")); do' '  eval \"v=\\${$k:-}\"' '  [ -n \"$v\" ] || { echo \"appliance: $k is required: an effect declares it\" >&2; exit 1; }' 'done' "}, ""][0]
+				// The deployment the airlock, its daprd and auth run as: the one
+				// the image was built for (its PRONTO_DEPLOYMENT), or another of
+				// docker's a start names, never none nor another target's. The
+				// secrets the airlock inherits from the container:
+				// the appliance does not start without one, as compose's airlock
+				// does not (process-compose substitutes no `:?` refusal). An
+				// effect's are required where that deployment reaches the effect.
+				let _keyed = [for n, ks in B.meta.dockerSecrets if len(ks) > 0 {"'  \(n)) keys=\"\(strings.Join(ks, " "))\";;' "}]
+				let _secretCheck = strings.Join([
+					if _deployed {"'case \"${PRONTO_DEPLOYMENT:-}\" in \(strings.Join(B.meta.dockerDeployments, "|"))) ;; *) echo \"appliance: PRONTO_DEPLOYMENT is ${PRONTO_DEPLOYMENT:-not set}, and the appliance runs as one of its docker deployments: \(strings.Join(B.meta.dockerDeployments, " "))\" >&2; exit 1;; esac' "},
+					if len(_keyed) > 0 {"'keys=' 'case \"$PRONTO_DEPLOYMENT\" in' \(strings.Join(_keyed, ""))'esac' 'for k in $keys; do' '  eval \"v=\\${$k:-}\"' '  [ -n \"$v\" ] || { echo \"appliance: $k is required: deployment $PRONTO_DEPLOYMENT reaches an effect that declares it\" >&2; exit 1; }' 'done' "},
+					if len(_secrets) > 0 {"'for k in \(strings.Join(_secrets, " ")); do' '  eval \"v=\\${$k:-}\"' '  [ -n \"$v\" ] || { echo \"appliance: $k is required: an effect declares it\" >&2; exit 1; }' 'done' "},
+				], "")
 
 				// The seal key is the deployment's own: the repository's development
 				// one is the local stack's alone. The airlock refuses it by its id at
@@ -1424,6 +1449,7 @@ import (
 						manual: true
 						// mecha's extensions image, which the runtime's targets are not.
 						build: additional_contexts: "libraries_mecha-extensions-image": B._mechaContexts["libraries_mecha-extensions-image"]
+						if _deployed {build: args: PRONTO_DEPLOYMENT: "${PRONTO_DEPLOYMENT:-}"}
 						ports: ["${PORT:-8080}:${PORT:-8080}"]
 						image: "${BAYT_DOCKER_REPOSITORY:-ghcr.io/bonisoft3/\(B.meta.app)}:${BAYT_IMAGE_TAG:-latest}"
 					}
@@ -1467,6 +1493,13 @@ import (
 								{from: {name: core.lock.images.deno_bin}, srcs: ["/deno"], dst: "/usr/local/bin/deno"},
 								{from: {ref: ":auth"}, srcs: ["/app"], dst: "/app"},
 								{from: {ref: ":auth"}, srcs: ["/deno-dir"], dst: "/deno-dir"},
+								// The base's auth reads config.json in its working directory,
+								// the appliance's, so the overlay names no auth
+								// (release-docker.test.ts).
+								{from: {ref: ":auth"}, srcs: ["/auth/config.json"], dst: B.cluster.meta.config},
+								// The siblings its deployment.ts imports, where it imports them.
+								{from: {ref: ":auth"}, srcs: ["/airlock/"], dst: "/airlock/"},
+								{from: {ref: ":auth"}, srcs: ["/compute/"], dst: "/compute/"},
 							]},
 							// pgroll, its runner and the program's forward migrations, from the
 							// image compose's migrate service runs.
@@ -1766,38 +1799,46 @@ import (
 								"""#,
 							"RUN chmod 755 /usr/local/bin/appliance-external-initdb.sh /usr/local/bin/appliance-initdb.sh",
 							#"RUN sed -Ei 's|http://127\.0\.0\.1:\$\{CADDY_HTTP_PORT:-[0-9]+\}/health|http://127.0.0.1:${PORT:-8080}/health|g' /.bayt/process-compose.yaml"#,
-							// The local stack's word that it is the local stack, which the
-							// base's airlock carries for launch@host, goes from the image.
-							if _effects {#"RUN grep -v AIRLOCK_SEAL_DEV /.bayt/process-compose.yaml > /tmp/process-compose.yaml && mv /tmp/process-compose.yaml /.bayt/process-compose.yaml"#},
-							for e in B.cluster.state.effects if e.bridge != _|_ for b in _bridges if e.bridge == b.name {
-								let act = [if b.action != _|_ {"/actions/\(b.action)"}, ""][0]
-								let old = "http://\(b.container):\(b.port)\(act)"
-								let new = "http://\(b.container):\(b.appliance.port)\(act)"
-								#"RUN nu -c 'let f = "/dapr/airlock/\#(e.name).yaml"; let b = (open $f); if $b.spec.baseUrl != "\#(old)" { error make {msg: "appliance: unexpected bridge endpoint in \#(e.name)"} }; $b | upsert spec.baseUrl "\#(new)" | to yaml | save -f $f'"#
-							},
+							// The local stack's word that it is the local stack, and its dev
+							// deployment, which the base's airlock, daprd and auth carry for
+							// launch@host, go from the image.
+							if _deployed {#"RUN grep -v -e AIRLOCK_SEAL_DEV -e PRONTO_DEPLOYMENT=dev /.bayt/process-compose.yaml > /tmp/process-compose.yaml && mv /tmp/process-compose.yaml /.bayt/process-compose.yaml"#},
+							// The deployment the release that builds the image names
+							// (release@docker's rule sets it), which a start may override.
+							if _deployed {"ARG PRONTO_DEPLOYMENT"},
+							if _deployed {"RUN case \"$PRONTO_DEPLOYMENT\" in \(strings.Join(B.meta.dockerDeployments, "|"))) ;; *) echo \"release-docker: PRONTO_DEPLOYMENT is '$PRONTO_DEPLOYMENT': release@docker names the deployment the appliance runs as, one of \(strings.Join(B.meta.dockerDeployments, " "))\" >&2; exit 1;; esac"},
+							if _deployed {"ENV PRONTO_DEPLOYMENT=$PRONTO_DEPLOYMENT"},
 							// The extensions came with compute's image: it installs none at start.
 							if _compute {"RUN --network=none deno check --cached-only --frozen --config /compute-app/deno.json /compute-app/main.ts /compute-app/cage.ts /compute-app/step-worker.ts && touch /compute-app/extensions/\(mecha.#DuckdbExtensionsMarker)"},
 							if _risingwave {
 								#"RUN nu -c 'let f = "/.bayt/process-compose.yaml"; open $f | upsert processes.compute.depends_on.risingwave {condition: "process_healthy"} | upsert processes.compute.availability.exit_on_end true | if ("transform" in $in.processes) { update processes.transform.entrypoint {|p| $p.processes.transform.entrypoint | each {|a| $a | str replace " ($$cdir | path join '\''events.yaml'\'')" "" } } } else { $in } | to yaml | save -f $f'"#
 							},
-							// A release turns on the providers the program offers, which the
-							// local stack leaves off (mecha's OIDC_PROVIDERS). Rewrite the
-							// base file instead of merging `auth` via the overlay:
-							// process-compose v1.122.0 drops base env entries whose value
-							// contains `=` (such as OIDC_GOOGLE_AUTHORIZE_PARAMS) when
-							// merging a process across `-f` files.
-							if len(B.cluster.capabilities.signIn) > 0 {
-								let _providers = strings.Join([for p, _ in B.cluster.capabilities.signIn {p}], ",")
-								#"RUN nu -c 'let f = "/.bayt/process-compose.yaml"; open $f | update processes.auth.environment {|p| $p.processes.auth.environment | where {|x| not ($x | str starts-with "OIDC_PROVIDERS=") } | append "OIDC_PROVIDERS=${OIDC_PROVIDERS:-\#(_providers)}" } | to yaml | save -f $f'"#
-							},
 							// Point base processes at PRONTO_* DB variables so external PGHOST
 							// rewires them without merging across process-compose -f files.
-							#"RUN nu -c 'let f = "/.bayt/process-compose.yaml"; let doc = (open $f); let procs = ($doc.processes | items {|k, v| let e = ($v | get -o environment); let next = (if $e == null { $v } else if $k in ["auth" "migrate" "conduit" "compute" "airlock"] { $v | upsert environment ($e | where {|x| not ($x | str starts-with "DATABASE_URL=") } | append "DATABASE_URL=${PRONTO_ADMIN_DB_URL}") } else if $k == "electric" { $v | upsert environment ($e | where {|x| not (($x | str starts-with "ADMIN_DATABASE_URL=") or ($x | str starts-with "DATABASE_URL=")) } | append ["ADMIN_DATABASE_URL=${PRONTO_ADMIN_DB_URL}" "DATABASE_URL=${PRONTO_ELECTRIC_DB_URL}"]) } else if $k == "crud" { $v | upsert environment ($e | where {|x| not ($x | str starts-with "PGRST_DB_URI=") } | append "PGRST_DB_URI=${PRONTO_CRUD_DB_URI}") } else if $k in ["timer-check" "airlock-upgrade"] { $v | upsert environment ($e | where {|x| not (($x | str starts-with "PGHOST=") or ($x | str starts-with "PGPORT=") or ($x | str starts-with "PGDATABASE=") or ($x | str starts-with "PGUSER=") or ($x | str starts-with "PGPASSWORD=")) } | append ["PGHOST=${PRONTO_PGHOST}" "PGPORT=${PRONTO_PGPORT}" "PGDATABASE=${POSTGRES_DB}" "PGUSER=${POSTGRES_USER}" "PGPASSWORD=${POSTGRES_PASSWORD}"]) } else { $v }); {key: $k, val: $next} } | reduce -f {} {|it, acc| $acc | insert $it.key $it.val }); $doc | upsert processes $procs | to yaml | save -f $f'"#,
+							#"RUN nu -c 'let f = "/.bayt/process-compose.yaml"; let doc = (open $f); let procs = ($doc.processes | items {|k, v| let e = ($v | get -o environment); let next = (if $e == null { $v } else if $k in ["auth" "migrate" "conduit" "compute" "airlock" "rclone-s3"] { $v | upsert environment ($e | where {|x| not ($x | str starts-with "DATABASE_URL=") } | append "DATABASE_URL=${PRONTO_ADMIN_DB_URL}") } else if $k == "electric" { $v | upsert environment ($e | where {|x| not (($x | str starts-with "ADMIN_DATABASE_URL=") or ($x | str starts-with "DATABASE_URL=")) } | append ["ADMIN_DATABASE_URL=${PRONTO_ADMIN_DB_URL}" "DATABASE_URL=${PRONTO_ELECTRIC_DB_URL}"]) } else if $k == "crud" { $v | upsert environment ($e | where {|x| not ($x | str starts-with "PGRST_DB_URI=") } | append "PGRST_DB_URI=${PRONTO_CRUD_DB_URI}") } else if $k in ["timer-check" "airlock-upgrade"] { $v | upsert environment ($e | where {|x| not (($x | str starts-with "PGHOST=") or ($x | str starts-with "PGPORT=") or ($x | str starts-with "PGDATABASE=") or ($x | str starts-with "PGUSER=") or ($x | str starts-with "PGPASSWORD=")) } | append ["PGHOST=${PRONTO_PGHOST}" "PGPORT=${PRONTO_PGPORT}" "PGDATABASE=${POSTGRES_DB}" "PGUSER=${POSTGRES_USER}" "PGPASSWORD=${POSTGRES_PASSWORD}"]) } else { $v }); {key: $k, val: $next} } | reduce -f {} {|it, acc| $acc | insert $it.key $it.val }); $doc | upsert processes $procs | to yaml | save -f $f'"#,
 							// A bridge's port is no port an appliance process takes, the ones bayt
 							// assigns the app included, and no other bridge's.
 							if len(_bridges) > 0 {
 								#"RUN ports="\#(strings.Join([for _, a in _containers {"\(a.port)"}], " "))"; for p in $ports; do if grep -Eq ":-$p\}" /.bayt/process-compose.yaml; then echo "appliance: bridge port $p is one an appliance process takes; name another" >&2; exit 1; fi; done; dup="$(printf '%s\n' $ports | sort | uniq -d)"; if [ -n "$dup" ]; then echo "appliance: bridges share port $dup" >&2; exit 1; fi"#
 							},
+							// process-compose pastes ${VAR} into a file's text before it parses
+							// the YAML, and never expands an environment entry later: each entry
+							// that names one becomes a literal block, which takes any value but a
+							// newline (a password ending in `:` made its entry a mapping).
+							#"""
+								COPY <<'BLOCK_ENV' /usr/local/lib/block-env.nu
+								def main [f: string] {
+								  let doc = (open $f)
+								  let pasted = ($doc.processes | values | each {|v| $v | get -o environment | default [] } | flatten | where {|e| $e | str contains '${' } | uniq)
+								  let procs = ($doc.processes | items {|k, v| {key: $k, val: (if ($v | get -o environment) == null { $v } else { $v | update environment {|p| $p.environment | each {|e| let i = ($pasted | enumerate | where item == $e | get -o 0.index); if $i == null { $e } else { $"PC_ENV_BLOCK_($i)" } } } })} } | reduce -f {} {|it, acc| $acc | insert $it.key $it.val })
+								  $doc | upsert processes $procs | to yaml | lines | each {|l|
+								    let m = ($l | parse -r '^(?<ind> *)- PC_ENV_BLOCK_(?<i>[0-9]+)$')
+								    if ($m | is-empty) { $l } else { $"($m.0.ind)- |-\n($m.0.ind)  ($pasted | get ($m.0.i | into int))" }
+								  } | str join "\n" | $in + "\n" | save -f $f
+								}
+								BLOCK_ENV
+								"""#,
+							"RUN nu /usr/local/lib/block-env.nu /.bayt/process-compose.yaml && nu /usr/local/lib/block-env.nu /.bayt/process-compose.appliance.yaml",
 							// Every edit above leaves a Caddyfile the door can load, or the image fails here.
 							"RUN ELECTRIC_SECRET=validation-only caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile",
 						]

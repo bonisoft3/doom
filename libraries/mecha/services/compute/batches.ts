@@ -15,7 +15,11 @@ export type BatchSpec = {
 	capture(client: pg.PoolClient, prepared?: unknown): Promise<unknown>;
 	captured?(inputs: unknown): Promise<void>;
 	supersedeOnForeignKey?: boolean;
-	calculate(inputs: unknown): Promise<unknown>;
+	// `progress.publish` commits part of the output before the batch settles,
+	// each body in its own transaction under the batch lock.
+	calculate(inputs: unknown, progress?: Progress): Promise<unknown>;
+	// Whether an earlier attempt already committed part of this capture.
+	published?(inputs: unknown): Promise<boolean>;
 	stage?(
 		client: pg.PoolClient,
 		output: unknown,
@@ -26,6 +30,9 @@ export type BatchSpec = {
 	publish(client: pg.PoolClient, output: unknown): Promise<void>;
 	release?(inputs: unknown, output: unknown): Promise<void>;
 	discard?(output: unknown): Promise<void>;
+};
+export type Progress = {
+	publish(body: (client: pg.PoolClient) => Promise<void>): Promise<void>;
 };
 export type Batches = {
 	invalidate(tables?: string[]): Promise<void>;
@@ -698,10 +705,17 @@ export async function openBatches(
 				});
 				return;
 			}
-			const output = await claim.spec.calculate(claim.inputs);
+			let output: unknown;
 			let settled = false;
+			let committed = false;
 			try {
 				try {
+					output = await claim.spec.calculate(claim.inputs, {
+						publish: async (body) => {
+							await transaction(db, body);
+							committed = true;
+						},
+					});
 					const settleClaim = async (client: pg.PoolClient) => {
 						await settleWork(client, key, "done", {});
 						await client.query(
@@ -779,9 +793,13 @@ export async function openBatches(
 						});
 					}
 				} catch (error) {
+					// Committed slices, from this attempt or an earlier one, await
+					// this capture's completion hook; a successor with no change of
+					// its own would never run it.
 					if (
 						claim.spec.supersedeOnForeignKey === false ||
-						!(error instanceof pg.DatabaseError) || error.code !== "23503"
+						!(error instanceof pg.DatabaseError) || error.code !== "23503" ||
+						committed || await claim.spec.published?.(claim.inputs)
 					) {
 						throw error;
 					}
@@ -807,7 +825,7 @@ export async function openBatches(
 				}
 				settled = true;
 			} finally {
-				if (!settled) await claim.spec.discard?.(output);
+				if (!settled && output !== undefined) await claim.spec.discard?.(output);
 			}
 			await claim.spec.release?.(claim.inputs, output);
 		},

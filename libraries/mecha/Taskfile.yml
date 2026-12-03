@@ -67,7 +67,7 @@ tasks:
     dir: services/auth
     cmds:
       - mise x -- deno check --frozen main.ts main_test.ts
-      - mise x -- deno test --frozen oidc_test.ts handles_test.ts
+      - mise x -- deno test --frozen --allow-read --allow-write --allow-env oidc_test.ts handles_test.ts deployment_test.ts
 
   test:browser:
     desc: "browser PostgREST reads under their request scopes"
@@ -79,7 +79,7 @@ tasks:
     desc: "what a cluster refuses of its initdb steps, and which services its change feed brings"
     cmds:
       # mise x puts the real tool bin dir on PATH — see cue:generate.
-      - mise x -- deno test --no-config --no-lock --allow-read --allow-run=cue cluster_test.ts
+      - mise x -- deno test --no-config --no-lock --allow-read --allow-write --allow-env --allow-run=cue,nu cluster_test.ts
 
   test:isolate:
     desc: "the host an isolate hatch's build runs behind: its module's process, sandboxed, replaced when a call outlives its deadline"
@@ -139,7 +139,7 @@ tasks:
     desc: "airlock service: re-entry, the manifest, the handler's cage and its one door out, the poke, Graphile's initdb step"
     dir: services/airlock
     cmds:
-      - mise x -- deno test --frozen --unstable-worker-options --allow-read --allow-write --allow-env --allow-sys --allow-run reentry_test.ts handler_test.ts admit_test.ts tsbifrost_test.ts white-background_test.ts blobs_test.ts seal_test.ts multipart_test.ts
+      - mise x -- deno test --frozen --unstable-worker-options --allow-read --allow-write --allow-env --allow-sys --allow-run expand_test.ts config_test.ts main_test.ts reentry_test.ts handler_test.ts admit_test.ts tsbifrost_test.ts white-background_test.ts blobs_test.ts seal_test.ts multipart_test.ts
       # A read's sink is served from the test, on loopback.
       - mise x -- deno test --frozen --allow-net=127.0.0.1 --allow-read --allow-env --allow-sys read_test.ts
     sources:

@@ -28,7 +28,7 @@ class, given PGlite's assets and the tables that carry shapes:
 | `POST /auth/shape` | a shape token naming the table and the `where` the client must send | a session |
 | `/crud/*` | postgrest-js, in a transaction carrying the subject's role, `app.scopes` and `request.jwt.claims` | a session, or `anon` `GET` on a public table |
 | `GET /electric/v1/shape` | Electric's shape protocol ([`shapes.ts`](../mecha-browser/shapes.ts)) | a shape token whose `table` and `where` the request repeats, or a public table's `where` unauthenticated |
-| `/import/*` | [`DataDirectory.importing`](../pglite-workerd/src/data-directory.ts), before PGlite opens; `/import/migrate`, the release's scripts over a directory kept ([`scripts.ts`](../pglite-workerd/scripts.ts)), while nothing else runs | `IMPORT_TOKEN`, checked by the Worker: an object kept awake keeps the secrets of the version it started on |
+| `/import/*` | [`DataDirectory.importing`](../pglite-workerd/src/data-directory.ts), before PGlite opens; `/import/migrate`, the release's scripts over a directory kept ([`scripts.ts`](../pglite-workerd/scripts.ts)), while nothing else runs | an administrator of the Worker's Cloudflare account, asked of Cloudflare with their own token ([operator.ts](src/operator.ts), [decision](../../docs/decisions/2026-12-01-cloudflare-operator-imports.md)); a local runtime's static `IMPORT_TOKEN` |
 
 Tokens are HS256 under `JWT_SECRET`, with the auth service's claims and
 lifetimes ([its contract](../../services/auth/README.md)): a guest's session
@@ -146,11 +146,15 @@ gets null and counts nothing.
 
 The dispatcher runs the handler with the container's sink and cage, stows
 answered bytes in `BLOB_OBJECTS`, and calls `effectAnswer` with the outcome or
-the error, fenced by the run's number ([`dispatch.ts`](src/dispatch.ts)). A
-sink is tsbifrost, a declared origin, an origin this deployment holds in the
-dispatcher secret the effect names (`edgeOrigin: {secret}`, read at each run
-and refused unless an https origin without a path, so staging and production
-reach a vendor's sandbox and its live API from one release), or a bridge deployed on `cloudflare`: a
+the error, fenced by the run's number ([`dispatch.ts`](src/dispatch.ts)). Each
+run's sink is the one the Worker's deployment names, the section of the
+release's `config.json` its `PRONTO_DEPLOYMENT` var selects
+([`deployment.ts`](src/deployment.ts), mecha's
+[config.ts](../../services/airlock/config.ts)), its references read from the
+Worker's environment at the run and refused unless an https origin without a
+path, so staging and production reach a vendor's sandbox and its live API
+from one release; the object settles an effect the section does not reach
+without a dispatch. A sink is tsbifrost, an origin, or a bridge deployed on `cloudflare`: a
 Cloudflare Container the dispatcher owns as a Durable Object class, `Bridge<Name>`
 bound as `BRIDGE_<NAME>` ([`bridge.ts`](src/bridge.ts)), whose stub the sink's
 call goes to under the bridge's name, on the port the class holds. The

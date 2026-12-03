@@ -29,9 +29,11 @@ function connectionFacade(connection, runtime, check, onClose) {
 }
 
 /** SQL, file IO and connection lifecycle are synchronous after initialization. */
-export function createDuckDB(assets, { storage, path = '/database.duckdb', temporaryDirectory = '/tmp',
-  maxDatabaseBytes, maxTemporaryBytes, memoryLimit = storage ? '32MB' : '64MB' } = {}) {
+export function createDuckDB({ storage, path = '/database.duckdb', temporaryDirectory = '/tmp',
+  maxDatabaseBytes, maxTemporaryBytes, memoryLimit = storage ? '32MB' : '64MB', readable } = {}) {
   if (!/^\d+(?:MB|GB)$/.test(memoryLimit)) throw new Error('Invalid DuckDB memory limit')
+  // The one directory SQL may read: buffers the caller registers under it.
+  if (readable !== undefined && !/^\/[a-z0-9_-]+\/$/.test(readable)) throw new Error('Invalid DuckDB readable directory')
   if (storage) {
     if (![path, temporaryDirectory].every((value) => /^\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/.test(value)) || path.startsWith(temporaryDirectory + '/') || path === temporaryDirectory) throw new Error('Invalid DuckDB storage paths')
     for (const value of [maxDatabaseBytes, maxTemporaryBytes]) if (!Number.isSafeInteger(value) || value <= 0) throw new Error('DuckDB storage budgets must be positive safe integers')
@@ -40,19 +42,13 @@ export function createDuckDB(assets, { storage, path = '/database.duckdb', tempo
   let filesystem
   const ready = initialization.then(async () => {
     if (poisonedInitialization) throw poisonedInitialization.error
-    const bytes = await Promise.all(['json', 'icu'].map(async (name) => {
-      const response = await assets.fetch(`https://assets.invalid/${name}.bin`)
-      if (!response.ok) throw new Error(`Missing bundled DuckDB ${name}: ${response.status}`)
-      return response.arrayBuffer()
-    }))
-    duckdb.setExtensions(...bytes)
     const runtime = duckdb.createWorkerdRuntime()
     if (storage) {
       filesystem = new SqliteFilesystem(storage, { path, temporaryDirectory, maxDatabaseBytes, maxTemporaryBytes })
       filesystem.install(runtime)
     }
     const db = await duckdb.createDuckDB(
-      { mvp: { mainModule: 'unused' }, eh: { mainModule: 'unused' } },
+      { base: { mainModule: 'unused' } },
       new duckdb.VoidLogger(), runtime,
     )
     db.instantiateWasm = (imports, success) => {
@@ -68,12 +64,12 @@ export function createDuckDB(assets, { storage, path = '/database.duckdb', tempo
       await db.instantiate()
       installHeapStrings(db.mod)
       configure = () => {
-        if (storage) db.open({ path, accessMode: 3, maximumThreads: 1, useDirectIO: true })
+        if (storage) db.open({ path, temporaryDirectory, accessMode: 3, maximumThreads: 1, useDirectIO: true })
         const connection = db.connect()
         try {
-          connection.query(`LOAD '/json.duckdb_extension.wasm'; LOAD '/icu.duckdb_extension.wasm';
-          SET autoinstall_known_extensions=false; SET autoload_known_extensions=false;
+          connection.query(`SET autoinstall_known_extensions=false; SET autoload_known_extensions=false;
           ${storage ? `SET temp_directory='${temporaryDirectory}'; SET max_temp_directory_size='${maxTemporaryBytes}B'; SET disabled_optimizers='window_self_join'; SET checkpoint_threshold='1MB';` : ''}
+          ${readable ? `SET allowed_directories=['${readable}'];` : ''}
           SET enable_external_access=false; SET preserve_insertion_order=${storage ? 'false' : 'true'};
           SET TimeZone='UTC'; SET memory_limit='${memoryLimit}'; SET threads=1;`)
         } finally { connection.close() }
