@@ -11,8 +11,9 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { admitsReaderImages, verifyHttp, type EdgeHints, type EdgeRoute } from "./http-sweep.ts";
 import { verifyBrowser } from "./browser-sweep.ts";
-import { expandString } from "@bonisoft3/mecha/services/airlock/expand.ts";
-import { dispatcherSecrets, type ReachedDeployment, type References, requireSecrets, wranglerSecretNames } from "./secrets.ts";
+import { dispatcherSecrets, type References, requireSecrets, type SectionedDeployment, wranglerSecretNames } from "./secrets.ts";
+
+type ExpandString = (s: string, env: Record<string, string | undefined>, at?: string) => string;
 
 function parseArgs(args: string[]) {
   const flags: Record<string, string> = {};
@@ -111,15 +112,22 @@ async function resolveTargetUrl(
   // A deployment's domain may reference the environment (its config.json
   // section's, pronto's #Expandable), expanded as its runtime expands the rest
   // and only where it is read: a release-only variable is absent at verify.
-  const defaultDomain = () => {
-    const domain = expandString(flags["default-domain"], Deno.env.toObject(), "--default-domain");
+  const defaultDomain = async () => {
+    const raw = flags["default-domain"];
+    let domain = raw;
+    if (raw.includes("$")) {
+      const { expandString } = await import(pathToFileURL(path.join(mechaRoot(flags), "services/airlock/expand.ts")).href) as {
+        expandString: ExpandString;
+      };
+      domain = expandString(raw, Deno.env.toObject(), "--default-domain");
+    }
     if (!/^(https?:\/\/)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:\d+)?$/.test(domain)) {
       throw new Error(`--default-domain ${JSON.stringify(domain)} is no host name`);
     }
     return domain;
   };
   // A literal domain empty or malformed is refused even where it is not read.
-  if ("default-domain" in flags && !flags["default-domain"].includes("$")) defaultDomain();
+  if ("default-domain" in flags && !flags["default-domain"].includes("$")) await defaultDomain();
   // 1. Explicit --target flag
   if (flags.target) {
     return flags.target;
@@ -140,7 +148,7 @@ async function resolveTargetUrl(
   // 4. --default-domain: the verb's `--domain`, else the app's meta.domain
   // (distribution/config.cue's #DeploymentFlag)
   if ("default-domain" in flags) {
-    const domain = defaultDomain();
+    const domain = await defaultDomain();
     return domain.startsWith("http://") || domain.startsWith("https://")
       ? domain
       : `https://${domain}`;
@@ -206,10 +214,10 @@ async function appManifest(appDir: string): Promise<string | null> {
 
 /** The cloudflare deployment `--deployment` names, as its Workers join it
  * (mecha's services/airlock/config.ts). */
-export async function edgeDeployment(appDir: string, mecha: string, name: string | undefined): Promise<ReachedDeployment> {
+export async function edgeDeployment(appDir: string, mecha: string, name: string | undefined): Promise<SectionedDeployment> {
   const { deploymentNamed, parseConfig } = await import(pathToFileURL(path.join(mecha, "services/airlock/config.ts")).href) as {
     parseConfig: (text: string, at: string) => { deployments: Record<string, { target: string }> };
-    deploymentNamed: (config: unknown, name: string | undefined, target?: string) => ReachedDeployment;
+    deploymentNamed: (config: unknown, name: string | undefined, target?: string) => SectionedDeployment;
   };
   const file = path.join(appDir, "config.json");
   const config = parseConfig(await Deno.readTextFile(file), file);
@@ -238,8 +246,8 @@ async function verifyEdgeSecrets(appDir: string, mecha: string, name: string | u
   if (manifest === null) return;
   const { routedSettings } = await import(pathToFileURL(path.join(mecha, "services/airlock/ai-models.ts")).href);
   const { references } = await import(pathToFileURL(path.join(mecha, "services/airlock/expand.ts")).href) as { references: References };
-  const { ai } = JSON.parse(await Deno.readTextFile(path.join(appDir, "shell/shell.json")));
-  const declared = dispatcherSecrets(manifest, routedSettings(ai, "cloudflare"), await edgeDeployment(appDir, mecha, deploymentName), references).required;
+  const deployment = await edgeDeployment(appDir, mecha, deploymentName);
+  const declared = dispatcherSecrets(manifest, routedSettings(deployment.section.ai, "cloudflare"), deployment, references).required;
   if (declared.length === 0) return;
   if (name === undefined) throw new Error("--name names the deployment's Worker, whose airlock holds the effects' secrets");
   const workerd = path.join(mecha, "packages/pglite-workerd");

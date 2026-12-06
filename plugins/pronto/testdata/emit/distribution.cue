@@ -83,7 +83,7 @@ _hostVerb: {for verb in ["launch", "integrate"] {(verb): "def --wrapped host-ver
 _bundleGate: {priority: -2, cmds: [{do: "\(_omnishellBundle); omnishell-bundle"}]}
 _bundleGates: {
 	build:     {default: true, platforms: []}
-	launch:    {default: true, platforms: ["host", "compose", "cloudflare"]}
+	launch:    {default: true, platforms: ["host", "compose"]}
 	integrate: {default: true, platforms: ["host"]}
 	release:   {default: false, platforms: ["pages", "cloudflare"]}
 }
@@ -133,6 +133,20 @@ gcpVerifyLiveTarget: strings.Contains(_project.verifyGcp, "SAY_VERIFY_ARGS_TARGE
 gcpVerifyDomain:     strings.Contains(_project.verifyGcp, "'SAY_VERIFY_ARGS_DOMAIN' in $env") & true
 gcpVerifyHttp:       strings.Contains(_project.verifyGcp, "verify verify.ts") & true
 gcpVerifyDrivers:    strings.Contains(_project.verifyGcp, "gcp verify.nu") & true
+// Regression: verify@<k8s deployment> stating no domain and a browser verify
+// of gcp checked meta.domain, the app's public host, not the deployment's.
+// k8s's is the domain its rule hands it, gcp's the address the drivers run at.
+_publicDomain:      dist.#Project & {domain: "public.example"}
+k8sVerifyNoDefault: strings.Contains(_publicDomain.verifyK8s, "public.example") & false
+gcpVerifyNoDefault: strings.Contains(_publicDomain.verifyGcp, "public.example") & false
+gcpBrowserAddress:  strings.Contains(_project.verifyGcp, "['--target' (run-mise exec -- nu ($pronto | path join gcp verify.nu) address | str trim)]") & true
+verifyPassesMecha: [
+	strings.Contains(_project.verifyPages, "--mecha "),
+	strings.Contains(_project.verifyEdge, "--mecha "),
+	strings.Contains(_project.verifyK8s, "--mecha "),
+	strings.Contains(_project.verifyGcp, "--mecha "),
+	strings.Contains(_project.checks.types, "'verify/*.ts'"),
+] & [true, true, true, true, true]
 
 _nativeApp: pronto.#App & {
 	for k, v in _code if k != "capabilities" {(k): v}

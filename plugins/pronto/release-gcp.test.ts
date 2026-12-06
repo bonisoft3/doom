@@ -2,6 +2,7 @@
 // containers share localhost, beside Cloud SQL, and the Job that builds its
 // schema. Rendered here as release@gcp renders them, so no project is touched.
 import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert@1.0.11";
+import { fileURLToPath } from "node:url";
 import { cue, paymentProgram } from "./effects-fixtures.ts";
 
 const digest = (c: string) => "sha256:" + c.repeat(64);
@@ -104,7 +105,7 @@ Deno.test("the service is one instance at most and none at rest", async () => {
   assertEquals(JSON.parse(a["run.googleapis.com/container-dependencies"]).caddy, ["crud", "auth", "electric"]);
 });
 
-Deno.test("initdb builds the schema once, and its re-runnable steps every release, over the Cloud SQL socket", async () => {
+Deno.test("initdb builds the schema once and checks generated steps for changes over the Cloud SQL socket", async () => {
   const r = await built(release(), "job");
   assertEquals(r.success, true, r.stderr);
   assertEquals(r.value.spec.template.metadata.annotations["run.googleapis.com/cloudsql-instances"], "brawl-chess:us-central1:battlechess-db");
@@ -115,7 +116,7 @@ Deno.test("initdb builds the schema once, and its re-runnable steps every releas
   // A guard the app changed reaches a database built before it (a friend's
   // refused seat, found in production), and so does a new entity's table.
   assertStringIncludes(c.command[2], `for f in /docker-entrypoint-initdb.d/005_create_tables.sql /docker-entrypoint-initdb.d/006_policies.sql /docker-entrypoint-initdb.d/007_txid.sql /docker-entrypoint-initdb.d/008_publication.sql /docker-entrypoint-initdb.d/[0-7][0-9][0-9]_machines.sql /docker-entrypoint-initdb.d/[0-7][0-9][0-9]_mecha_actors.sql /docker-entrypoint-initdb.d/802_signals.sql; do`);
-  assertStringIncludes(c.command[2], `for f in "\${replayed[@]}"; do psql -v ON_ERROR_STOP=1 -Xq -f "$f"; done\nelse`);
+  assertStringIncludes(c.command[2], `pronto_generated_set apply "\${replayed[@]}"\nelse`);
   // Cloud SQL's postgres is no superuser: without the roles granted, PostgREST
   // cannot switch into anon on the first request (found on a real instance).
   assertStringIncludes(c.command[2], String.raw`GRANT \"anon\", \"app_user\", \"service\" TO postgres WITH INHERIT FALSE, SET TRUE`);
@@ -330,6 +331,70 @@ Deno.test("the released app's names are unchanged by previews", async () => {
   assertEquals(r.value.preview, undefined);
 });
 
+// Two gcp deployments of one app both released GCP.name's service, instance
+// and secrets, the second over the first. Each is named for its deployment
+// now; the one running as the app keeps release.cue's service and domain.
+Deno.test("two deployments are two services, instances, jobs, secrets and accounts", async () => {
+  const own = await built(release(`, deployment: "battlechess", aliases: ["www.bonkchess.com"]`), "plan");
+  const sandbox = await built(release(`, deployment: "battlechess-sandbox", aliases: ["www.bonkchess.com"]`), "plan");
+  assertEquals(own.success, true, own.stderr);
+  assertEquals(sandbox.success, true, sandbox.stderr);
+  const [o, s] = [own.value, sandbox.value];
+  assertEquals([o.service, o.names.instance, o.domain, o.aliases], ["bonk-chess", "battlechess-db", "bonkchess.com", ["www.bonkchess.com"]]);
+  assertEquals([s.service, s.names.instance, s.domain, s.aliases], ["battlechess-sandbox", "battlechess-sandbox-db", undefined, []]);
+  assertEquals(s.names.serviceAccount, "battlechess-sandbox-run@brawl-chess.iam.gserviceaccount.com");
+  const named = (p: { names: Record<string, unknown> }) => {
+    const n = p.names as { instance: string; serviceAccount: string; job: string; migrateJob: string; clock: string; scrapeConfig: string; secrets: Record<string, string> };
+    return [n.instance, n.serviceAccount, n.job, n.migrateJob, n.clock, n.scrapeConfig, ...Object.values(n.secrets)];
+  };
+  assertEquals(named(o).filter((x) => named(s).includes(x)), []);
+  // One asset: both run the images the app's name keys. Codex: both
+  // deployments' gates built and read back the same `rc` tag, so one release
+  // could test and promote the other's images; each deployment's are its own.
+  assertEquals(o.registry, s.registry);
+  assertEquals([o.tag, o.candidateTag, s.tag, s.candidateTag], ["release", "candidate", "battlechess-sandbox--release", "battlechess-sandbox--candidate"]);
+  const previews = await Promise.all(["battlechess", "battlechess-sandbox"].map((d) => built(release(`, deployment: "${d}", preview: "rc"`), "plan")));
+  assertEquals(previews.map((p) => p.value.tag), ["rc", "battlechess-sandbox--rc"]);
+  // Codex: app's preview qa-release was the qa deployment's release tag,
+  // and app's preview staging-pr-32 app-staging's pr-32.
+  assertEquals(previews.map((p) => [p.value.service, p.value.names.instance]), [["bonk-chess-rc", "battlechess-rc-db"], ["battlechess-sandbox--rc", "battlechess-sandbox--rc-db"]]);
+  for (const bad of [`, deployment: "battle--chess"`, `, preview: "pr--32"`, `, preview: "release"`, `, preview: "candidate"`]) {
+    assertEquals((await built(release(bad), "plan")).success, false, bad);
+  }
+  const services = await Promise.all(["battlechess", "battlechess-sandbox"].map((d) => built(release(`, deployment: "${d}"`), "service")));
+  const images = services.map((r) => r.value.spec.template.spec.containers.map((c: { image: string }) => c.image));
+  assertEquals(images[0], images[1]);
+  assertEquals(services.map((r) => r.value.metadata.name), ["bonk-chess", "battlechess-sandbox"]);
+});
+
+// Codex: the gate's preview `rc` of battlechess was a deployment named
+// battlechess-rc, whose live database emptying the preview dropped; and a
+// deployment named as release.cue's service replaced that service.
+Deno.test("a release refuses a plan whose services or resources another deployment holds", async () => {
+  const plan = async (extra: string) => {
+    const r = await built(release(extra), "plan");
+    assertEquals(r.success, true, r.stderr);
+    return r.value;
+  };
+  const taken = async (mine: unknown, theirs: unknown) => {
+    const result = await new Deno.Command("nu", {
+      args: ["-c", `source gcp/release.nu; collisions ($env.MINE | from json) ($env.THEIRS | from json) | to json`],
+      cwd: new URL(".", import.meta.url), stdout: "piped", stderr: "piped",
+      env: { MINE: JSON.stringify(mine), THEIRS: JSON.stringify(theirs) },
+    }).output();
+    assertEquals(result.success, true, new TextDecoder().decode(result.stderr));
+    return JSON.parse(new TextDecoder().decode(result.stdout));
+  };
+  const own = await plan(`, deployment: "battlechess"`);
+  const rc = await plan(`, deployment: "battlechess", preview: "rc"`);
+  assertEquals(await taken(rc, await plan(`, deployment: "battlechess-rc"`)), ["brawl-chess/battlechess-rc"]);
+  assertEquals(await taken(await plan(`, deployment: "bonk-chess"`), own), ["brawl-chess/bonk-chess"]);
+  assertEquals(await taken(await plan(`, deployment: "battlechess-sandbox"`), own), []);
+  assertEquals(await taken(await plan(`, deployment: "battlechess", preview: "sandbox-rc"`), await plan(`, deployment: "battlechess-sandbox", preview: "rc"`)), []);
+  // A preview in a project of its own takes nothing of the release's.
+  assertEquals(await taken(await plan(`, deployment: "battlechess", preview: "rc", previewProject: "brawl-chess-previews"`), await plan(`, deployment: "battlechess-rc"`)), []);
+});
+
 // Whoever deploys previews then holds no role where the release runs.
 Deno.test("a preview in a project of previews names nothing in the release's", async () => {
   const preview = await built(release(`, previewProject: "brawl-chess-previews", preview: "pr-32"`), "plan");
@@ -366,7 +431,6 @@ Deno.test("an app with SSR render and airlock+tsbifrost AI gateway wires localho
       enabled: true,
       deployment: "snapcards",
       tsbifrost: true,
-      aiModels: "{\\"text\\":[\\"browser\\",\\"cheap\\",\\"heavy\\"]}",
       secrets: GEMINI_API_KEY: "snapcards-gemini-api-key"
     }
   }`;
@@ -382,9 +446,11 @@ Deno.test("an app with SSR render and airlock+tsbifrost AI gateway wires localho
   assertEquals(envOf(byName.render).PORT, "8091");
   assertEquals(envOf(byName.render).DOOR, "http://127.0.0.1:8080");
 
-  // tsbifrost runs on 8090 with AI_TARGET=gcp and GEMINI_API_KEY from Secret Manager
+  // tsbifrost runs on 8090 the deployment's models, its section of the
+  // config.json its image holds, with GEMINI_API_KEY from Secret Manager
   assertEquals(envOf(byName.tsbifrost).TSBIFROST_PORT, "8090");
-  assertEquals(envOf(byName.tsbifrost).AI_TARGET, "gcp");
+  assertEquals([envOf(byName.tsbifrost).PRONTO_CONFIG, envOf(byName.tsbifrost).PRONTO_DEPLOYMENT], ["/airlock/config.json", "snapcards"]);
+  assertEquals(envOf(byName.tsbifrost).AI_TARGET, undefined);
   assertEquals(envOf(byName.tsbifrost).GEMINI_API_KEY, "snapcards-gemini-api-key");
 
   // Airlock connects to Cloud SQL proxy on 127.0.0.1:5432 and tsbifrost on 127.0.0.1:8090
@@ -710,7 +776,9 @@ Deno.test("extra databases and sidecars with secrets, dependencies, extra ports 
   const jobContainer = job.value.spec.template.spec.template.spec.containers[0];
   assertEquals(jobContainer.env.find((e: { name: string }) => e.name === "EXTRA_DB_PASSWORD_KRATOS").valueFrom.secretKeyRef.name, "broker-kratos-password");
   assertEquals(jobContainer.env.find((e: { name: string }) => e.name === "EXTRA_DB_PASSWORD_HYDRA").valueFrom.secretKeyRef.name, "broker-hydra-password");
-  assertStringIncludes(jobContainer.command[2], "NOSUPERUSER NOCREATEDB NOCREATEROLE");
+  assertStringIncludes(jobContainer.command[2], "LOGIN NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION");
+  assertStringIncludes(jobContainer.command[2], "must not be superuser");
+  assert(!jobContainer.command[2].includes("NOSUPERUSER"));
   assertStringIncludes(jobContainer.command[2], 'REVOKE CONNECT ON DATABASE');
 
   const svc = await built(broker, "service");
@@ -726,4 +794,41 @@ Deno.test("extra databases and sidecars with secrets, dependencies, extra ports 
   assertEquals(hydra.env.filter((e: { name: string }) => e.name === "DSN").length, 1);
   assertEquals(hydra.env.find((e: { name: string }) => e.name === "DSN").valueFrom.secretKeyRef.name, "broker-hydra-dsn");
   assert(!plan.value.serviceYaml.includes("postgres://"));
+});
+
+// A browser verify of gcp checked meta.domain, the app's public host,
+// whatever deployment or preview it named. It is handed the address the
+// release configured the deployment for: the domain mapped to the one that
+// runs as GCP.name, another's or a preview's own run.app address.
+Deno.test("a gcp deployment's browser address is its mapped domain or its run.app address", async () => {
+  const stub = await Deno.makeTempDir();
+  await Deno.writeTextFile(`${stub}/gcloud`, "#!/bin/sh\necho 123456\n");
+  await Deno.chmod(`${stub}/gcloud`, 0o755);
+  const nu = async (script: string, cwd = new URL(".", import.meta.url)) => {
+    const out = await new Deno.Command("nu", {
+      args: ["-c", `$env.PATH = ($env.PATH | prepend '${stub}'); ${script}`], cwd, stdout: "piped", stderr: "piped",
+    }).output();
+    assertEquals(out.success, true, new TextDecoder().decode(out.stderr));
+    return new TextDecoder().decode(out.stdout).trim();
+  };
+  assertEquals(await nu(`use gcp/verify.nu [address-of]; address-of {project: "p", region: "us-central1", service: "app", domain: "app.example"}`), "https://app.example");
+  assertEquals(await nu(`use gcp/verify.nu [address-of]; address-of {project: "p", region: "us-central1", service: "app-staging--pr-3"}`), "https://app-staging--pr-3-123456.us-central1.run.app");
+  await Deno.remove(stub, { recursive: true });
+});
+
+// Codex on #2780: the GKE address rendered the release's manifests, whose
+// compose config expands every service's required variables, so a verify
+// without the release's secrets failed; and it named https where the gateway
+// serves plain HTTP. The fixtures hold release.cue alone, no compose or facts.
+Deno.test("a GKE deployment's browser address is its gateway's host, https only where the gateway terminates TLS", async () => {
+  const address = async (fixture: string) => {
+    const out = await new Deno.Command("nu", {
+      args: [fileURLToPath(new URL("./gcp/verify.nu", import.meta.url)), "address", "--name", "shop-staging"],
+      cwd: new URL(`./k8s/testdata/gke-address/${fixture}/`, import.meta.url), stdout: "piped", stderr: "piped",
+    }).output();
+    assertEquals(out.success, true, new TextDecoder().decode(out.stderr));
+    return new TextDecoder().decode(out.stdout).trim();
+  };
+  assertEquals(await address("tls"), "https://shop-staging.example.test");
+  assertEquals(await address("plain"), "http://shop-staging.example.test");
 });

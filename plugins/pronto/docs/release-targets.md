@@ -85,8 +85,8 @@ or `k8s` and is refused elsewhere: kind is `{target: "k8s", tier: "dev"}`.
 
 A deployment's configuration is the program's unified with two layers,
 `meta.tiers[<tier>]` and its own `with`. A layer is runtime configuration
-alone, effects' sinks, sign-in (`identity: {providers, broker}`) and
-`conversions`, never code, so every deployment of one target runs one asset
+alone, effects' sinks, sign-in (`identity: {providers, broker}`),
+`conversions` and its AI models (`ai`), never code, so every deployment of one target runs one asset
 and promoting one changes its configuration alone. Two layers stating one
 fact apart are refused at `generate`, naming both, so each fact has one owner.
 A sink the program states is every deployment's, which a layer may restate
@@ -104,9 +104,19 @@ meta: tiers: {
 
 Every deployment names one sink for every effect, a layer's naming exactly
 one of `origin`, `bridge` and `ai`. A bridge a layer names is one its
-deployment runs: one with a simulator on the dev tier, else one naming the
-deployment's target ([container bridges](container-bridges.md#targets)). A
+deployment runs: one with a simulator on the dev tier,
+else one naming the deployment's target ([container bridges](container-bridges.md#targets)). A
 bridge the program names is settled not deployed where it does not run.
+
+A layer's `ai` sets the deployment's models over its target's defaults, in
+`capabilities.ai.models`' shape per modality and tier, which are every
+deployment's and a layer may restate and never change (mecha's
+[AI gateway](../../../libraries/mecha/docs/capabilities.md#the-ai-gateway)): iris
+states Gemma 3 for its compose stand-in on the dev tier and Gemini for its edge
+deployments. A tier routed by a setting is a cloudflare deployment's alone,
+whose dispatcher reads it per call. A dev-tier layer's models are both the
+compose stack's and the host's; the host's own defaults are its machine's
+settings (`AI_HOST_*`), never an app's.
 
 pronto's tier policies are defaults of `meta.tiers`, which an app reads and
 overrides there (`meta: tiers: sandbox: conversions: true`): the dev tier
@@ -131,7 +141,9 @@ service turns on its section's providers and broker (mecha's
 [`deployment.ts`](../../../libraries/mecha/services/auth/deployment.ts)), its
 only source of them: `OIDC_<NAME>_*` carry each provider's client alone. The
 edge's Workers embed it, and its object reads the same section's providers and
-broker, the release handing it the variables the broker references. A section's sink is `{origin}`, `{bridge, url}`
+broker, the release handing it the variables the broker references. The AI
+gateway, tsbifrost, and the edge's dispatcher call its section's `ai`: the
+tiers `capabilities.ai` declares and the program's and layers' models. A section's sink is `{origin}`, `{bridge, url}`
 or `{ai, tier, url}`, its `url` where the daprd dials the bridge or the AI
 gateway; `{bridge, deployed: false}` where the deployment does not run the
 bridge; and `null` for a conversion a deployment sends none of.
@@ -179,11 +191,25 @@ A deployment runs as its `name`, `<meta.name>-<deployment>` unless stated,
 and one of `meta.targets`' shorthand as the app; two deployments of one target
 never share one. On cloudflare the name is its Workers' and so its data's
 ([cloudflare](#cloudflare)), which is why snapcards.fun's states `name:
-"snapcards"`. A k8s or gcp release names what it deploys by release.cue
-(`App.name` and `App.namespace`, `GCP.name`), so an app declares at most one
-deployment of each, stating no `name`: a second would release over the first. Its `domain` is the edge's `--domain` and a k8s release's
-gateway host; a gcp deployment's is release.cue's `GCP.domain`, and one stating
-its own is refused.
+"snapcards"`. A k8s release takes it as `App.name`, which release.cue only
+defaults to the app's: its namespace's and every resource's in it. A gcp release takes it as
+`GCP.deployment`: its Cloud Run service's, Cloud SQL instance's, jobs',
+secrets' and account's (`<name>-run`, so the name is 2 to 26 characters), its images
+being the app's (`GCP.name`). So a sandbox and production of either run apart.
+Its `domain` is the edge's `--domain` and a k8s release's gateway host, which
+every k8s deployment states, so `k8s` in `meta.targets` needs a declared
+deployment: unstated, the host would be `<name>.<domainSuffix>` of whichever
+cluster environment the release was given, which its verify cannot know
+without asking the cluster. On gcp
+the deployment running as `GCP.name` is served as `GCP.service` at release.cue's
+`GCP.domain` and its aliases, any other by its own name at its run.app address
+alone, and a gcp deployment stating a domain is refused. Another deployment's
+previews, image tags included, are parted from it by `--`
+(`app-staging--pr-32`), which no gcp deployment's name or preview holds. A gcp release or
+preview whose services or resources another gcp deployment holds in its project
+(`.pronto/cluster.json`'s `deploymentNames`), as `app`'s preview `rc` would
+`app-rc`'s, is refused before anything is touched; a k8s deployment's namespace
+is its name, never stated.
 
 ## What a release is
 
@@ -204,11 +230,14 @@ nothing wakes fails silently. Compose runs the cluster's own clock, and the
 cloudflare release writes its own ([below](#cloudflare)).
 
 `verify@<target>` checks a live deployment. Pages, Cloudflare, and Kubernetes
-use the HTTP and browser verification runner. GCP defaults to the compose
-integration drivers that read `APP_URL`, built and run in Cloud Build against
-the released service or a named preview. An explicit `--target`, `APP_URL`,
-`--tier`, `--headless`, or `--session` selects the HTTP and browser runner for
-GCP too. See [[release-targets#gcp]].
+use the HTTP and browser verification runner, at the deployment's domain on
+Kubernetes. GCP defaults to the compose integration drivers that read
+`APP_URL`, built and run in Cloud Build against the released service or a
+named preview. An explicit `--target`, `--domain` or `APP_URL` selects the
+HTTP and browser runner for GCP at that address, and `--tier`, `--headless` or
+`--session` selects it at the deployment's own (`gcp/verify.nu address`): the
+address the drivers are run against, or on GKE its Gateway's host. See
+[[release-targets#gcp]].
 
 ## A release is its entry
 
@@ -355,8 +384,8 @@ a broken release, for a program with:
 
 - an agent presenter, which reads its pinned scripts and files through its own
   seat, past the document's shim;
-- a shared entity, since one user shares with nobody and the client opens a
-  keyed shape per grant, which the page's cluster does not serve;
+- a shared entity, since one user shares with nobody, and no test holds its
+  reach in the page's cluster to what the policies show;
 - a validation, which runs in plv8, and PGlite has none
   ([Jessie in the database](decisions/2026-11-05-database-jessie.md#validations));
 - a [rewrite](rewrites.md), which the container door alone applies yet. The
@@ -978,8 +1007,12 @@ What fixes its shape:
   `/cloudsql/<project>:<region>:<instance>`), though **Electric requires TCP**
   and refuses a Unix socket `PGHOST` at startup (run with a TCP proxy sidecar
   when using Cloud SQL). Schema initialization (`appliance-external-initdb.sh`)
-  supports managed non-superuser owner roles (`BYPASSRLS` on `PGUSER`, `SET`
-  grants on token roles, `REPLICATION` on `electric`, while keeping
+  supports managed non-superuser owner roles (`BYPASSRLS` on `PGUSER`, and
+  where the app runs the change feed, which reads the WAL as `PGUSER`,
+  `REPLICATION` too; on Amazon RDS and Aurora, which give replication by
+  `rds_replication` alone, initdb refuses an owner outside that role and names
+  the grant; `SET` grants on token
+  roles, `REPLICATION` on `electric`, while keeping
   `authenticator` `NOBYPASSRLS`) and re-runs idempotent definitions on start
   after first bootstrap. To run initial schema setup in a separate one-shot
   Job (for example over a Unix socket mount), run the image with entrypoint
@@ -1034,7 +1067,8 @@ development and CI.
 `verify@<target>` against the release's address, or a preview's with
 `--preview`: every service of the app's compose project that reads `APP_URL`,
 built as integrate builds it and run as integrate runs it, with `APP_URL` at
-the service's `run.app` address and nothing else of the stack up, all at once.
+the address the release configured the service for, the domain mapped to it or
+else its own `run.app` address, and nothing else of the stack up, all at once.
 They run in Cloud Build in the target's project, on 32 vCPUs, since a driver's browser
 renders in software and a 2-CPU runner timed a 3D page out; a machine whose
 network refuses `run.app` verifies all the same. A check that reads no
@@ -1062,7 +1096,7 @@ preview also deletes its setup marker so recreating it provisions resources.
 
 | compose | on GCP |
 |---|---|
-| database | Cloud SQL, PostgreSQL 18, `cloudsql.logical_decoding=on`; the app's database image builds the schema once as the Job `<app>-initdb`, over the socket Cloud Run mounts, and reapplies its re-runnable steps every release |
+| database | Cloud SQL, PostgreSQL 18, `cloudsql.logical_decoding=on`; the app's database image builds the schema once as the Job `<app>-initdb`, over the socket Cloud Run mounts, and reapplies its re-runnable steps when the initialization set changes |
 | migrate | where the app declares pgroll migrations, the same `<app>-initdb` job runs the cluster's migration runner after initdb, using a combined `schema` image; the former separate migration job is removed |
 | caddy, crud, auth, electric | containers of one Cloud Run service sharing localhost, beside the Cloud SQL Auth Proxy, caddy its ingress; at most one instance, since electric is one, and none at rest |
 | ticker | where the app runs one, one more container of the service, writing through crud with the service role's token (`<app>-service-jwt`, signed with the gateway's secret) |
@@ -1101,13 +1135,39 @@ What bit on a real instance:
   requests met "Rate exceeded".
 - **A schema initdb built is not rebuilt.** initdb runs once per database, and
   only pgroll's migrations reach one it built, with one exception: the steps
-  emit.cue writes re-runnable run again on every release. `005_create_tables`
+  emit.cue writes re-runnable run when their initialization set changes.
+  `005_create_tables`
   creates a new entity's table and leaves every other alone; `006_policies`,
   `007_txid` and `008_publication` restate every policy, trigger and
   publication; `016_mecha_actors`, or where `state.steps` places it, found
   by its suffix, replaces the mecha machines' functions and triggers, so a changed guard, rule or port reaches games already in play,
   keeping their instances, and refuses a new protocol `version`, whose
-  instances need a migration. A column added to an existing entity is still
+  instances need a migration. The initdb jobs and the Docker appliance with an
+  external database hash the names and contents of every file in
+  `/docker-entrypoint-initdb.d`, plus the ordered generated-step replay list. If that set changes, the whole
+  replay list runs in its existing order; otherwise those scripts are skipped.
+  This avoids their application-table locks on unchanged inputs, not locks
+  taken by later migration or reconciliation steps.
+
+  `_pronto_initdb.bundle` records the last successful set. Its schema and table
+  are restricted to the migration owner, and this single table is registered
+  in `mecha.rls_exempt` when the tenancy audit is installed. Other tables in
+  that schema remain subject to auditing. The hash check, replay and ledger
+  update share a session advisory lock. Another initializer waits up to
+  60 seconds before failing with an explicit contention error. Each script
+  retains its own transaction and table-lock timeouts. A failed replay does
+  not advance the hash, though earlier scripts may have committed; a retry
+  replays the idempotent set. This serializes generated replay, not whole
+  deployments or fresh database initialization.
+
+  Fresh initialization records the set after all initialization files succeed.
+  Existing databases without a set hash must apply it once; installed bytes
+  cannot be inferred safely. That first run and later changed inputs may need
+  a maintenance window. Hashes describe inputs, not database drift: a manual
+  database edit does not cause replay. Authored migrations must explicitly
+  update dependent objects when changing a database function or schema;
+  they must not rely on a later release replaying unchanged generated SQL.
+  A column added to an existing entity is still
   pgroll's: `CREATE TABLE IF NOT EXISTS` keeps the table's shape. When an app's initdb set changes
   in ways none carries (a framework upgrade restating its own steps, say),
   raising `GCP.sqlGeneration` starts it on a new, empty instance

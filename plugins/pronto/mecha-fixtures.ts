@@ -7,7 +7,7 @@ import ses from "../omnishell/interpreter/vendor/ses.umd.min.js" with { type: "t
 export const terminal = { instrument, ses };
 
 export const ROOT = new URL("../../", import.meta.url);
-export const DATABASE = "bonitao/mecha-database:0.44.0@sha256:7c92f9ae1fbf77fd540c7dfe440e65f23e91df8be49db7fe8006f02dd765b9c6";
+export const DATABASE = "bonitao/mecha-database:0.47.0@sha256:b3f42791f415a83142f226212c2e60da826601a392b59b79a826e7437f1b20df";
 export const uuid = (n: number) => `00000000-0000-0000-0000-${String(n).padStart(12, "0")}`;
 export const quote = (value: unknown) => `'${JSON.stringify(value).replaceAll("'", "''")}'::jsonb`;
 export const initial = () => ({ phase: "playing", turn: "a", a: [0, 1, 2], b: [3, 4, 5], plays: [], deadline: 9007199254740000 });
@@ -34,6 +34,18 @@ export async function run(command: string, args: string[], input?: string) {
   }
   const result = await process.output();
   return { ok: result.success, out: new TextDecoder().decode(result.stdout).trim(), err: new TextDecoder().decode(result.stderr).trim() };
+}
+
+/** Runs `code` in one process where `engines` holds each plv8 body as a function and every body shares
+ * the one `globalThis`, as calls on one plv8 connection do. `code` prints a JSON answer. */
+export async function runEngines(bodies: Record<string, string>, code: string) {
+  const result = await run("deno", ["eval", "--no-config", `
+    const bodies = JSON.parse(await new Response(Deno.stdin.readable).text());
+    const engines = Object.fromEntries(Object.entries(bodies).map(([name, body]) => [name, new Function("input", body)]));
+    ${code}
+  `], JSON.stringify(bodies));
+  if (!result.ok) throw new Error(result.err);
+  return JSON.parse(result.out);
 }
 
 /** A two-seat card machine (testdata/mecha): its chart as the compilers read

@@ -408,6 +408,17 @@ if (MANUAL) {
         .map((w) => ({ in: w.at - held, label: w.label }))
         .sort((a, b) => a.in - b.in);
     },
+    // Jumps to the soonest wait and returns the due() entries that fired, so a
+    // driver steps to the next thing that happens instead of guessing a number
+    // of milliseconds. Waits sharing the instant fire together; an empty queue
+    // returns nothing and leaves time where it is.
+    next() {
+      const queued = this.due();
+      if (queued.length === 0) return [];
+      const soonest = queued[0].in;
+      this.advance(soonest);
+      return queued.filter((d) => d.in === soonest);
+    },
     // How many draws the screen has made since the last reset: two runs that
     // drew a different number of times took different paths.
     draws: () => drawn,
@@ -452,9 +463,14 @@ const now = () => {
 // `waits` counts them. Its instant starts at `?epoch`, or where the page
 // loaded without one. Absent on the real clock, where the host keeps its own.
 const loaded = Date.now();
+// The instant an event happened, in milliseconds: every event a handler meets
+// carries it as `at`, read off this clock, so a replay hands each handler the
+// instant it had the first time.
+const instant = () => (MANUAL ? (epoch === null ? loaded : Date.parse(epoch)) + held : Date.now());
+const stamped = (event) => (event.at === undefined ? { ...event, at: instant() } : event);
 export const heldTime = MANUAL
   ? {
-    now: () => (epoch === null ? loaded : Date.parse(epoch)) + held,
+    now: instant,
     after: (ms, fire) => {
       let cancel = () => {};
       rest(ms, { kind: "cluster" }, (c) => { cancel = c; }).then(fire);
@@ -3225,6 +3241,7 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
 
     const step = async (reduce, event, depth, pause, seat, automatic = event.type === "mutation") => {
       if (held === "stopped") return;
+      event = stamped(event);
       const next = await track((async () => {
         if (held === "stopped") return;
         checkSettlement(region);
@@ -3235,7 +3252,7 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
           event = { ...event, visit: seat.visitEpoch !== visitEpoch };
           seat.visitEpoch = visitEpoch;
         }
-        const result = reduce({ context: { items, rows, params: { ...ctx.params }, locale: currentLocale, ssr: opts.mountUnits === false }, event });
+        const result = reduce({ context: { items, rows, params: { ...ctx.params }, locale: currentLocale, get timeZone() { return ctx.timeZone; }, ssr: opts.mountUnits === false }, event });
         // A promise is not a continuation command and cannot be a reduce.
         if (typeof result?.then === "function") {
           throw new Error(`handler for "${event.type}" returned a promise; a reduce returns its updates`);
@@ -3689,6 +3706,7 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
         },
       });
       const fire = (row, event, keys = eventKeys(event), preview = false) => {
+        event = stamped(event);
         const state = row[machine.field] || machine.initial;
         if (!resolveStateNode(state)) return undefined;
         try { return engine(row, event, keys, preview); }
@@ -3814,6 +3832,7 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
 
       // One event, run to completion. Nothing here awaits.
       const take = (event, keys, how = {}) => {
+        event = stamped(event);
         const row = view();
         if (!meet(row)) return false;
         // What another row's turn began is spent once this turn meets the row
@@ -3843,7 +3862,7 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
         if (result.raised !== undefined) {
           const depth = (how.depth ?? 0) + 1;
           if (depth >= STEPS) throw new Error(`handler chain did not settle in ${STEPS} steps at "${result.raised}"`);
-          const raised = { type: result.raised };
+          const raised = { type: result.raised, at: event.at };
           chart.queue.unshift({ kind: "raise", event: raised, keys: eventKeys(raised), depth, automatic: how.automatic, epoch: chart.epoch });
         }
         return true;
@@ -3936,7 +3955,7 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
         if (spec === undefined) return;
         for (const [key, t] of Object.entries(spec)) {
           const world = { items: row === undefined ? [] : [row] };
-          const ms = /^\d+$/.test(key) ? Number(key) : handlers.get(key)?.({ context: world, event: { type: "after" } });
+          const ms = /^\d+$/.test(key) ? Number(key) : handlers.get(key)?.({ context: world, event: stamped({ type: "after" }) });
           if (typeof ms !== "number") {
             throw new Error(`machine after "${key}" is neither milliseconds nor a module returning them`);
           }
@@ -3978,7 +3997,9 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
         region.addEventListener(type, (e) => {
           try {
             if (!enabled()) return;
-            const fired = { type };
+            // Stamped once, so a preview deciding the default and the turn
+            // taking the arrow read the same instant.
+            const fired = stamped({ type });
             if (type === "click") {
               const invoker = e.target?.closest?.("[command], [data-command]");
               if (invoker && region.contains(invoker)) announceCommand(e, invoker);
@@ -4653,9 +4674,14 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
       // says nothing of the rows a served document drew from the server's: the
       // adoption wiped them, and a deck's title blinked out for a second. A
       // per-row list standing in empty while its subset loads holds its served
-      // items the same way until the load settles.
-      if (first && served !== undefined && templates.length > 0 && stored.length === 0 && region.children.length > 0 &&
-          (stored.fillsIn === true || (cfg.schema?.[table]?.durability === "tab" && (await store.query(table, null, {})).length === 0))) {
+      // items the same way until the load settles. A slot over a tab row a fold
+      // states holds what it served too, until the fold has stated it; one with
+      // a data-empty-row has its row already, and binds it.
+      const underived = async () => cfg.schema?.[table]?.durability === "tab" && (await store.query(table, null, {})).length === 0;
+      if (first && served !== undefined && stored.length === 0 && region.children.length > 0 &&
+          (templates.length > 0
+            ? stored.fillsIn === true || await underived()
+            : region.dataset.emptyRow === undefined && await underived())) {
         if (stopped) return;
         finishOwn();
         return;

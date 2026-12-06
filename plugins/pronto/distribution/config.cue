@@ -6,8 +6,8 @@ import (
 	saycfg "bonisoft.org/plugins/sayt:say"
 )
 
-#Version:     "1.28.0"
-#SaytVersion: "0.49.7"
+#Version:     "1.32.0"
+#SaytVersion: "0.50.0"
 
 // Checkout-only modules: the compiler's test fixtures read omnishell beside
 // pronto, and the portable types are refreshed from the checkout's mecha
@@ -216,15 +216,21 @@ import (
 	gcp: (_run & {args: "run-mise exec -- nu ($pronto | path join gcp release.nu)"}).out
 	// Post-release verification across live deployments.
 	let _verifyDomain = (#DeploymentFlag & {verb: "VERIFY", name: "DOMAIN", flag: "--default-domain", default: P.domain, form: "joined"}).out
+	// A k8s deployment's verify rule hands it the domain it states, and gcp's
+	// address is its plan's: neither is the app's meta.domain.
+	let _givenDomain = (#DeploymentFlag & {verb: "VERIFY", name: "DOMAIN", flag: "--default-domain", default: "", form: "joined"}).out
 	let _verifyArgs = "...(if ($env.SAY_VERIFY_ARGS_TARGET? | is-empty) { [] } else { ['--target', $env.SAY_VERIFY_ARGS_TARGET] }) ...(if ($env.SAY_VERIFY_ARGS_TIER? | is-empty) { [] } else { ['--tier', $env.SAY_VERIFY_ARGS_TIER] }) ...(if ($env.SAY_VERIFY_ARGS_HEADLESS? | is-empty) { [] } else { ['--headless', $env.SAY_VERIFY_ARGS_HEADLESS] }) ...(if ($env.SAY_VERIFY_ARGS_SESSION? | is-empty) { [] } else { ['--session', $env.SAY_VERIFY_ARGS_SESSION] })"
-	verifyPages: (_run & {args: "run-mise exec -- deno run -A --config ($pronto | path join deno.json) ($pronto | path join verify verify.ts) . --platform pages \(_verifyDomain) \(_verifyArgs)"}).out
+	verifyPages: (_run & {args: "run-mise exec -- deno run -A --config ($pronto | path join deno.json) ($pronto | path join verify verify.ts) . --platform pages --mecha \(P._mecha) \(_verifyDomain) \(_verifyArgs)"}).out
 	verifyEdge:  (_run & {args: "run-mise exec -- deno run -A --config ($pronto | path join deno.json) ($pronto | path join verify verify.ts) . --platform cloudflare --mecha \(P._mecha) \(_verifyDomain) \((#DeploymentFlag & {verb: "VERIFY", name: "NAME", flag: "--name", default: P.workerName, form: "joined"}).out) \((#DeploymentFlag & {verb: "VERIFY", name: "DEPLOYMENT", env: "PRONTO_DEPLOYMENT", flag: "--deployment", default: "", form: "joined"}).out) \(_verifyArgs)"}).out
-	verifyK8s:   (_run & {args: "run-mise exec -- deno run -A --config ($pronto | path join deno.json) ($pronto | path join verify verify.ts) . --platform k8s \(_verifyDomain) \(_verifyArgs)"}).out
-	verifyGcp:   (_run & {args: "if ('SAY_VERIFY_ARGS_DOMAIN' in $env) or ([$env.SAY_VERIFY_ARGS_TARGET? $env.SAY_VERIFY_ARGS_TIER? $env.SAY_VERIFY_ARGS_HEADLESS? $env.SAY_VERIFY_ARGS_SESSION? $env.APP_URL?] | compact | any {|v| $v != \"\"}) { run-mise exec -- deno run -A --config ($pronto | path join deno.json) ($pronto | path join verify verify.ts) . --platform gcp \(_verifyDomain) \(_verifyArgs) } else { run-mise exec -- nu ($pronto | path join gcp verify.nu) }"}).out
+	verifyK8s:   (_run & {args: "run-mise exec -- deno run -A --config ($pronto | path join deno.json) ($pronto | path join verify verify.ts) . --platform k8s --mecha \(P._mecha) \(_givenDomain) \(_verifyArgs)"}).out
+	// An address given selects the browser runner there; a browser flag alone
+	// selects it at the address the drivers would run against.
+	let _gcpBrowser = "run-mise exec -- deno run -A --config ($pronto | path join deno.json) ($pronto | path join verify verify.ts) . --platform gcp --mecha \(P._mecha)"
+	verifyGcp: (_run & {args: "if ('SAY_VERIFY_ARGS_DOMAIN' in $env) or ([$env.SAY_VERIFY_ARGS_TARGET? $env.APP_URL?] | compact | any {|v| $v != \"\"}) { \(_gcpBrowser) \(_givenDomain) \(_verifyArgs) } else if ([$env.SAY_VERIFY_ARGS_TIER? $env.SAY_VERIFY_ARGS_HEADLESS? $env.SAY_VERIFY_ARGS_SESSION?] | compact | any {|v| $v != \"\"}) { \(_gcpBrowser) ...['--target' (run-mise exec -- nu ($pronto | path join gcp verify.nu) address | str trim)] \(_verifyArgs) } else { run-mise exec -- nu ($pronto | path join gcp verify.nu) }"}).out
 	checks: {
 		derive: (_run & {args: "run-mise exec -- deno run --config ($pronto | path join deno.json) --allow-read=. ($pronto | path join derive.ts) --self-test"}).out
 		// Its own tests import siblings a release of it does not carry.
-		types:    (_run & {args: "let files = do { cd $pronto; [ ...(glob --no-dir --exclude [*_test.ts *.test.ts \(strings.Join(#TestModules, " "))] '*.ts') ...(glob --no-dir 'scales/*.ts') ] }; run-mise exec -- deno check --config ($pronto | path join deno.json) ...$files"}).out
+		types:    (_run & {args: "let files = do { cd $pronto; [ ...(glob --no-dir --exclude [*_test.ts *.test.ts \(strings.Join(#TestModules, " "))] '*.ts') ...(glob --no-dir 'scales/*.ts') ...(glob --no-dir --exclude [*_test.ts *.test.ts] 'verify/*.ts') ] }; run-mise exec -- deno check --config ($pronto | path join deno.json) ...$files"}).out
 		identity: (_run & {args: "run-mise exec -- deno run --config ($pronto | path join deno.json) --allow-read --allow-run --allow-env ($pronto | path join identity.ts) check ."}).out
 		facts:    (_run & {args: "run-mise exec -- deno run --config ($pronto | path join deno.json) --allow-read --allow-run --allow-env ($pronto | path join check-facts.ts) ."}).out
 		sql:      (_run & {args: "run-mise exec -- deno run --config ($pronto | path join deno.json) --allow-read --allow-run --allow-env ($pronto | path join check-sql.ts) ."}).out

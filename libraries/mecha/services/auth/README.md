@@ -129,7 +129,12 @@ a page the door serves:
   with.
 - **A provider's FedCM sign-in with redirect fallback** (`OIDC_<NAME>_CREDENTIAL=true`,
   Google's native Web FedCM): signs in on the page with no redirect when the
-  browser supports FedCM, and falls back to `/auth/oidc/<name>/start` otherwise.
+  browser supports FedCM (sending `params: {response_type: "id_token", scope:
+  "email profile openid", ss_domain, nonce}` and unwrapping JSON `{id_token}`
+  credentials), and falls back to `/auth/oidc/<name>/start` otherwise. That
+  redirect is the code flow, and Google's token endpoint redeems a code only
+  with the client's secret, so the service refuses to start a credential
+  provider at a preset's own issuer without `OIDC_<NAME>_CLIENT_SECRET`.
   `GET /auth/oidc/<name>/nonce` keeps a random secret in this browser
   (`__Host-mecha_oidc_nonce_<name>` over HTTPS, as the state cookie is named) and
   hands the page its hash as the nonce, and `POST /auth/oidc/<name>/credential`
@@ -173,7 +178,13 @@ a page the door serves:
   subject to an `app_user` in `identity_link`, making both the first time. It
   makes the account the device's session, which stands while the provider is
   enabled under the same issuer and the link is there, and returns to
-  `return`, a same-origin path.
+  `return`, a same-origin path. For OpenID Connect providers, a callback with
+  invalid or expired state returns to `/`; one with valid state but a missing or mismatched browser verifier
+  returns to its safe `return` path. Neither redeems the code, signs anyone in,
+  nor changes cookies, so an older callback cannot cancel a newer login attempt.
+  Native state that is expired or fails verification also returns to the web
+  root: no native ticket or deep-link callback is issued, and the native app
+  remains signed out.
 - A guest's sign-in links the subject to the guest, keeping its id, suffix and
   rows and taking the provider's first name (else its whole one) where no
   account goes by it, while the guest is still one and no account holds the
@@ -322,11 +333,26 @@ bound.
   - `POST /auth/recovery/request` (requires a recent standing non-passkey session on an account that holds a passkey, a configured notification channel, and at least one independent contactable recipient) delivers the `recovery_requested` security event carrying a single-use `cancelToken` synchronously before scheduling the waiting period (`ready_at = now() + AUTH_RECOVERY_DELAY_S`, default 86400s, expiring after 7 days) and binding the initiating `session_binding`. If webhook delivery fails, it fails loudly with `503` without creating a pending recovery so the user can retry cleanly.
   - Once `ready_at <= now()` and before expiry, the initiating standing session (or a recent non-passkey session) may complete credential-recovery actions (`POST /auth/ways/passkey/verify`, `POST /auth/ways/remove`, `add` provider, or recovery code management) without fresh passkey proof; Admin refuses `recovery_code` sessions.
   - `POST /auth/recovery/cancel` cancels an active pending recovery via either `{token}` (single-use notification cancellation token, no session required) or any standing session of the account.
+- A start `POST`ed with `reauth` (plus optional `max_age` capped by the server and
+  `acr_values`)
+  or `GET /auth/oidc/<provider>/start?sync=1` reauthenticates or syncs claims for
+  the standing signed-in session (`cfg.sessionOwner`), verifying subject match
+  and freshness on callback (`reauth` always enforces `prompt=login` plus server-capped
+  `auth_time` and `acr`), calling
+  `Links.syncFor(profile, owner, way)`, refreshing the device session proof on
+  `reauth` (while leaving the session's `since` and freshness unchanged on
+  passive `?sync=1`), and redirecting to `<return>#ways=synced`. `GET /auth/oidc/<provider>/manage`
+  requires a signed-in session for a brokered provider (`OIDC_<NAME>_BROKERED=true`),
+  first verifies via an OIDC `prompt=none` (with `prompt=login` fallback on session
+  mismatch or `login_required`) that the broker's active session matches this linked
+  account, and then redirects to `<issuerHost>/settings` with `client_id`,
+  `expected_email`, and a trusted same-origin `return_to` targeting
+  `/auth/oidc/<provider>/start?sync=1&return=<path>`.
 - **Security notifications** (`mecha_auth.security_event`, `notify.ts`):
-  - Every credential addition/removal (`https://schemas.openid.net/secevent/caep/event-type/credential-change`) and recovery lifecycle transition (`https://schemas.openid.net/secevent/risc/event-type/recovery-information-changed`) records an event row in `mecha_auth.security_event` and resolves `recipients` across bound `identity_link` emails, flagging links with a distinct normalized inbox from the acting `Way` as `independent: true`.
-  - When `SECURITY_NOTIFY_URL` (with separate `SECURITY_NOTIFY_SECRET`) or `recovery.onSecurityEvent` is configured, notifications and signed Security Event Tokens are POSTed synchronously with a 5s deadline; `notified_at` is stamped on success. Post-commit notifications (`recovery_codes_generated`, `recovery_code_used`, `recovery_cancelled`, etc.) log delivery failures without blocking sign-in or cancellation. `recoverable` in `POST /auth/ways` uses `selectRecipients` to distinguish backup sign-in from passkey restoration so a single-passkey account still surfaces missing prerequisites (`recoveryPrerequisite`: `"contact"` or `"notifier"`) even after creating backup codes.
+  - Every credential addition/removal/email update (`https://schemas.openid.net/secevent/caep/event-type/credential-change`, including `email_changed` when synced claims rotate an account email) and recovery lifecycle transition (`https://schemas.openid.net/secevent/risc/event-type/recovery-information-changed`) records an event row in `mecha_auth.security_event` and resolves `recipients` across bound `identity_link` emails, flagging links with a distinct normalized inbox from the acting `Way` as `independent: true`.
+  - When `SECURITY_NOTIFY_URL` (with separate `SECURITY_NOTIFY_SECRET`) or `recovery.onSecurityEvent` is configured, notifications and signed Security Event Tokens are POSTed synchronously with a 5s deadline; `notified_at` is stamped on success. Post-commit notifications (`recovery_codes_generated`, `recovery_code_used`, `recovery_cancelled`, `email_changed`, etc.) log delivery failures without blocking sign-in or cancellation. `recoverable` in `POST /auth/ways` uses `selectRecipients` to distinguish backup sign-in from passkey restoration so a single-passkey account still surfaces missing prerequisites (`recoveryPrerequisite`: `"contact"` or `"notifier"`) even after creating backup codes. `POST /auth/ways` also attaches `manageUrl` (`/auth/oidc/:provider/manage`) on ways whose provider is `brokered`.
 
-Not built yet: unified broker-method management (Kratos email/password changes).
+Not built yet: password and phone channels, transaction proofs, and native step-up parity (Slice 5).
 
 ## Provider settings
 - `POST /auth/oidc/session` serves a native host: when `/start` ran with
@@ -362,7 +388,7 @@ and a provider whose client neither gives refuses to start:
 | `OIDC_<NAME>_CLIENT_ID` | required; `origin` makes the client the door's own origin, a public client as an issuer that registers none takes it |
 | `OIDC_<NAME>_ISSUER` | the issuer, required unless the name is a preset (`google`); setting it puts another issuer in the preset's place |
 | `OIDC_<NAME>_INTERNAL` | where this service reaches the issuer when the cluster's way differs from the reader's |
-| `OIDC_<NAME>_CLIENT_SECRET` | where the provider wants one; Google's code flow does |
+| `OIDC_<NAME>_CLIENT_SECRET` | where the provider wants one; Google's code flow does. Required with `OIDC_<NAME>_CREDENTIAL` at a preset's own issuer |
 | `OIDC_<NAME>_SCOPE` | `openid`, or the preset's |
 | `OIDC_<NAME>_AUTHORIZE_PARAMS` | further authorization parameters, URL-encoded; never one the flow sets |
 

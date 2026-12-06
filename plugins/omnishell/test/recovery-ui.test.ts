@@ -4,7 +4,7 @@ import "@test/harness";
 import { parseHTML } from "linkedom";
 import { checkApp, type Finding } from "../check-i18n.ts";
 import { CHROME_KEYS, chromeText, hasStrip } from "../interpreter/chrome.js";
-import { openRecoveryDialog, recoveryCodeStep, renderSession, renderSignin } from "../interpreter/signin.js";
+import { adoptDeviceSession, openRecoveryDialog, recoveryCodeStep, renderSession, renderSignin } from "../interpreter/signin.js";
 
 const settle = (ms = 25) => new Promise((r) => setTimeout(r, ms));
 const word = (k: string) => chromeText(k);
@@ -76,13 +76,29 @@ Deno.test("renderSession waysSection manages recovery codes, pending delayed rec
 		await settle();
 
 		const panel = box.querySelector(":scope > .shell-signin-panel") as HTMLElement;
-		const section = panel.querySelector(".shell-ways") as HTMLElement;
-		assert.equal((section.querySelector(".shell-recovery-start") as HTMLElement).hidden, false);
+		assert.equal(panel.querySelector(".shell-delete"), null, "Delete account removed from top-level popover");
+		assert.equal(panel.querySelector(".shell-ways"), null, "Ways section moved out of top-level popover");
+		const securityBtn = panel.querySelector(".shell-account-security") as HTMLElement;
+		assert(securityBtn !== null, "Account & security button sits in popover");
 
-		// Start _requestRecovery: opens panel and waits until codes generated
+		// Open Account & security dialog manually
+		securityBtn.dispatchEvent(new Ev("click", { bubbles: true }));
+		await settle();
+		assert.equal(panel.hidden, true, "opening security dialog closes popover");
+		let dialog = doc.querySelector("dialog.shell-account-dialog") as HTMLElement;
+		assert(dialog !== null && dialog.hasAttribute("open"));
+		let section = dialog.querySelector(".shell-ways") as HTMLElement;
+		assert.equal((section.querySelector(".shell-recovery-start") as HTMLElement).hidden, false);
+		assert(dialog.querySelector(".shell-danger-zone .shell-delete") !== null, "Delete account sits in isolated Danger zone");
+
+		// Close dialog, then start _requestRecovery: opens centered dialog and waits until codes generated
+		dialog.querySelector(".shell-signin-close")!.dispatchEvent(new Ev("click", { bubbles: true }));
+		await settle();
 		const reqPromise = box._requestRecovery();
 		await settle();
-		assert.equal(panel.hidden, false);
+		dialog = doc.querySelector("dialog.shell-account-dialog") as HTMLElement;
+		assert(dialog !== null && dialog.hasAttribute("open"));
+		section = dialog.querySelector(".shell-ways") as HTMLElement;
 
 		// Generate recovery codes -> reveals codes & resolves _requestRecovery
 		section.querySelector(".shell-recovery-codes-generate")!.dispatchEvent(new Ev("click", { bubbles: true }));
@@ -92,15 +108,18 @@ Deno.test("renderSession waysSection manages recovery codes, pending delayed rec
 		assert.deepEqual(revealed, ["AAAA-BBBB-CCCC-DDDD", "EEEE-FFFF-GGGG-HHHH"]);
 		assert.match(section.querySelector(".shell-recovery-codes-status")!.textContent ?? "", /10 \/ 10/);
 
-		// Revoke codes -> clears remaining, next _requestRecovery cancels when panel closes
+		// Revoke codes -> clears remaining, next _requestRecovery cancels when dialog closes
 		section.querySelector(".shell-recovery-codes-revoke")!.dispatchEvent(new Ev("click", { bubbles: true }));
 		await settle();
 		const secondReq = box._requestRecovery();
 		await settle();
-		box.querySelector(".shell-person")!.dispatchEvent(new Ev("click", { bubbles: true }));
+		dialog.querySelector(".shell-signin-close")!.dispatchEvent(new Ev("click", { bubbles: true }));
 		await assert.rejects(secondReq, (err: Error) => err.name === "AbortError");
 
-		// Delayed recovery request & cancel
+		// Delayed recovery request & cancel inside reopened security dialog
+		securityBtn.dispatchEvent(new Ev("click", { bubbles: true }));
+		await settle();
+		section = (doc.querySelector("dialog.shell-account-dialog .shell-ways") as HTMLElement);
 		section.querySelector(".shell-recovery-start")!.dispatchEvent(new Ev("click", { bubbles: true }));
 		await settle();
 		assert.equal((section.querySelector(".shell-pending-recovery") as HTMLElement).hidden, false);
@@ -110,6 +129,7 @@ Deno.test("renderSession waysSection manages recovery codes, pending delayed rec
 		assert(calls.includes("POST /auth/ways/recovery-codes"));
 		assert(calls.includes("POST /auth/recovery/request"));
 		assert(calls.includes("POST /auth/recovery/cancel"));
+		doc.querySelector("dialog.shell-account-dialog .shell-signin-close")!.dispatchEvent(new Ev("click", { bubbles: true }));
 	});
 });
 
@@ -152,10 +172,13 @@ Deno.test("recoveryCodeStep and renderSignin gate toggle handle sign-in, invalid
 			word,
 			null,
 			async () => {},
-		);
+		) as HTMLElement & { _dispose: () => void };
 		doc.body.append(plainSessionBox);
 		await settle();
-		assert.equal((plainSessionBox.querySelector(".shell-recovery-codes") as HTMLElement).hidden, true);
+		plainSessionBox.querySelector(".shell-account-security")!.dispatchEvent(new Ev("click", { bubbles: true }));
+		await settle();
+		assert.equal((doc.querySelector("dialog.shell-account-dialog .shell-recovery-codes") as HTMLElement).hidden, true);
+		plainSessionBox._dispose();
 
 		let mode: "invalid" | "held" | "ok" = "invalid";
 		globalThis.fetch = (async () => {
@@ -246,12 +269,13 @@ Deno.test("requestRecovery respects recoverable flag, rejects close-during-load 
 		resolveLoad(Response.json({ ways: [{ kind: "passkey", id: "p1", current: true }], recent: true, recovery: false, recoverable: false, recoveryCodes: { remaining: 0, total: 0 } }));
 		await settle();
 
-		// Close panel while requestRecovery load is still in flight -> must reject AbortError instead of hanging
+		// Close dialog while requestRecovery load is still in flight -> must reject AbortError instead of hanging
 		const raceReq = box._requestRecovery();
 		await settle();
-		box.querySelector(".shell-person")!.dispatchEvent(new Ev("click", { bubbles: true }));
+		doc.querySelector("dialog.shell-account-dialog .shell-signin-close")!.dispatchEvent(new Ev("click", { bubbles: true }));
 		resolveLoad(Response.json({ ways: [{ kind: "passkey", id: "p1", current: true }], recent: true, recovery: false, recoverable: false, recoveryCodes: { remaining: 0, total: 0 } }));
 		await assert.rejects(raceReq, (err: Error) => err.name === "AbortError");
+		(box as unknown as { _dispose: () => void })._dispose();
 
 		// Unconfigured extra provider returns ways.length === 2 but recoverable: false -> must still block/wait; then recoverable: true resolves
 		globalThis.fetch = (async () => Response.json({
@@ -410,16 +434,21 @@ Deno.test("requestRecovery respects recoverable flag, rejects close-during-load 
 		const revealRes = doc.body.appendChild(doc.createElement("div"));
 		const revealBox = renderSession({ token: "t1", user: { id: "u1", handle: "alice-1" } }, { ...cfg, nav: "topbar" }, fakeStore, word, null, async () => {}) as HTMLElement & {
 			_requestRecovery: () => Promise<void>;
+			_dispose: () => void;
 		};
 		revealRes.append(revealBox);
 		await settle();
-		revealBox.querySelector(".shell-recovery-codes-generate")!.dispatchEvent(new Ev("click", { bubbles: true }));
+		revealBox.querySelector(".shell-account-security")!.dispatchEvent(new Ev("click", { bubbles: true }));
+		await settle();
+		const revealDlg = doc.querySelector("dialog.shell-account-dialog") as HTMLElement;
+		revealDlg.querySelector(".shell-recovery-codes-generate")!.dispatchEvent(new Ev("click", { bubbles: true }));
 		await settle();
 		assert.deepEqual(
-			[...revealBox.querySelectorAll(".shell-recovery-codes-list code")].map((el) => el.textContent),
+			[...revealDlg.querySelectorAll(".shell-recovery-codes-list code")].map((el) => el.textContent),
 			["9999-8888-7777-6666"],
 		);
-		assert.equal(revealBox.querySelector(".shell-ways-note")?.textContent, word("chrome_recovery_failed"));
+		assert.equal(revealDlg.querySelector(".shell-ways-note")?.textContent, word("chrome_recovery_failed"));
+		revealBox._dispose();
 		revealRes.remove();
 
 		// hasStrip shows sign-in strip for recovery-only guest (one route, no brand/consent)
@@ -502,5 +531,177 @@ Deno.test("requestRecovery respects recoverable flag, rejects close-during-load 
 			globalThis.addEventListener = prevAddDisp;
 			globalThis.removeEventListener = prevRemDisp;
 		}
+	});
+});
+
+Deno.test("brokered Manage link, stale reauth action, Danger zone cancel, and #ways=synced session adoption", async () => {
+	await withDom(async (doc, Ev) => {
+		const storage = new Map<string, string>();
+		const prevStorage = globalThis.localStorage;
+		const prevHistory = globalThis.history;
+		Object.defineProperty(globalThis, "localStorage", {
+			configurable: true,
+			value: {
+				getItem: (k: string) => storage.get(k) ?? null,
+				setItem: (k: string, v: string) => storage.set(k, v),
+				removeItem: (k: string) => storage.delete(k),
+			},
+		});
+		const replaced: string[] = [];
+		Object.defineProperty(globalThis, "history", {
+			configurable: true,
+			value: {
+				state: null,
+				replaceState: (_s: unknown, _t: string, url: string) => replaced.push(url),
+			},
+		});
+		try {
+			const reauthPosts: string[] = [];
+			globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
+				const p = new URL(String(url), "https://app.test").pathname;
+				if (p === "/auth/ways") {
+					return Response.json({
+						ways: [{ kind: "provider", provider: "email", issuer: "https://id.test", sub: "s1", email: "ada@old.test", current: true, manageUrl: "/auth/oidc/email/manage" }],
+						recent: false,
+						recovery: true,
+						recoverable: false,
+						recoveryCodes: { enabled: true, remaining: 0, total: 0 },
+					});
+				}
+				if (p === "/auth/oidc/email/start" && init?.method === "POST") {
+					reauthPosts.push(String(init.body));
+					return Response.json({ to: "https://id.test/oauth2/auth?prompt=login&max_age=0" });
+				}
+				return new Response("not found", { status: 404 });
+			}) as typeof fetch;
+
+			const cfg = { app: "test", auth: { service: "/auth", providers: ["email"], recovery: { delay: "24h", codes: true } }, routes: [] };
+			const box = renderSession({ token: "t1", user: { id: "u1", handle: "ada-1", email: "ada@old.test" } }, cfg, fakeStore, word, null, async () => {}) as HTMLElement & {
+				_dispose: () => void;
+			};
+			doc.body.append(box);
+			await settle();
+			// Badge shows when recovery is needed
+			assert.equal((box.querySelector(".shell-account-badge") as HTMLElement).hidden, false);
+
+			box.querySelector(".shell-account-security")!.dispatchEvent(new Ev("click", { bubbles: true }));
+			await settle();
+			const dlg = doc.querySelector("dialog.shell-account-dialog") as HTMLElement;
+			const manageLink = dlg.querySelector("a.shell-way-manage") as HTMLAnchorElement;
+			assert(manageLink !== null && manageLink.getAttribute("href") === "/auth/oidc/email/manage?return=%2F");
+			const reauthBtn = dlg.querySelector("button.shell-way-reauth") as HTMLElement;
+			assert.equal(reauthBtn.hidden, false);
+
+			reauthBtn.dispatchEvent(new Ev("click", { bubbles: true }));
+			await settle();
+			assert.equal(reauthPosts.length, 1);
+			assert(reauthPosts[0].includes("reauth="));
+
+			// Danger zone cancel resets delete confirmation state
+			const drop = dlg.querySelector(".shell-danger-zone .shell-delete") as HTMLElement;
+			const cancel = dlg.querySelector(".shell-danger-zone .shell-delete-cancel") as HTMLElement;
+			assert.equal(cancel.hidden, true);
+			drop.setAttribute("data-confirm", "");
+			cancel.hidden = false;
+			cancel.dispatchEvent(new Ev("click", { bubbles: true }));
+			assert.equal(drop.hasAttribute("data-confirm"), false);
+			assert.equal(cancel.hidden, true);
+			box._dispose();
+
+			// #ways=synced bypasses cached localStorage check and adopts fresh session from /auth/session
+			doc.cookie = "mecha_session_hint=1";
+			storage.set("pronto-token", JSON.stringify({ token: "tok-old", user: { id: "u1", handle: "ada-1", email: "ada@old.test" } }));
+			Object.defineProperty(globalThis, "location", { configurable: true, value: new URL("https://app.test/?tab=profile#ways=synced") });
+			globalThis.fetch = (async (url: string | URL) => {
+				const p = new URL(String(url), "https://app.test").pathname;
+				if (p === "/auth/session") return Response.json({ token: "tok-new", user: { id: "u1", handle: "ada-1", email: "ada@new.test" } });
+				return Response.json([{ id: "u1" }]);
+			}) as typeof fetch;
+			const updated = await adoptDeviceSession(cfg);
+			assert.equal(updated?.user?.email, "ada@new.test");
+			assert.equal(JSON.parse(storage.get("pronto-token")!).user.email, "ada@new.test");
+			assert.deepEqual(replaced, ["/?tab=profile"]);
+
+			// P3: Account dialog relocalizes static header/close/danger-zone labels when opened after a language change.
+			const ptWord = (k: string, loc?: string) => chromeText(k, {
+				locale: loc,
+				messages: {
+					"pt-BR": {
+						chrome_account_security: "Segurança da conta",
+						chrome_close: "Fechar",
+						chrome_danger_zone: "Zona de perigo",
+						chrome_delete_account: "Excluir conta",
+						chrome_delete_start: "Excluir…",
+						chrome_delete_confirm: "Confirmar exclusão",
+						chrome_delete_keep: "Manter minha conta",
+					},
+				},
+			});
+			doc.documentElement.lang = "en";
+			globalThis.fetch = (async () => Response.json({ ways: [], recent: true, recovery: false, recoverable: true, recoveryCodes: { enabled: false, remaining: 0, total: 0 } })) as typeof fetch;
+			const locBox = renderSession({ token: "t2", user: { id: "u2", handle: "bob-2" } }, cfg, fakeStore, ptWord, null, async () => {}) as HTMLElement & { _dispose: () => void };
+			doc.body.append(locBox);
+			await settle();
+			doc.documentElement.lang = "pt-BR";
+			locBox.querySelector(".shell-account-security")!.dispatchEvent(new Ev("click", { bubbles: true }));
+			await settle();
+			const locDlg = doc.querySelector("dialog.shell-account-dialog") as HTMLElement;
+			assert.equal(locDlg.querySelector(".shell-dialog-title")?.textContent, "Segurança da conta");
+			assert.equal(locDlg.querySelector(".shell-signin-close")?.textContent, "Fechar");
+			assert.equal(locDlg.querySelector(".shell-signin-close")?.getAttribute("aria-label"), "Fechar");
+			assert.equal(locDlg.querySelector(".shell-danger-title")?.textContent, "Zona de perigo");
+			assert.equal(locDlg.querySelector(".shell-danger-about strong")?.textContent, "Excluir conta");
+			assert.equal(locDlg.querySelector(".shell-delete-ask")?.textContent, "Excluir…");
+			assert.equal(locDlg.querySelector(".shell-delete-confirm")?.textContent, "Confirmar exclusão");
+			assert.equal(locDlg.querySelector(".shell-delete-cancel")?.textContent, "Manter minha conta");
+			locBox._dispose();
+		} finally {
+			Object.defineProperty(globalThis, "localStorage", { configurable: true, value: prevStorage });
+			Object.defineProperty(globalThis, "history", { configurable: true, value: prevHistory });
+		}
+	});
+});
+
+Deno.test("the account dialog's ways: Add a way only with something to add, providers named as shown, the only way told apart from codes, and delete's answers carry its question", async () => {
+	await withDom(async (doc) => {
+		const google = { kind: "provider", provider: "google", issuer: "https://accounts.google.com", sub: "g1", email: "ada@example.test", current: true };
+		const email = { kind: "provider", provider: "email", issuer: "https://id.test", sub: "e1", email: "ada@id.test", current: false };
+		const cfg = { app: "test", auth: { service: "/auth", providers: ["google", "email"], recovery: { delay: "24h", codes: true } }, routes: [], i18n: { default: "en" } };
+		const open = async (answer: object) => {
+			globalThis.fetch = (async (url: string | URL) =>
+				new URL(String(url), "https://app.test").pathname === "/auth/ways" ? Response.json(answer) : new Response("not found", { status: 404 })) as typeof fetch;
+			const box = renderSession({ token: "t", user: { id: "u1", handle: "ada-1" } }, cfg, fakeStore, word, null, async () => {}) as HTMLElement & { _dispose: () => void };
+			doc.body.append(box);
+			await settle();
+			box.querySelector(".shell-account-security")!.dispatchEvent(new (doc.defaultView as unknown as { Event: typeof Event }).Event("click", { bubbles: true }));
+			await settle();
+			return { box, dialog: doc.querySelector("dialog.shell-account-dialog") as HTMLElement };
+		};
+
+		// The email broker is offered under its localized words, not shown as "Email" and read out as "More options".
+		let { box, dialog } = await open({ ways: [google], recent: true, recovery: true, recoveryCodes: { remaining: 0, total: 0 } });
+		const offered = dialog.querySelector('.shell-way-provider[data-provider="email"]') as HTMLElement;
+		assert.equal(offered.textContent, word("chrome_signin_email"));
+		assert.equal(offered.getAttribute("aria-label"), null, "the visible words are the button's name");
+		assert.equal((dialog.querySelector(".shell-recovery-add") as HTMLElement).hidden, false);
+		assert.equal(dialog.querySelector(".shell-way-detail")?.textContent, word("chrome_way_only"));
+		box._dispose();
+
+		// Every provider linked and no passkey to enroll here: the nudge's Add a way used to scroll to a bare heading.
+		({ box, dialog } = await open({ ways: [google, email], recent: true, recovery: true, recoveryCodes: { remaining: 0, total: 0 } }));
+		assert.equal((dialog.querySelector(".shell-way-add") as HTMLElement).hidden, true, "nothing to add, no Add a way");
+		assert.equal((dialog.querySelector(".shell-recovery-add") as HTMLElement).hidden, true, "and no shortcut to it");
+		box._dispose();
+
+		// Unused recovery codes also sign in, so the one listed way is not the only way in.
+		({ box, dialog } = await open({ ways: [google], recent: true, recovery: false, recoveryCodes: { remaining: 3, total: 10 } }));
+		assert.equal(dialog.querySelector(".shell-way-detail")?.textContent, "ada@example.test");
+		assert.equal(dialog.querySelector(".shell-way-remove"), null, "still the last listed way, still no Remove");
+
+		// Focus lands on Keep my account when deleting asks, so it names what is asked.
+		const keep = dialog.querySelector(".shell-danger-zone .shell-delete-cancel") as HTMLElement;
+		const described = (keep.getAttribute("aria-describedby") ?? "").split(" ").map((id) => doc.getElementById(id)?.textContent);
+		assert.deepEqual(described, [word("chrome_delete_title"), word("chrome_delete_body")]);
+		box._dispose();
 	});
 });

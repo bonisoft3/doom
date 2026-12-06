@@ -7,6 +7,7 @@ package pronto
 import (
 	"crypto/sha256"
 	"list"
+	"math"
 	"path"
 	"encoding/base64"
 	"encoding/json"
@@ -558,12 +559,17 @@ import (
 // A grant names a user or, where `shared.group` names a second column of the
 // grant table, a group: the membership list's group id as it is written. A
 // grant row fills one of the two columns, and which one is the grantee's type.
+//
+// `anyone: "reader"` is Drive's general access on an owned row, as a file
+// anyone finds and views: every visitor reads every row, and a row is still
+// written by its owner alone.
 #Access: {
 	scope: "private" | "folder" | "public" | "internal" | "group"
 	if scope == "private" {
 		close({
 			scope:   "private"
 			owner:   string
+			anyone?: "reader"
 			shared?: {via: string, on: string, user: string, group?: string, role?: string, writersCanShare?: bool}
 			groups?: [#GroupGrant, ...#GroupGrant]
 		})
@@ -596,6 +602,14 @@ import (
 }
 
 #Role: "reader" | "writer"
+
+// Whether every visitor reads every row of an entity with this access.
+#readByAnyone: {
+	a:   _
+	out: *false | bool
+	if a.scope == "public" {out: true}
+	if a.scope == "private" if a.anyone != _|_ {out: true}
+}
 
 // A row shared with a group it names: the group `<value of "of">:<group>`,
 // where `of` is a column of the row and its key when omitted, as Drive's
@@ -1443,7 +1457,7 @@ import (
 // audience, PGRST_JWKS and TRUSTED_*), nor a bridge's: BRIDGE_<NAME> binds a
 // container on the dispatcher Worker and BRIDGE_<NAME>_URL addresses one on
 // the mesh.
-#SecretName: =~"^[A-Z][A-Z0-9_]*$" & !~"^(SERVICE_JWT|PGRST_JWT_SECRET|PGRST_JWKS|TRUSTED_JWKS|TRUSTED_AUDIENCE|POSTGRES_PASSWORD|POSTGRES_USER|POSTGRES_DB|ELECTRIC_SECRET|ELECTRIC_PASSWORD|AUTHENTICATOR_PASSWORD|WAKE_URLS|RCLONE_[A-Z0-9_]*|REDIS_URL|CRUD_URL|MESH_EVENTS_URL|POKE_INTERVAL|DUCKSTREAM_ENGINE|COMPUTE_STATE_DIR|CADDY_TLS_HOST_PORT|WEBAUTHN_ORIGIN|WEBAUTHN_RP_ID|ANDROID_APK_KEY_HASHES|NATIVE_SCHEMES|AI_TARGET|AI_LOCAL_[A-Z0-9_]*|OIDC_[A-Z0-9_]*)$" & !~mechaCluster.#ReservedSecretName & !~"^BRIDGE_"
+#SecretName: =~"^[A-Z][A-Z0-9_]*$" & !~"^(SERVICE_JWT|PGRST_JWT_SECRET|PGRST_JWKS|TRUSTED_JWKS|TRUSTED_AUDIENCE|POSTGRES_PASSWORD|POSTGRES_USER|POSTGRES_DB|ELECTRIC_SECRET|ELECTRIC_PASSWORD|AUTHENTICATOR_PASSWORD|WAKE_URLS|RCLONE_[A-Z0-9_]*|REDIS_URL|CRUD_URL|MESH_EVENTS_URL|POKE_INTERVAL|DUCKSTREAM_ENGINE|COMPUTE_STATE_DIR|CADDY_TLS_HOST_PORT|WEBAUTHN_ORIGIN|WEBAUTHN_RP_ID|ANDROID_APK_KEY_HASHES|NATIVE_SCHEMES|AI_HOST_[A-Z0-9_]*|AI_LOCAL_[A-Z0-9_]*|OIDC_[A-Z0-9_]*)$" & !~mechaCluster.#ReservedSecretName & !~"^BRIDGE_"
 
 #ActivepiecesAlias:      string & =~"^[a-zA-Z][a-zA-Z0-9_]*$"
 #ActivepiecesPath:       string & =~"^\\./pieces/[a-zA-Z0-9_-]+(/[a-zA-Z0-9_-]+)*$"
@@ -1614,6 +1628,23 @@ import (
 	writes: [...#Write]
 }
 
+// One named control of a screen's forms, as the terminal projects it
+// (read-markup.ts `controls`): the table its form writes, the column it
+// submits, and the native constraints the browser refuses on before any
+// rule's message shows. Numeric bounds come off number and range controls
+// alone. Derived, never authored.
+#Control: {
+	table:      string
+	name:       string
+	type:       string
+	required:   bool
+	minlength?: int
+	maxlength?: int
+	min?:       number
+	max?:       number
+	step?:      number | "any"
+}
+
 #Screen: {
 	let S = self
 	hatches: *[] | [...string]
@@ -1678,13 +1709,15 @@ import (
 	// before the first export, so the first derivation cannot see it —
 	// write.ts's fixpoint re-derives after writing and re-exports until the
 	// derived file holds what the emitted markup says.
-	reads!:  [...#Read]
-	writes!: [...#Write]
-	charts!: [...#Chart]
+	reads!:    [...#Read]
+	writes!:   [...#Write]
+	charts!:   [...#Chart]
+	controls!: [...#Control]
 	if S.markup != _|_ {
-		reads:  *[] | [...#Read]
-		writes: *[] | [...#Write]
-		charts: *[] | [...#Chart]
+		reads:    *[] | [...#Read]
+		writes:   *[] | [...#Write]
+		charts:   *[] | [...#Chart]
+		controls: *[] | [...#Control]
 	}
 
 	// A component-bearing screen is authored HERE, in CUE: `markup` is the
@@ -2160,7 +2193,7 @@ import (
 				note: "Meta de-duplicates event_id between its pixel and the server, not between two server sends: a duplicate costs one doubled count"
 			}
 		}
-		bridges: ads: {container: "ads-simulator", port: 8080, simulator: {}}
+		bridges: ads: {container: "ads-simulator", port: 8080, simulator: true}
 		// Each network's API from a deployment that sends, the ads simulator
 		// standing in for both on the dev tier.
 		let origins = {
@@ -2564,23 +2597,16 @@ import (
 		seedBlobs?: dir: string
 		if seedBlobs != _|_ {blobs: true}
 
-		// First-class 3-tier AI model architecture (`browser`, `cheap`, `heavy`)
-		// with per-tier and per-release-target model overrides. Backend tiers
-		// (`cheap`, `heavy`) route through mecha's tsbifrost AI gateway; the
-		// `browser` tier runs in an `agent` worker unit via `capabilities.vendored`.
-		// On cloudflare a backend tier may be `{secret: NAME, routes: {...}}`:
-		// each deployment's NAME selects a route at each call, so staging and
-		// production differ by a setting, not a build. NAME is a dispatcher
-		// secret the publish carries or finds held, and verify asks for; a
-		// route's provider key is required only where it is selected.
+		// Three AI tiers (`device`, `cheap`, `heavy`) per modality. Backend
+		// tiers (`cheap`, `heavy`) route through mecha's tsbifrost AI gateway;
+		// the `device` tier runs in an `agent` worker unit via
+		// `capabilities.vendored`. `models` are every deployment's overrides of
+		// its target's defaults; a deployment's own are its layers' `ai`
+		// (docs/release-targets.md#layers).
 		ai?: {
-			text?:   *["browser", "cheap", "heavy"] | ([...mechaCluster.#AiTier] & list.UniqueItems())
-			image?:  *["browser", "cheap", "heavy"] | ([...mechaCluster.#AiTier] & list.UniqueItems())
+			text?:   *["device", "cheap", "heavy"] | ([...mechaCluster.#AiTier] & list.UniqueItems())
+			image?:  *["device", "cheap", "heavy"] | ([...mechaCluster.#AiTier] & list.UniqueItems())
 			models?: mechaCluster.#AiTierOverrides
-			targets?: {
-				[("browser" | "pages" | "docker" | "local" | "gcp" | "k8s" | "aws")]: mechaCluster.#AiTierOverrides
-				cloudflare?:                                                          mechaCluster.#AiEdgeOverrides
-			}
 		}
 		// Escape hatches (ir kind "hatch"): what pronto is told not to look
 		// inside. A `container` hatch withholds a service, whose definition is
@@ -2769,14 +2795,14 @@ import (
 				_topRestricted: [
 					for read in S.reads if read.kind == "live" && !read.nested
 					let en = A._entityByTable[read.table]
-					let e = A.state.entities[en] if e.server if e.access != _|_ if e.access.scope != "public" {
+					let e = A.state.entities[en] if e.server if e.access != _|_ if !(#readByAnyone & {a: e.access}).out {
 						"\(en) (\(e.access.scope))"
 					},
 				]
 				_publicServerReads: [
 					for read in S.reads if read.kind == "live"
 					let en = A._entityByTable[read.table]
-					let e = A.state.entities[en] if e.server if e.access != _|_ if e.access.scope == "public" {
+					let e = A.state.entities[en] if e.server if e.access != _|_ if (#readByAnyone & {a: e.access}).out {
 						en
 					},
 				]
@@ -3636,6 +3662,18 @@ import (
 	]
 	// A row handed to another owner leaves the previous one a grant, which the
 	// cluster writes from the row alone: its key, the grantee and the role.
+	// What anyone reads is not also shared, and nothing is composed under it:
+	// a grant, a group and a child each state a narrower reach than everyone.
+	_anyoneViolations: [
+		for n, e in A.state.entities if e.access != _|_ if e.access.scope == "private" if e.access.anyone != _|_ if e.access.shared != _|_ || e.access.groups != _|_ {
+			"entity \(n): anyone reads it, so it names no grant table and no group"
+		},
+		for n, e in A.state.entities if e.access != _|_ if e.access.scope == "folder"
+		for m, p in A.state.entities if m == e.access.parent if p.access != _|_ if p.access.scope == "private" if p.access.anyone != _|_ {
+			"entity \(n): its parent \(m) is read by anyone, and a composition takes a parent only its owner and grantees read"
+		},
+	]
+	_anyoneRefusal: [if len(_anyoneViolations) == 0 {true}, _anyoneViolations[0]][0] & true
 	_handoverViolations: [
 		if len(_groupViolations)+len(_grantViolations) == 0
 		for n, e in A.state.entities if e.access != _|_ if e.access.scope == "private" if e.access.shared != _|_
@@ -3661,7 +3699,7 @@ import (
 			others:  st.on != _|_ || st.after != _|_
 			final:   [if st.type != _|_ {st.type == "final"}, false][0]
 			states:      [for n, _ in m.states {n}]
-			exitRejects: len([if st.exit != _|_ for a in [if (st.exit & [...]) != _|_ {st.exit}, [st.exit]][0] if a.reject != _|_ {true}]) > 0
+			exitRejects: [if st.exit != _|_ {st.exit.reject != _|_ || len([for k, a in st.exit if (k & int) != _|_ if a.reject != _|_ {true}]) > 0}, false][0]
 			fallbacks: [for tr in [st.invoke.onDone, st.invoke.onError] {
 				let choices = [if (tr & string) != _|_ {[{target: tr}]}, if (tr & [...]) != _|_ {tr}, [tr]][0]
 				guarded: choices[len(choices)-1].guard != _|_
@@ -3669,7 +3707,7 @@ import (
 			arrows: [for tr in [st.invoke.onDone, st.invoke.onError]
 			for t in [if (tr & string) != _|_ {[{target: tr}]}, if (tr & [...]) != _|_ {tr}, [tr]][0] {
 				target:       t.target
-				rejects:      len([if t.actions != _|_ for a in [if (t.actions & [...]) != _|_ {t.actions}, [t.actions]][0] if a.reject != _|_ {true}]) > 0
+				rejects:      [if t.actions != _|_ {t.actions.reject != _|_ || len([for k, a in t.actions if (k & int) != _|_ if a.reject != _|_ {true}]) > 0}, false][0]
 				entryRejects: len([if m.states[t.target] != _|_ for a in m.states[t.target]._entryChecked if a.reject != _|_ {true}]) > 0
 			}]
 
@@ -3916,6 +3954,47 @@ import (
 	])
 	_behaviorRefusal: [if len(_behaviorViolations) == 0 {true}, _behaviorViolations[0]][0] & true
 
+	// A control's native constraint refuses a value before the rule's own
+	// message can show, so a control is never stricter than the field it
+	// submits: a number control over a fractional column steps by "any" or by
+	// the column's own resolution (the browser's default step of 1 refuses
+	// 1.5), and a bound a control states lies on or outside the one the
+	// field's cel admits. Laxer is the rule's to refuse, with its message.
+	_controlFields: [for sn, s in A.surface.screens for c in s.controls for en, e in A.state.entities if e.table == c.table
+		for f in e.fields if f.name == c.name {
+		screen: sn, entity: en, control: c, field: f
+		bounds: [if e.cel.bounds[c.name] != _|_ {e.cel.bounds[c.name]}, {}][0]
+	}]
+	_controlViolations: list.Concat([
+		[for x in _controlFields if x.control.type == "number" || x.control.type == "range"
+		let fractional = [if x.field.type == "double" {true}, if x.field.type == "decimal" {x.field.scale > 0}, false][0]
+		if fractional
+		let step = [if x.control.step == _|_ {1}, if x.control.step != _|_ if x.control.step == "any" {0}, if x.control.step != _|_ if x.control.step != "any" {x.control.step}][0]
+		let resolution = [if x.field.type == "decimal" {1.0 / math.Pow10(x.field.scale)}, 0][0]
+		// The browser admits min + n*step alone: a step that does not divide the
+		// column's resolution, or a min off its grid, refuses values on it.
+		let offGrid = [if step == 0 {false}, if step > resolution {true}, (resolution / step) != math.Round(resolution / step)][0]
+		let minOff = [if x.control.min == _|_ {false}, if x.field.type != "decimal" {false}, (x.control.min / resolution) != math.Round(x.control.min / resolution)][0]
+		if offGrid || minOff {
+			"screen \(x.screen) control \(x.entity).\(x.field.name) steps by \(step)\([if minOff {" from min=\(x.control.min)"}, ""][0]), a grid the \(x.field.type) it submits is not on: the browser refuses values the field admits before the rule's message shows; state step=\"any\", or a step dividing the column's resolution from a min on it"
+		}],
+		[for x in _controlFields if x.control.min != _|_ if x.bounds.intMin != _|_ if x.control.min > x.bounds.intMin {
+			"screen \(x.screen) control \(x.entity).\(x.field.name) states min=\(x.control.min), above the \(x.bounds.intMin) its cel admits: the browser refuses values the rule admits before the rule's message shows"
+		}],
+		[for x in _controlFields if x.control.max != _|_ if x.bounds.intMax != _|_ if x.control.max < x.bounds.intMax {
+			"screen \(x.screen) control \(x.entity).\(x.field.name) states max=\(x.control.max), below the \(x.bounds.intMax) its cel admits: the browser refuses values the rule admits before the rule's message shows"
+		}],
+		// A regex narrows a length the cel's size() admits, so a bound beside one
+		// is not the rule's whole answer and is not held against the control.
+		[for x in _controlFields if x.bounds.regex == _|_ if x.control.maxlength != _|_ if x.bounds.sizeMax != _|_ if x.control.maxlength < x.bounds.sizeMax {
+			"screen \(x.screen) control \(x.entity).\(x.field.name) states maxlength=\(x.control.maxlength), under the \(x.bounds.sizeMax) its cel admits: the browser refuses values the rule admits before the rule's message shows"
+		}],
+		[for x in _controlFields if x.bounds.regex == _|_ if x.control.minlength != _|_ if x.bounds.sizeMin != _|_ if x.control.minlength > x.bounds.sizeMin {
+			"screen \(x.screen) control \(x.entity).\(x.field.name) states minlength=\(x.control.minlength), above the \(x.bounds.sizeMin) its cel admits: the browser refuses values the rule admits before the rule's message shows"
+		}],
+	])
+	_controlRefusal: [if len(_controlViolations) == 0 {true}, _controlViolations[0]][0] & true
+
 	_declaredBridges: [if A.state.bridges != _|_ {A.state.bridges}, {}][0]
 	_bridgeViolations: list.Concat([
 		[for n, b in _declaredBridges if b.isolate == _|_ if A.capabilities.hatches[b.container] == _|_ {
@@ -4007,6 +4086,7 @@ import (
 		providers:   [if A.capabilities.auth != _|_ if A.capabilities.auth.providers != _|_ for p in A.capabilities.auth.providers {p}]
 		ai:          A.capabilities.ai != _|_
 		aiTiers: {if A.capabilities.ai != _|_ for m in ["text", "image"] if A.capabilities.ai[m] != _|_ {(m): A.capabilities.ai[m]}}
+		aiModels: [if A.capabilities.ai != _|_ if A.capabilities.ai.models != _|_ {A.capabilities.ai.models}, {}][0]
 		conversions: A.meta.ads.buy.conversions != _|_
 		conversionEffects: [for n in #conversionEffects if _effects[n] != _|_ {n}]
 	}
@@ -4517,8 +4597,7 @@ import (
 	raw?: _
 	meta: _
 
-	_enabled: [if S.raw != _|_ {(S.raw & null) == _|_}, false][0]
-	_isObj:   [if _enabled {(S.raw & bool) == _|_ && (S.raw & {}) != _|_}, false][0]
+	_isObj: [if S.raw != _|_ {(S.raw & {}) != _|_}, false][0]
 
 	_title: [if _isObj if S.raw.title != _|_ {S.raw.title}, if S.meta.title != _|_ {S.meta.title}, S.meta.name][0]
 	_desc:  [if _isObj if S.raw.description != _|_ {S.raw.description}, S.meta.description][0]
@@ -4557,17 +4636,17 @@ import (
 	_imgEsc:   strings.Replace(strings.Replace(_imageUrl, "&", "&amp;", -1), "\"", "&quot;", -1)
 
 	tags: [
-		if _enabled {"<meta property=\"og:type\" content=\"\(_typeEsc)\">"},
-		if _enabled {"<meta property=\"og:title\" content=\"\(_titleEsc)\">"},
-		if _enabled {"<meta property=\"og:description\" content=\"\(_descEsc)\">"},
+		"<meta property=\"og:type\" content=\"\(_typeEsc)\">",
+		"<meta property=\"og:title\" content=\"\(_titleEsc)\">",
+		"<meta property=\"og:description\" content=\"\(_descEsc)\">",
 		if _hasImage && _imageUrl != "" {"<meta property=\"og:image\" content=\"\(_imgEsc)\">"},
 		if _isObj if S.raw.imageAlt != _|_ if _hasImage && _imageUrl != "" {
 			let altEsc = strings.Replace(strings.Replace(S.raw.imageAlt, "&", "&amp;", -1), "\"", "&quot;", -1)
 			"<meta property=\"og:image:alt\" content=\"\(altEsc)\">"
 		},
-		if _enabled {"<meta name=\"twitter:card\" content=\"\(_cardEsc)\">"},
-		if _enabled {"<meta name=\"twitter:title\" content=\"\(_titleEsc)\">"},
-		if _enabled {"<meta name=\"twitter:description\" content=\"\(_descEsc)\">"},
+		"<meta name=\"twitter:card\" content=\"\(_cardEsc)\">",
+		"<meta name=\"twitter:title\" content=\"\(_titleEsc)\">",
+		"<meta name=\"twitter:description\" content=\"\(_descEsc)\">",
 		if _hasImage && _imageUrl != "" {"<meta name=\"twitter:image\" content=\"\(_imgEsc)\">"},
 		if _isObj if S.raw.site != _|_ {
 			let sEsc = strings.Replace(strings.Replace(S.raw.site, "&", "&amp;", -1), "\"", "&quot;", -1)
@@ -4581,7 +4660,7 @@ import (
 	links: strings.Join(tags, "\n")
 
 	static: [
-		if _enabled && _hasImage && !_isHttp && !_hasDotDot && !_isProtocolRelative && !_isData {
+		if _hasImage && !_isHttp && !_hasDotDot && !_isProtocolRelative && !_isData {
 			file:   _cleanImage
 			target: "/srv/\(_cleanImage)"
 			watch:  true
@@ -4641,7 +4720,7 @@ import (
 		if L.state != _|_ if L.state.entities != _|_
 		for eName, ent in L.state.entities
 		let entAccess = [for k, v in ent if k == "access" {v}, {scope: ""}][0]
-		if entAccess.scope == "public" {
+		if (#readByAnyone & {a: entAccess}).out {
 			eName
 		}
 	]
@@ -5269,25 +5348,16 @@ import (
 		P.sitemap._errors,
 	])
 
-	_hasEnvelopeInjections: P.meta.favicon != _|_ || P.hints.links != "" || P.googleTag.tag != "" || P.manifest.links != "" || P.social.links != "" || P.sitemap.tag != ""
-
-	headLinks: [
-		if !_hasEnvelopeInjections {
-			"<link rel=\"icon\" href=\"data:,\">"
-		},
-		if _hasEnvelopeInjections {
-			strings.Join([
-				for s in [
-					P.hints.links,
-					P.googleTag.tag,
-					[if P.meta.favicon != _|_ {P.favicon.links}, "<link rel=\"icon\" href=\"data:,\">"][0],
-					P.manifest.links,
-					P.social.links,
-					P.sitemap.tag,
-				] if s != "" {s}
-			], "\n")
-		},
-	][0]
+	headLinks: strings.Join([
+		for s in [
+			P.hints.links,
+			P.googleTag.tag,
+			[if P.meta.favicon != _|_ {P.favicon.links}, "<link rel=\"icon\" href=\"data:,\">"][0],
+			P.manifest.links,
+			P.social.links,
+			P.sitemap.tag,
+		] if s != "" {s}
+	], "\n")
 
 	files: {
 		if P.favicon.svgFile != "" {

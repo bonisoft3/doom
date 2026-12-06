@@ -256,7 +256,9 @@ export function localMutationPrefix(screen, cfg) {
     }
   };
   visit(screen);
-  if (Object.values(cfg.endowments ?? {}).some((value) => value?.length)) known = false;
+  // The cage's Intl answers only from the locale, zone and instant it is
+  // handed, so a module granted nothing else reads no more than its inputs.
+  if (Object.values(cfg.endowments ?? {}).some((value) => value?.some((name) => name !== "Intl"))) known = false;
   return known ? blocks : null;
 }
 
@@ -398,11 +400,11 @@ function gone(screen, cfg) {
 
 /** What a link to the page shows where it is shared: the title the head
  * already carries, its canonical address, and the language it is in. The entry
- * carries an app's social card (pronto's #socialPlan) when it declares one,
- * spelled for the app as a whole: what names this page replaces it, what
- * describes the app stands, and an og:url with no canonical to follow is the
- * app's address, never this one's, so it goes. A card image the entry names
- * from the root is absolute here, as a scraper requires. */
+ * carries the app's social card (pronto's #socialPlan), spelled for the app
+ * as a whole: what names this page replaces it, what describes the app
+ * stands, and an og:url with no canonical to follow is the app's address,
+ * never this one's, so it goes. A card image the entry names from the root is
+ * absolute here, as a scraper requires. */
 function openGraph(doc, { locale, origin }) {
   const meta = (attr, key, content) => {
     let node = doc.head.querySelector(`meta[${attr}="${key}"]`);

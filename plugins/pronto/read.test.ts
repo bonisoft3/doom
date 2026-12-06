@@ -27,30 +27,31 @@ Deno.test("a browser tier has no read mode to state", async () => {
   expect("a tab entity", await goal('{table: "goal", durability: "tab", read: "eager"}'), false, /explicit error \(_\|_ literal\)/);
 });
 
-Deno.test("an assembly screen requires its chart projection; authored markup alone has a bootstrap default", async () => {
+Deno.test("an assembly screen requires its chart and control projections; authored markup alone has a bootstrap default", async () => {
   const screen = '{name: "board", title: "Board", route: "/", reads: [], writes: [], forms: [], states: [], files: {handlers: [], adapters: []}}';
   const results = await Promise.all(
-    ([["", false], [", charts: []", true], [', markup: "<main></main>"', true]] as const).map(async ([extra, success]) => {
-      const expr = `(#Screen & ${screen.slice(0, -1)}${extra}}).charts`;
-      const output = await new Deno.Command("cue", { args: ["export", ".", "-e", expr], stdout: "piped", stderr: "piped" }).output();
-      return [success, output] as const;
-    }),
+    ([["", false, "charts"], [", charts: []", false, "controls"], [", charts: [], controls: []", true, "controls"], [', markup: "<main></main>"', true, "charts"], [', markup: "<main></main>"', true, "controls"]] as const)
+      .map(async ([extra, success, field]) => {
+        const expr = `(#Screen & ${screen.slice(0, -1)}${extra}}).${field}`;
+        const output = await new Deno.Command("cue", { args: ["export", ".", "-e", expr], stdout: "piped", stderr: "piped" }).output();
+        return [success, field, output] as const;
+      }),
   );
-  for (const [success, output] of results) {
+  for (const [success, field, output] of results) {
     const message = new TextDecoder().decode(output.stderr);
-    if (output.success !== success || (!success && !message.includes("charts"))) throw new Error(message || "a missing projection was admitted");
+    if (output.success !== success || (!success && !message.includes(field))) throw new Error(message || "a missing projection was admitted");
   }
 });
 
-Deno.test("restricted reads cannot opt into the runtime's partial private-lazy support", async () => {
+// A synced row is not judged in the tab, so a table's visibility is no
+// reason to load it whole.
+Deno.test("a restricted table is read by its views, as a public one is", async () => {
   for (const read of ["_view", '#view & {limit: 41, orders: ["n"]}', '#view & {embeds: ["note"]}']) {
-    const policy = '{table: "goal", durability: "live", access: {scope: "private", owner: "player_id"}}';
     for (const authored of [false, true]) {
-      const entity = authored ? policy.slice(0, -1) + ', read: "lazy"}' : policy;
-      const expr = `{let c = (#readCase & {reads: [${read}], goal: ${entity}}), mode: c.app.state.entities.Goal.read, reads: c.app.surface.screens.jogo.reads}`;
+      const entity = `{table: "goal", durability: "live", access: {scope: "private", owner: "player_id"}${authored ? ', read: "lazy"' : ""}}`;
+      const expr = `{let c = (#readCase & {reads: [${read}], goal: ${entity}}), mode: c.app.state.entities.Goal.read}`;
       const result = await new Deno.Command("cue", { args: ["export", "read-case.cue", "app-user.cue", "-e", expr], cwd: dir, stdout: "piped", stderr: "piped" }).output();
-      expect(`private ${read}`, { ok: result.success, out: new TextDecoder().decode(result.success ? result.stdout : result.stderr) }, !authored,
-        authored ? /conflicting values "eager" and "lazy"|conflicting values "lazy" and "eager"/ : /"eager"/);
+      expect(`private ${read}`, { ok: result.success, out: new TextDecoder().decode(result.success ? result.stdout : result.stderr) }, true, /"lazy"/);
     }
   }
 });

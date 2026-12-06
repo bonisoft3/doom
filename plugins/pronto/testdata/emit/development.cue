@@ -9,7 +9,7 @@ _developmentApp: (#readCase & {reads: [], writes: []}).app & {
 	surface: {
 		screens: {
 			jogo: files: {handlers: *[] | [...string], adapters: *[] | [...string]}
-			"another-screen": {title: "Other", route: "/other", reads: [], writes: [], charts: [], forms: [], states: [], files: {handlers: *[] | [...string], adapters: *[] | [...string]}}
+			"another-screen": {title: "Other", route: "/other", reads: [], writes: [], charts: [], controls: [], forms: [], states: [], files: {handlers: *[] | [...string], adapters: *[] | [...string]}}
 		}
 		handlers: inspect: {of: "another-screen", src: "shell/handlers/inspect.js", note: "Inspect an existing row"}
 	}
@@ -25,8 +25,8 @@ developmentAccess: _developmentConfig.access.note & {scope: "private", owner: "p
 releaseUnusedTables: json.Marshal(_releaseConfig.tables) & "[]"
 releaseUnusedHandlers: json.Marshal([for r in _releaseConfig.routes if r.screen == "jogo" {r}][0].files.handlers) & "[]"
 
-// Registration does not eagerly download unused public collections.
-developmentLazy: json.Marshal(_developmentConfig.read) & json.Marshal({goal: "lazy", player: "lazy"})
+// Registration does not eagerly download unused collections, whoever reads them.
+developmentLazy: json.Marshal(_developmentConfig.read) & json.Marshal({app_user: "lazy", goal: "lazy", note: "lazy", player: "lazy"})
 
 // Development read modes stay stable when an existing table gains a binding.
 developmentReadStability: json.Marshal(_developmentApp.#developmentRead) & json.Marshal((#readCase & {reads: [_view]}).app.#developmentRead)
@@ -52,7 +52,7 @@ developmentAdapterPrecedence: json.Marshal(_moduleRoute.files.adapters) & json.M
 developmentComposedHandler: json.Marshal(_moduleRoute.files.handlers) & json.Marshal(["shell/handlers/zebra.js", "shell/handlers/alpha.js", "shell/handlers/compose.js", "shell/handlers/inspect.js"])
 releaseModuleOrder: {handlers: json.Marshal(_releaseRoute.files.handlers), adapters: json.Marshal(_releaseRoute.files.adapters)} & {handlers: json.Marshal(_moduleApp.surface.screens.jogo.files.handlers), adapters: json.Marshal(_moduleApp.surface.screens.jogo.files.adapters)}
 
-_ambiguousApp: _moduleApp & {surface: screens: unbound: {title: "Unbound", route: "/unbound", reads: [], writes: [], charts: [], forms: [], states: [], files: {handlers: [], adapters: []}}}
+_ambiguousApp: _moduleApp & {surface: screens: unbound: {title: "Unbound", route: "/unbound", reads: [], writes: [], charts: [], controls: [], forms: [], states: [], files: {handlers: [], adapters: []}}}
 _ambiguousShell: (pronto.#shellConfig & {code: _ambiguousApp, development: true, migrations: [], floors: {}, hatch: {}, presenter: {policy: "", scripted: [], scripts: {}}, server: true, native: [], adapters: ["/omnishell/components/wallclock.js"]}).out
 // Another route's conflicting choice cannot silently choose a binding here.
 developmentAmbiguousAdapter: json.Marshal([for r in _ambiguousShell.routes if r.screen == "unbound" {r}][0].files.adapters) & json.Marshal(["shell/handlers/shared.js", "shell/handlers/zebra.js"])

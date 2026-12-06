@@ -3,13 +3,13 @@
 Pronto is a CUE module and a source distribution, not a CLI. The agent plugin
 carries installation knowledge; it is not the compiler installation.
 
-Use Pronto **1.28.0** through CUE module **1.28.1**, and Sayt **0.49.7**.
+Use Pronto **1.32.0** through CUE module **1.32.1**, and Sayt **0.50.0**.
 Verify both Pronto releases and the Sayt release exist before installation; do
 not substitute `main` or `latest` for a missing release.
 
-A finish CUE module (for example `v1.28.1`) pins and locks the preceding Pronto
-source distribution (`1.28.0`). Generated `.mise.toml` and `mise.lock` agree on
-every tool version; keep `"github:bonisoft3/pronto" = "1.28.0"` rather than
+A finish CUE module (for example `v1.32.1`) pins and locks the preceding Pronto
+source distribution (`1.32.0`). Generated `.mise.toml` and `mise.lock` agree on
+every tool version; keep `"github:bonisoft3/pronto" = "1.32.0"` rather than
 rewriting it to the CUE module tag.
 
 Bootstrap is the agent's to run, first, in the app's directory: everything it
@@ -19,8 +19,8 @@ replace it; copy from the checkout's idioms and bootstrap from the release.
 1. Download both project wrappers from the same pinned Sayt tag:
 
    ```sh
-   curl -fsSL https://raw.githubusercontent.com/bonisoft3/sayt/v0.49.7/saytw -o saytw
-   curl -fsSL https://raw.githubusercontent.com/bonisoft3/sayt/v0.49.7/saytw.ps1 -o saytw.ps1
+   curl -fsSL https://raw.githubusercontent.com/bonisoft3/sayt/v0.50.0/saytw -o saytw
+   curl -fsSL https://raw.githubusercontent.com/bonisoft3/sayt/v0.50.0/saytw.ps1 -o saytw.ps1
    chmod +x saytw
    ```
 
@@ -32,7 +32,7 @@ replace it; copy from the checkout's idioms and bootstrap from the release.
 
    ```sh
    ./saytw --script tools.nu cue mod init example.com/my-app@v0
-   ./saytw --script tools.nu cue mod get github.com/bonisoft3/pronto@v1.28.1
+   ./saytw --script tools.nu cue mod get github.com/bonisoft3/pronto@v1.32.1
    ./saytw --script tools.nu cue cmd bootstrap github.com/bonisoft3/pronto/bootstrap@v1
    ```
 
@@ -80,7 +80,8 @@ a rebuild, and nothing checks them until the next `lint` and `integrate`.
 To upgrade Pronto, run `./saytw --script tools.nu cue cmd generate ./pronto`
 after `cue mod get`: `generate` updates `.mise.toml` and `.mise.host.toml`, and
 refreshes `mise.lock` and `mise.host.lock` automatically for every roster file
-that still matches Pronto's defaults.
+that still matches Pronto's defaults. When the upgrade moves the sayt pin, the
+next `./saytw generate` also rewrites `saytw` and `saytw.ps1` to that release.
 
 When customizing a terminal, cluster, builder, or extra tool in
 `pronto/config.cue` (or split seat files, which unify the same way), run
@@ -115,8 +116,7 @@ it running. Launching again replaces the previous stack, so there is no need to
 stop one between launches; stop it when you are done, because a running stack
 holds its ports and its database.
 
-- Compose: `docker compose down -v --timeout 0 --remove-orphans` in the app's
-  directory.
+- Compose: `./saytw launch --down` in the app's directory.
 - Host tier: a ready `launch@host` prints the URL the door serves and the
   commands that reach its detached process-compose. Copy them; do not look for
   Caddy with `ss`:
@@ -125,7 +125,7 @@ holds its ports and its database.
   launch@host: serving https://localhost:<port>/
   launch@host: processes: MISE_ENV=host mise x -- process-compose -U -u <socket> process list
   launch@host: logs: MISE_ENV=host mise x -- process-compose -U -u <socket> process logs <process> -n 100
-  launch@host: stop: MISE_ENV=host mise x -- process-compose -U -u <socket> down
+  launch@host: stop: sayt launch@host --down
   ```
 
   The socket is `bayt-launch-<h>.sock` in the temporary directory (`TMPDIR`,
@@ -142,6 +142,6 @@ holds its ports and its database.
   stack is running there. process-compose's `Path not found for process compose
   config home` lines are debug noise.
 
-  `down` stops every process of the stack. The next `launch@host` removes the
-  work directory it leaves under the temporary directory. Do not hunt for and
+  `./saytw launch@host --down` stops every process of the stack and removes
+  the work directory it left under the temporary directory. Do not hunt for and
   kill the processes one by one.

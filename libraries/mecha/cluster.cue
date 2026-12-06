@@ -76,6 +76,7 @@ _blobsBinding: """
 	"""
 _whiteBackgroundTs: _ @embed(file="services/airlock/white-background.ts", type=text)
 _aiModelsTs:        _ @embed(file="services/airlock/ai-models.ts", type=text)
+_expandTs:          _ @embed(file="services/airlock/expand.ts", type=text)
 _airlockPackage:    _ @embed(file="services/airlock/package.json", type=text)
 _airlockLock:       _ @embed(file="services/airlock/deno.lock", type=text)
 
@@ -122,6 +123,10 @@ _machineTimersSql: _ @embed(file="services/ticker/machine-timers.sql", type=text
 // contrib, the PGlite a page or pgdata.ts boots (mecha-browser's
 // createDatabase) and the edge's, which links it in (pglite-workerd).
 #UnaccentSql: _ @embed(file="services/database/unaccent.sql", type=text)
+
+// The catalog and predicate of a table's stated reach (rls/reach.sql), which a
+// program that shares a row applies with its policies.
+#ReachSql: _ @embed(file="services/database/rls/reach.sql", type=text)
 
 #ScheduleMigration: "800_schedule.sql"
 
@@ -312,13 +317,15 @@ _jobKeySql: _ @embed(file="services/airlock/job_key.sql", type=text)
 	targets: *[] | [...=~#EffectName]
 	// Cloudflare Containers instance tier; unset keeps Wrangler's default.
 	instance_type?: #BridgeInstanceType
-	// What the compose cluster, the local stack launch and the checks bring up,
-	// runs in the container's place: its fields replace the container target's
-	// of the same name, so it serves under the container's name, port and
-	// networks. `{}` runs the container itself, for one that reaches nothing
-	// outside the stack. Without one the local stack starts no container for
-	// the bridge and its effects settle as not deployed on `local`.
-	simulator?: {...}
+	// What the compose cluster, the local stack launch, the checks and a
+	// dev-tier deployment run for the bridge. `true`: the container itself, a
+	// simulator already or one that reaches nothing outside the stack; a
+	// release deploys it only on the `targets` it names. A struct: a simulator image run in the container's
+	// place, whose fields replace the container target's of the same name, so
+	// it serves under the container's name, port and networks, from the image
+	// its Dockerfile names. Without one, the local stack starts no container
+	// for the bridge and its effects settle as not deployed on `local`.
+	simulator?: true | {dockerfile!: {...}, ...}
 	// How the `docker` release target's single-container appliance runs the
 	// bridge: `srcs` copied from the real container's image (built as the
 	// target `<container>-appliance`, which nothing starts here) to the same paths
@@ -470,11 +477,12 @@ _jobKeySql: _ @embed(file="services/airlock/job_key.sql", type=text)
 #TsBifrostPort: 8090
 // The keys tsbifrost calls its providers with.
 #AiProviderKeys: ["GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY"]
+// The host's models, a developer's machine's settings (services/airlock/ai-models.ts).
+#AiHostModels: ["AI_HOST_TEXT_CHEAP", "AI_HOST_TEXT_HEAVY", "AI_HOST_IMAGE_CHEAP", "AI_HOST_IMAGE_HEAVY"]
 
 #AiModality:    "text" | "image"
-#AiTier:        "browser" | "cheap" | "heavy"
+#AiTier:        "device" | "cheap" | "heavy"
 #AiBackendTier: "cheap" | "heavy"
-#AiTarget:      "browser" | "pages" | "docker" | "local" | "cloudflare" | "gcp" | "k8s" | "aws"
 #AiProvider:    "browser" | "ollama" | "sdcpp" | "cloudflare" | "google" | "openai"
 
 #AiModelSpec: {
@@ -491,8 +499,8 @@ _jobKeySql: _ @embed(file="services/airlock/job_key.sql", type=text)
 }
 
 #AiTierOverrides: {
-	text?:  {for t in ["browser", "cheap", "heavy"] {(t)?: #AiModelSpec | (string & !="")}}
-	image?: {for t in ["browser", "cheap", "heavy"] {(t)?: #AiModelSpec | (string & !="")}}
+	text?:  {for t in ["device", "cheap", "heavy"] {(t)?: #AiModelSpec | (string & !="")}}
+	image?: {for t in ["device", "cheap", "heavy"] {(t)?: #AiModelSpec | (string & !="")}}
 }
 
 // A deployment's choice among declared models: the edge's dispatcher reads
@@ -507,23 +515,20 @@ _jobKeySql: _ @embed(file="services/airlock/job_key.sql", type=text)
 
 #AiEdgeOverrides: {
 	text?: {
-		browser?: #AiModelSpec | (string & !="")
+		device?: #AiModelSpec | (string & !="")
 		for t in ["cheap", "heavy"] {(t)?: #AiModelSpec | (string & !="") | #AiRouted}
 	}
 	image?: {
-		browser?: #AiModelSpec | (string & !="")
+		device?: #AiModelSpec | (string & !="")
 		for t in ["cheap", "heavy"] {(t)?: #AiModelSpec | (string & !="") | #AiRouted}
 	}
 }
 
+// What the cluster runs for an app's AI: its tiers per modality. Each
+// deployment's models are its section of config.json.
 #AiCapability: {
-	text?:   [...#AiTier]
-	image?:  [...#AiTier]
-	models?: #AiTierOverrides
-	targets?: {
-		for t in ["browser", "pages", "docker", "local", "gcp", "k8s", "aws"] {(t)?: #AiTierOverrides}
-		cloudflare?: #AiEdgeOverrides
-	}
+	text?:  [...#AiTier]
+	image?: [...#AiTier]
 }
 
 // An external effect as the cluster places it: its name, the one origin the
@@ -549,11 +554,11 @@ _jobKeySql: _ @embed(file="services/airlock/job_key.sql", type=text)
 	// Its handler is also handed a value a reader typed, which the airlock
 	// opens with its seal key (services/airlock/seal.ts).
 	secretFields?: true
-	// Its bridge stands in for a sink elsewhere, so the keys it takes are fakes
-	// with a default rather than a refusal to start.
-	standIn?: true
+	// Its bridge runs as its simulator, so the keys it takes are fakes with a
+	// default rather than a refusal to start.
+	simulator?: true
 	// False where the dev deployment does not reach it (a bridge with no
-	// stand-in): the airlock settles it not deployed and reads none of its keys.
+	// simulator): the airlock settles it not deployed and reads none of its keys.
 	deployed: *true | false
 }
 
@@ -979,7 +984,7 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 	// declaration, so a refused name fails the export instead of silently
 	// leaving the airlock without it.
 	_secrets: [for e in X.state.effects if e.secrets != _|_ if e.deployed for s in e.secrets {[if regexp.Match(#SecretName, s) if !regexp.Match(#ReservedSecretName, s) {s}][0]}]
-	_standInSecrets: {for e in X.state.effects if e.secrets != _|_ if e.standIn != _|_ for s in e.secrets {(s): true}}
+	_simulatorSecrets: {for e in X.state.effects if e.secrets != _|_ if e.simulator != _|_ for s in e.secrets {(s): true}}
 	_onComplete: {
 		in:  string
 		out: [if regexp.Match(#ComputationRpc, in) {in}, error("onComplete: invalid value \(json.Marshal(in))")][0]
@@ -1172,7 +1177,7 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 						]
 					}
 					compose: {
-						ports: ["5432"]
+						ports: ["127.0.0.1::5432"]
 						// One rebuild entry per migration: the list is the consumer's, and
 						// mecha's own stack keeps a fixture outside the migrations directory.
 						develop: watch: [for m in X.state.migrations {action: "rebuild", path: "../\(m)", target: "/docker-entrypoint-initdb.d"}]
@@ -1376,6 +1381,13 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 						}
 						env: {
 							DATABASE_URL:              databaseUrlEnv
+							// A page's live polls arrive here as one request and are held
+							// against electric (services/auth/live.ts), each past the same
+							// gate caddy asks, so auth adds the secret caddy adds.
+							if X.capabilities.server {
+								ELECTRIC_URL:    {peer: "electric", port: "http", prefix: "http://"}
+								ELECTRIC_SECRET: "${ELECTRIC_SECRET:-\(_devElectricSecret)}"
+							}
 							if X.capabilities.admin != _|_ {ADMIN_POLICY: json.Marshal(X.capabilities.admin)}
 							if X.capabilities.recovery != _|_ {
 								AUTH_RECOVERY_DELAY_S:  "\(X.capabilities.recovery.delaySeconds)"
@@ -2312,7 +2324,7 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 							// it rather than hand a handler a guessable one.
 							for k in X._secrets {
 								"\(k)": [
-									if X._standInSecrets[k] != _|_ {"${\(k):-simulator}"},
+									if X._simulatorSecrets[k] != _|_ {"${\(k):-simulator}"},
 									"${\(k):?\(k) is required: an effect declares it}",
 								][0]
 							}
@@ -2452,39 +2464,51 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 						expose: http: {port: #TsBifrostPort, env: "TSBIFROST_PORT"}
 						entrypoint: {
 							shell: "nu"
-							do:    "let app = (if (($env.AIRLOCK_APP_DIR? | default '') != '') { $env.AIRLOCK_APP_DIR } else if ('services/airlock/tsbifrost.ts' | path exists) { 'services/airlock' } else { ((^mise where github:bonisoft3/mecha | str trim) | path join 'services/airlock') }); exec deno run --node-modules-dir=auto --allow-net --allow-env --config ($app | path join 'deno.json') ($app | path join 'tsbifrost.ts')"
+							do:    "let app = (if (($env.AIRLOCK_APP_DIR? | default '') != '') { $env.AIRLOCK_APP_DIR } else if ('services/airlock/tsbifrost.ts' | path exists) { 'services/airlock' } else { ((^mise where github:bonisoft3/mecha | str trim) | path join 'services/airlock') }); let config = ('\(X.meta.config)' | path expand); with-env {PRONTO_CONFIG: $config} { exec deno run --node-modules-dir=auto --allow-net --allow-env $\"--allow-read=($config)\" --config ($app | path join 'deno.json') ($app | path join 'tsbifrost.ts') }"
+							// The models are the running deployment's section of
+							// config.json (services/airlock/ai-models.ts); the local
+							// stack is the dev deployment, whose defaults are the
+							// stack's it runs in, SAYT_PLATFORM's.
 							env: {
-								AI_TARGET:            "${AI_TARGET:-${SAYT_PLATFORM:-docker}}"
+								PRONTO_DEPLOYMENT:    "dev"
 								AI_LOCAL_OLLAMA_HOST: *"${AI_LOCAL_OLLAMA_HOST:-http://127.0.0.1:11434}" | bayt.#envValue
 								AI_LOCAL_SDCPP_HOST:  *"${AI_LOCAL_SDCPP_HOST:-http://127.0.0.1:8000}" | bayt.#envValue
 								CF_ACCOUNT_ID:        "${CF_ACCOUNT_ID:-}"
 								CF_API_TOKEN:         "${CF_API_TOKEN:-}"
 								for k in #AiProviderKeys {(k): "${\(k):-}"}
-								if X.capabilities.ai != _|_ {
-									AI_MODELS: json.Marshal(X.capabilities.ai)
-								}
+								for k in #AiHostModels {(k): "${\(k):-}"}
+								// What the dev deployment's models name of its
+								// environment, as the airlock's daprd is handed its sinks'.
+								let _own = list.Concat([["PRONTO_DEPLOYMENT", "PRONTO_CONFIG", "SAYT_PLATFORM", "TSBIFROST_PORT", "AI_LOCAL_OLLAMA_HOST", "AI_LOCAL_SDCPP_HOST", "CF_ACCOUNT_ID", "CF_API_TOKEN"], #AiProviderKeys, #AiHostModels])
+								for n in X.meta.aiEnv if !list.Contains(_own, n) {(n): "${\(n):-}"}
 							}
 						}
+						srcs: globs: [X.meta.config]
 						dockerfile: {
 							from:    (_from & {in: X.meta.images.airlock}).out
 							workdir: "/app/airlock"
+							copy: [{srcs: [X.meta.config], dst: "/airlock/config.json"}]
 							preamble: [
 								"COPY <<'TSBIFROST' /app/airlock/tsbifrost.ts\n\(_tsbifrostTs)\nTSBIFROST",
 								"COPY <<'WHITE_BACKGROUND' /app/airlock/white-background.ts\n\(_whiteBackgroundTs)\nWHITE_BACKGROUND",
 								"COPY <<'AI_MODELS' /app/airlock/ai-models.ts\n\(_aiModelsTs)\nAI_MODELS",
+								"COPY <<'EXPAND' /app/airlock/expand.ts\n\(_expandTs)\nEXPAND",
 								"COPY <<'PACKAGE' /app/airlock/package.json\n\(_airlockPackage)\nPACKAGE",
 								"COPY <<'LOCK' /app/airlock/deno.lock\n\(_airlockLock)\nLOCK",
 							]
-							cmd: ["run", "--allow-net", "--allow-env", "/app/airlock/tsbifrost.ts"]
+							cmd: ["run", "--allow-net", "--allow-env", "--allow-read=/airlock/config.json", "/app/airlock/tsbifrost.ts"]
 						}
 						compose: {
 							environment: {
 								TSBIFROST_PORT:       "\(#TsBifrostPort)"
+								PRONTO_CONFIG:        "/airlock/config.json"
+								SAYT_PLATFORM:        "compose"
 								AI_LOCAL_OLLAMA_HOST: "${AI_LOCAL_OLLAMA_HOST:-http://host.docker.internal:11434}"
 								AI_LOCAL_SDCPP_HOST:  "${AI_LOCAL_SDCPP_HOST:-http://host.docker.internal:8000}"
 							}
 							networks: ["airlock-out", "default", "airlock-egress"]
 							restart:  "on-failure"
+							develop: watch: [{action: "sync+restart", path: "../\(X.meta.config)", target: "/airlock/config.json"}]
 						}
 					}
 				}
@@ -2669,6 +2693,8 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 		// its daprd takes from the caller's environment where the stack sets
 		// none, for render.ts to expand.
 		configEnv: *[] | [...=~"^[A-Za-z_][A-Za-z0-9_]*$"]
+		// Those its AI models reference, which the gateway takes alike.
+		aiEnv: *[] | [...=~"^[A-Za-z_][A-Za-z0-9_]*$"]
 		// Those its sign-in names, which the auth service expands.
 		identityEnv: *[] | [...=~"^[A-Za-z_][A-Za-z0-9_]*$"]
 		// The consumer's bounds on the clients mecha's services hold, in
@@ -2739,9 +2765,12 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 	_bridgesByContainer: {for n, _ in R._local {
 		(n): [for b in R.cluster.state.bridges if b.container == n if b.simulator != _|_ {b}]
 	}}
-	// A bridge's container runs here only as its simulator.
-	_bridged:    {for b in R.cluster.state.bridges {(b.container): true}}
-	_simulators: {for b in R.cluster.state.bridges if b.simulator != _|_ {(b.container): b.simulator}}
+	// A bridge's container runs here only as its simulator, which is the
+	// container itself under `simulator: true`.
+	_bridged: {for b in R.cluster.state.bridges {(b.container): true}}
+	_simulators: {for b in R.cluster.state.bridges if b.simulator != _|_ {
+		(b.container): [if (b.simulator & true) != _|_ {{}}, b.simulator][0]
+	}}
 	_local: {for n, t in R._live if R._bridged[n] == _|_ {(n): t}
 		for n, sim in R._simulators {
 			(n): {
@@ -2892,7 +2921,7 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 	}
 	_dangling: [
 		for b in R.cluster.state.bridges if b.simulator != _|_ if R._live[b.container] == _|_ {"bridge \(b.name) references missing container \(b.container)"},
-		for b in R.cluster.state.bridges if b.simulator != _|_
+		for b in R.cluster.state.bridges if b.simulator != _|_ if (b.simulator & true) == _|_
 		for o in R.cluster.state.bridges if o.container == b.container if o.simulator != _|_ if o.name != b.name {"bridges \(b.name) and \(o.name) both simulate container \(b.container)"},
 		for n, w in R._waitsByTarget for k, _ in w
 		if R._local[k] == _|_ {"\(n) waits on \(k)"},

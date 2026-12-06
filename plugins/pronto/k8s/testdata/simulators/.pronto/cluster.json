@@ -1,5 +1,6 @@
 {
   "server": true,
+  "deploymentNames": {"kind": "simulators", "k8s": "simulators-k8s"},
   "tokenRoles": ["anon", "app_user", "service"],
   "realms": ["payments"],
   "bridges": [

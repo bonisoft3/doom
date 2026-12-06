@@ -131,12 +131,13 @@ Deno.test("a server out of restarts ends the appliance, and a one-off does not",
   assert(!ending.includes("airlock-upgrade"), "a one-off ends the appliance");
 });
 
-// process-compose's expansion of a file's text, before the YAML: $$ is a literal $, ${VAR:-default} and ${VAR}
-// take the environment.
+// process-compose runs envsubst over the file text before YAML parsing:
+// $$ is a literal $, ${VAR:-default} and ${VAR} take the environment, and \\ collapses to \.
 function expandLikeProcessCompose(text: string, env: Record<string, string>) {
   const literal = "\u0000";
   return text
     .replaceAll("$$", literal)
+    .replaceAll("\\\\", "\\")
     .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g, (_m, name: string, dflt?: string) => env[name] ?? dflt ?? "")
     .replaceAll(literal, "$");
 }
@@ -215,9 +216,27 @@ Deno.test("the appliance overlay's environment loads whatever the lake's passwor
     const done = await new Deno.Command("nu", { args: [`${dir}/block-env.nu`, `${dir}/overlay.yaml`] }).output();
     assert(done.success, new TextDecoder().decode(done.stderr));
     const env = { LAKE_PASSWORD: "p'w\"#x #y:", PRONTO_LAKE_CATALOG: "postgresql://lake@db:5432/lake" };
-    const overlay = parse(expandLikeProcessCompose(await Deno.readTextFile(`${dir}/overlay.yaml`), env)) as { processes: Record<string, { environment?: string[] }> };
+    const overlay = parse(expandLikeProcessCompose(await Deno.readTextFile(`${dir}/overlay.yaml`), env)) as { processes: Record<string, { environment?: string[]; command?: string }> };
     const entries = Object.values(overlay.processes).flatMap((p) => p.environment ?? []);
     assert(entries.includes(`PGPASSWORD=${env.LAKE_PASSWORD}`), entries.join("\n"));
+    // Commands holding escaped single quotes must survive both `to yaml` and
+    // process-compose's pre-YAML `\\` collapsing (electric's lost-slot echo
+    // previously failed with `dropping: command not found`).
+    const wantElectric = overlayOf(rd).processes.electric.command;
+    const expandedWant = expandLikeProcessCompose(wantElectric, env);
+    const rewrittenElectric = overlay.processes.electric.command ?? "";
+    assertEquals(rewrittenElectric, expandedWant);
+    const parsedCmd = await new Deno.Command("sh", { args: ["-n", "-c", rewrittenElectric] }).output();
+    assert(parsedCmd.success, new TextDecoder().decode(parsedCmd.stderr));
+    await Deno.mkdir(`${dir}/bin`, { recursive: true });
+    await Deno.writeTextFile(`${dir}/bin/psql`, '#!/bin/sh\ncase " $* " in *" -XAt "*) echo 1;; esac\n');
+    await Deno.chmod(`${dir}/bin/psql`, 0o755);
+    const ran = await new Deno.Command("sh", {
+      args: ["-c", `PATH=${JSON.stringify(`${dir}/bin`)}:"$PATH"; ${rewrittenElectric.replace("/electric-app/bin/entrypoint start", "true")}`],
+      env: { PRONTO_ADMIN_DB_URL: "postgres://u@h/d", PRONTO_ELECTRIC_STORAGE_DIR: `${dir}/el`, ELECTRIC_SECRET: "s" },
+    }).output();
+    assert(ran.success, `electric wrapper failed: ${new TextDecoder().decode(ran.stderr)}`);
+    assertStringIncludes(new TextDecoder().decode(ran.stderr), "electric: slot electric_slot_default was lost; dropping it and clearing shape storage to rebuild");
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
@@ -260,7 +279,7 @@ Deno.test("launch reaches the dev tier's stand-in and release@docker its product
     'sink: {origin: "https://api.acquirer.example", idempotent: true}',
     "sink: {idempotent: false}\n      reentry: \"repeat\"",
   ) +
-    `\napp: capabilities: hatches: transport: {kind: "container", note: "the acquirer, played locally"}\napp: state: bridges: fetch: {container: "transport", simulator: {}}\n` +
+    `\napp: capabilities: hatches: transport: {kind: "container", note: "the acquirer, played locally"}\napp: state: bridges: fetch: {container: "transport", simulator: true}\n` +
     `_cluster: surface: targets: transport: {activate: "", dockerfile: {from: name: "alpine:3.22"}, compose: {}}\n` +
     `app: meta: tiers: {\n  dev: effects: charge: sink: bridge: "fetch"\n  production: effects: charge: sink: origin: "https://api.acquirer.example"\n}\n`;
   const config = (await emitFiles(code))["config.json"].data;
@@ -850,7 +869,7 @@ Deno.test("bridges sharing a container run it once in the appliance", async () =
 // A program with the AI capability and no effects released before the
 // gateway's refusal, which then fired on the capability alone.
 Deno.test("a program with the AI capability and no effects releases the appliance", async () => {
-  const code = paymentProgram().replace("targets: []", 'targets: ["docker"]').replace("capabilities: {hatches: {}", 'capabilities: {ai: {text: ["browser"]}, hatches: {}')
+  const code = paymentProgram().replace("targets: []", 'targets: ["docker"]').replace("capabilities: {hatches: {}", 'capabilities: {ai: {text: ["device"]}, hatches: {}')
     .replace(/effects: charge: \{[\s\S]*?\n    \}\n/, "").replace(/charging: invoke: \{[\s\S]*?\n        \}/, 'charging: on: settle: "settled"');
   const rd = await releaseDocker(code);
   assert(!rd.dockerfile.preamble.some((l) => l.includes("does not yet run the AI gateway")), "refused without an effect through the gateway");
@@ -1068,6 +1087,12 @@ Deno.test("epilogue rewrites base process-compose.yaml DB vars without dropping 
         "    - PGDATABASE=old",
         "    - PGUSER=postgres",
         "    - PGPASSWORD=postgres",
+        "  airlock-mesh:",
+        "    depends_on:",
+        "      providers:",
+        "        condition: process_started",
+        "      tsbifrost:",
+        "        condition: process_started",
         "  airlock-upgrade:",
         "    environment:",
         "    - PGHOST=127.0.0.1",
@@ -1082,8 +1107,9 @@ Deno.test("epilogue rewrites base process-compose.yaml DB vars without dropping 
     const ran = await new Deno.Command("sh", { args: ["-c", cmd] }).output();
     assert(ran.success, new TextDecoder().decode(ran.stderr));
     const parsed = parse(await Deno.readTextFile(pc)) as {
-      processes: Record<string, { environment: string[] }>;
+      processes: Record<string, { environment?: string[]; depends_on?: Record<string, unknown> }>;
     };
+    assertEquals(parsed.processes["airlock-mesh"].depends_on, undefined);
     assertEquals(parsed.processes.auth.environment, [
       "OIDC_GOOGLE_AUTHORIZE_PARAMS=${OIDC_GOOGLE_AUTHORIZE_PARAMS:-provider=google}",
       "DATABASE_URL=${PRONTO_ADMIN_DB_URL}",
@@ -1142,6 +1168,28 @@ Deno.test("appliance scripts handle Cloud SQL external initdb, readiness gate, a
   assertStringIncludes(jobInitdb, "/airlock-upgrade.sql");
   assertStringIncludes(jobInitdb, "/migrate.sh");
   assertStringIncludes(jobInitdb, "/timer-check.sql");
+});
+
+Deno.test("external initdb gives the owner replication only where the appliance runs the change feed", async () => {
+  const docker = paymentProgram().replace("targets: []", 'targets: ["docker"]');
+  const initdb = async (code: string) => extractHeredoc((await releaseDocker(code)).dockerfile.epilogue, "/usr/local/bin/appliance-external-initdb.sh");
+  // Regression: an appliance with no feed asked a managed owner for a right
+  // it cannot give itself and never uses, and so never became ready.
+  const quiet = await initdb(docker);
+  assert(!quiet.includes("REPLICATION") && !quiet.includes("rds_replication"), quiet);
+  assertStringIncludes(quiet, "ALTER ROLE %I BYPASSRLS");
+
+  const feeding = await initdb(docker +
+    '\napp: state: entities: Total: {table: "total", durability: "live", fields: [{name: "id", type: "uuid", pk: true}, {name: "n", type: "int"}]}\n' +
+    'app: state: computations: totals: {to: ["Total"], risingwave: "duckstream/totals.risingwave.json"}\n');
+  // Regression: conduit opens its replication connection as PGUSER, and a
+  // managed owner such as Cloud SQL's postgres is no superuser, so the change
+  // feed looped on "insufficient privileges to start walsender".
+  assertStringIncludes(feeding, "ALTER ROLE %I REPLICATION");
+  // Regression: Amazon RDS and Aurora refuse that ALTER and give replication
+  // by rds_replication, which an owner under rds_superuser already holds, so
+  // an unconditional ALTER stopped every boot there.
+  assertStringIncludes(feeding, "ELSIF NOT pg_has_role(current_user, 'rds_replication', 'MEMBER') THEN\n      RAISE EXCEPTION");
 });
 
 Deno.test("integrate host action installs playwright without sudo --with-deps", async () => {

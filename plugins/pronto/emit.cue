@@ -397,8 +397,14 @@ _sqlType: {
 		// a shape predicate names and what a child's trigger copies. So `shared`
 		// gets the column and stays out of `rls_protect`; the exemption below
 		// says so, and the permissive share policies keep governing CRUD.
-		[if T.e.access != _|_ if T.e.access.scope == "private" {
+		[if T.e.access != _|_ if T.e.access.scope == "private" if T.e.access.anyone == _|_ {
 			"  \"scope_id\" TEXT GENERATED ALWAYS AS ('user:' || \"\(T.e.access.owner)\") STORED NOT NULL"
+		}],
+		// A row anyone reads is in the scope every subject holds, so the floor
+		// and the sync path deliver it as they do a public row; who writes it
+		// is its owner, by the permissive policies.
+		[if T.e.access != _|_ if T.e.access.scope == "private" if T.e.access.anyone != _|_ {
+			"  \"scope_id\" TEXT GENERATED ALWAYS AS ('public:') STORED NOT NULL"
 		}],
 		// A child of a composition takes its parent's scope. Not GENERATED: a
 		// generated column cannot reach another table, so a trigger defends it
@@ -1977,6 +1983,7 @@ _sqlType: {
 		_within: strings.Join([if P._grouped for g in P.e.access.groups if g.of != _|_ for f in P.e.fields if f.name == g.of if f.ref != _|_ for _, x in P.entities if x.table == f.ref if x.access != _|_ if x.access.scope == "private" {
 			[
 				if (#isShared & {a: x.access}).out {" AND (\(P._t).\(g.of) IS NULL OR \(x.table)_role(\(P._t).\(g.of)) IS NOT NULL)"},
+				if x.access.anyone != _|_ {""},
 				// An unshared row is read by its owner alone.
 				" AND (\(P._t).\(g.of) IS NULL OR EXISTS (SELECT 1 FROM \(x.table) x WHERE x.id = \(P._t).\(g.of) AND x.\(x.access.owner) = auth_uid()))",
 			][0]
@@ -2003,6 +2010,154 @@ _sqlType: {
 				[if P._s.role != _|_ {column: P._s.role, value: "'writer'"}],
 			])
 		}
+
+		// Who a row is shared with, one edge per audience, a subject's own id a
+		// group of one (`user:<id>`): its owner, each group it names, each
+		// grant. The sync path and the row's readers ask one question of it
+		// (docs/access.md, "Reach"), where the owner, the group columns and
+		// the grant table would each be a clause. Kept by triggers as the facts
+		// it restates change, and refilled whole by the migration that states it.
+		_reachFacts: list.Concat([
+			["SELECT 'user:' || r.\(P._owner)::text FROM \(P._t) r WHERE r.\(P._pkOf) = rid AND r.\(P._owner) IS NOT NULL"],
+			[if P._grouped for g in P.e.access.groups {
+				"SELECT r.\([if g.of != _|_ {g.of}, P._pkOf][0])::text || ':\(g.group)' FROM \(P._t) r WHERE r.\(P._pkOf) = rid AND r.\([if g.of != _|_ {g.of}, P._pkOf][0]) IS NOT NULL"
+			}],
+			[if P.e.access.shared != _|_ {
+				"SELECT 'user:' || s.\(P.e.access.shared.user)::text FROM \(P.e.access.shared.via) s WHERE s.\(P.e.access.shared.on) = rid\(P._viaCast) AND s.\(P.e.access.shared.user) IS NOT NULL"
+			}],
+			[if P._granted {
+				"SELECT s.\(P.e.access.shared.group) FROM \(P.e.access.shared.via) s WHERE s.\(P.e.access.shared.on) = rid\(P._viaCast) AND s.\(P.e.access.shared.group) IS NOT NULL"
+			}],
+		])
+		// The columns a row's edges are read from, each once: several groups
+		// may be named by one.
+		_reachColumns: {
+			(P._owner): true
+			if P._grouped for g in P.e.access.groups if g.of != _|_ {(g.of): true}
+		}
+		_reach: [
+			// The catalog a reach is stated in comes with the policies that
+			// state one (mecha's rls/reach.sql says why not with the floor).
+			if P._isShared {strings.TrimSuffix(mecha.#ReachSql, "\n")},
+			if P._isShared {
+				"""
+					CREATE TABLE IF NOT EXISTS \(P._t)_reach (
+					  row_id \(_sqlType[P._pkType]) NOT NULL REFERENCES \(P._t) (\(P._pkOf)) ON DELETE CASCADE,
+					  group_id text NOT NULL,
+					  PRIMARY KEY (row_id, group_id)
+					);
+					CREATE INDEX IF NOT EXISTS \(P._t)_reach_group ON \(P._t)_reach (group_id);
+					ALTER TABLE \(P._t)_reach ENABLE ROW LEVEL SECURITY;
+					CREATE OR REPLACE FUNCTION \(P._t)_reach_mine() RETURNS text[]
+					LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+					  SELECT ARRAY['user:' || auth_uid()::text]\([if len(P._members) == 1 {" || ARRAY(SELECT m.\(P._members[0].access.group)::text FROM \(P._members[0].table) m WHERE m.\(P._members[0].access.user) = auth_uid())"}, ""][0])
+					$$;
+					REVOKE ALL ON FUNCTION \(P._t)_reach_mine() FROM PUBLIC;
+					GRANT EXECUTE ON FUNCTION \(P._t)_reach_mine() TO app_user, service;
+					GRANT SELECT ON \(P._t)_reach TO app_user;
+					\((#policy & {name: "\(P._t)_reach_app_user_select", table: "\(P._t)_reach", rest: "FOR SELECT TO app_user USING (group_id = ANY ((SELECT \(P._t)_reach_mine())::text[]))"}).out)
+					\((#policy & {name: "\(P._t)_reach_service_all", table: "\(P._t)_reach", rest: "FOR ALL TO service USING (true) WITH CHECK (true)"}).out)
+					INSERT INTO mecha.rls_exempt VALUES ('public.\(P._t)_reach', 'who a row of \(P._t) is shared with: read by the sync path and its policies, written by triggers alone') ON CONFLICT DO NOTHING;
+					CREATE OR REPLACE FUNCTION \(P._t)_reach_refresh(rid \(_sqlType[P._pkType])) RETURNS void
+					LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+					  -- One refresh of a row at a time: two that each withdrew a grant
+					  -- would each read the other's as standing, and keep its edge.
+					  -- The lock a write of the row's own columns takes, and no stronger:
+					  -- a grant's foreign key holds the row's key shared meanwhile.
+					  SELECT 1 FROM \(P._t) r WHERE r.\(P._pkOf) = rid FOR NO KEY UPDATE;
+					  WITH held(group_id) AS (
+					    \(strings.Join(P._reachFacts, "\n    UNION "))
+					  ), gone AS (
+					    DELETE FROM \(P._t)_reach x WHERE x.row_id = rid AND x.group_id NOT IN (SELECT group_id FROM held)
+					  )
+					  INSERT INTO \(P._t)_reach SELECT rid, group_id FROM held ON CONFLICT DO NOTHING
+					$$;
+					REVOKE ALL ON FUNCTION \(P._t)_reach_refresh(\(_sqlType[P._pkType])) FROM PUBLIC;
+					CREATE OR REPLACE FUNCTION \(P._t)_reach_row() RETURNS trigger
+					LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+					BEGIN
+					  PERFORM \(P._t)_reach_refresh(NEW.\(P._pkOf));
+					  RETURN NULL;
+					END $$;
+					-- Always: a row written with triggers set aside, as a bulk load
+					-- writes one, is read by its edges like any other.
+					DROP TRIGGER IF EXISTS \(P._t)_reach_row ON \(P._t);
+					CREATE TRIGGER \(P._t)_reach_row AFTER INSERT OR UPDATE OF \(strings.Join([for c, _ in P._reachColumns {c}], ", ")) ON \(P._t)
+					  FOR EACH ROW EXECUTE FUNCTION \(P._t)_reach_row();
+					ALTER TABLE \(P._t) ENABLE ALWAYS TRIGGER \(P._t)_reach_row;
+					"""
+			},
+			if P.e.access.shared != _|_ {
+				"""
+					CREATE OR REPLACE FUNCTION \(P._t)_reach_grant() RETURNS trigger
+					LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+					BEGIN
+					  IF TG_OP <> 'INSERT' THEN PERFORM \(P._t)_reach_refresh(OLD.\(P.e.access.shared.on)::\(_sqlType[P._pkType])); END IF;
+					  IF TG_OP <> 'DELETE' THEN PERFORM \(P._t)_reach_refresh(NEW.\(P.e.access.shared.on)::\(_sqlType[P._pkType])); END IF;
+					  RETURN NULL;
+					END $$;
+					DROP TRIGGER IF EXISTS \(P._t)_reach_grant ON \(P.e.access.shared.via);
+					CREATE TRIGGER \(P._t)_reach_grant AFTER INSERT OR UPDATE OR DELETE ON \(P.e.access.shared.via)
+					  FOR EACH ROW EXECUTE FUNCTION \(P._t)_reach_grant();
+					-- A truncate fires no row's trigger, and takes every grant.
+					CREATE OR REPLACE FUNCTION \(P._t)_reach_regrant() RETURNS trigger
+					LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+					BEGIN
+					  PERFORM \(P._t)_reach_refresh(r.\(P._pkOf)) FROM \(P._t) r;
+					  RETURN NULL;
+					END $$;
+					DROP TRIGGER IF EXISTS \(P._t)_reach_regrant ON \(P.e.access.shared.via);
+					CREATE TRIGGER \(P._t)_reach_regrant AFTER TRUNCATE ON \(P.e.access.shared.via)
+					  FOR EACH STATEMENT EXECUTE FUNCTION \(P._t)_reach_regrant();
+					ALTER TABLE \(P.e.access.shared.via) ENABLE ALWAYS TRIGGER \(P._t)_reach_grant;
+					ALTER TABLE \(P.e.access.shared.via) ENABLE ALWAYS TRIGGER \(P._t)_reach_regrant;
+					"""
+			},
+			// The rows a database already held when its program first stated
+			// their reach, before the policy that reads it stands, and every row
+			// again when a release states it otherwise: an edge of a group the
+			// program no longer names would go on admitting its members. What the
+			// edges were last filled from is kept on their table, so an apply
+			// that changes nothing reads no row and locks none. One that does
+			// waits out the writes begun under the statement before it.
+			if P._isShared {
+				let stated = hex.Encode(sha256.Sum256(strings.Join(P._reachFacts, "\n")))
+				"""
+					DO $$ BEGIN
+					  IF obj_description('\(P._t)_reach'::regclass, 'pg_class') IS DISTINCT FROM '\(stated)' THEN
+					    LOCK TABLE \(P._t) IN SHARE ROW EXCLUSIVE MODE;
+					    PERFORM \(P._t)_reach_refresh(r.\(P._pkOf)) FROM \(P._t) r;
+					    COMMENT ON TABLE \(P._t)_reach IS '\(stated)';
+					  END IF;
+					END $$;
+					"""
+			},
+			// `user:<id>` is a subject's own audience among the edges, so no
+			// group is named as one: its members would read what is that
+			// subject's alone.
+			if P._granted {
+				"""
+					DO $$ BEGIN
+					  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = '\(P.e.access.shared.via)_group_is_no_subject' AND conrelid = '\(P.e.access.shared.via)'::regclass) THEN
+					    ALTER TABLE \(P.e.access.shared.via) ADD CONSTRAINT \(P.e.access.shared.via)_group_is_no_subject CHECK (\(P.e.access.shared.group) NOT LIKE 'user:%');
+					  END IF;
+					END $$;
+					"""
+			},
+			if P._isShared if len(P._members) == 1 {
+				"""
+					DO $$ BEGIN
+					  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = '\(P._members[0].table)_group_is_no_subject' AND conrelid = '\(P._members[0].table)'::regclass) THEN
+					    ALTER TABLE \(P._members[0].table) ADD CONSTRAINT \(P._members[0].table)_group_is_no_subject CHECK (\(P._members[0].access.group) NOT LIKE 'user:%');
+					  END IF;
+					END $$;
+					"""
+			},
+			// Electric follows the edges as it follows the rows they reach.
+			if P._isShared {
+				"-- tier: container\n" + (#publication & {name: "electric_publication_default", tables: ["\(P._t)_reach"]}).out + "\nALTER TABLE \(P._t)_reach REPLICA IDENTITY FULL;\n-- tier: any"
+			},
+		]
 
 		// The helpers run as the migration superuser, so their read of the
 		// grant and membership tables bypasses RLS — the cycle-break
@@ -2060,7 +2215,25 @@ _sqlType: {
 			},
 		]
 		_appUser: [
-			(#policy & {name: "\(P._t)_app_user_select", table: P._t, rest: "FOR SELECT TO app_user USING (\(P._using))"}).out,
+			// A reader is whoever the row's edges name, asked once a query and
+			// not once a row: the edges' own policy shows a subject theirs, the
+			// groups they are in read before the scan, and the rows they name
+			// are gathered once (over 50,000 rows a count took 2.3 s by the
+			// role asked per row, 0.25 s by an EXISTS per row and 0.04 s so).
+			// The owner by the row itself too: an insert answers its row
+			// before its edges are written.
+			if !P._isShared if P.e.access.anyone == _|_ {
+				(#policy & {name: "\(P._t)_app_user_select", table: P._t, rest: "FOR SELECT TO app_user USING (\(P._using))"}).out
+			},
+			if P.e.access.anyone != _|_ {
+				(#policy & {name: "\(P._t)_app_user_select", table: P._t, rest: "FOR SELECT TO app_user USING (true)"}).out
+			},
+			if P.e.access.anyone != _|_ if !P.authRequired {
+				(#policy & {name: "\(P._t)_anon_select", table: P._t, rest: "FOR SELECT TO anon USING (true)"}).out
+			},
+			if P._isShared {
+				(#policy & {name: "\(P._t)_app_user_select", table: P._t, rest: "FOR SELECT TO app_user USING (\(P._t).\(P._owner) = auth_uid() OR \(P._t).\(P._pkOf) IN (SELECT x.row_id FROM \(P._t)_reach x))"}).out
+			},
 			(#policy & {name: "\(P._t)_app_user_insert", table: P._t, rest: "FOR INSERT TO app_user WITH CHECK (\(P._t).\(P.e.access.owner) = auth_uid()\(P._within))"}).out,
 			if !P._isShared {
 				(#policy & {name: "\(P._t)_app_user_update", table: P._t, rest: "FOR UPDATE TO app_user USING (\(P._using))"}).out
@@ -2145,7 +2318,7 @@ _sqlType: {
 				},
 			]
 			_appUser: [
-				(#policy & {name: "\(P._t)_app_user_select", table: P._t, rest: "FOR SELECT TO app_user USING (\(P._role) IS NOT NULL)"}).out,
+				(#policy & {name: "\(P._t)_app_user_select", table: P._t, rest: "FOR SELECT TO app_user USING (\(P._t).\(P.e.access.on)\(P._onCast) IN (SELECT x.row_id FROM \(P._parent.table)_reach x))"}).out,
 				(#policy & {name: "\(P._t)_app_user_insert", table: P._t, rest: "FOR INSERT TO app_user WITH CHECK (\(P._role) \(P._may))"}).out,
 				(#policy & {name: "\(P._t)_app_user_update", table: P._t, rest: "FOR UPDATE TO app_user USING (\(P._role) IS NOT NULL) WITH CHECK (\(P._role) \(P._may))"}).out,
 				(#policy & {name: "\(P._t)_app_user_delete", table: P._t, rest: "FOR DELETE TO app_user USING (\(P._role) IS NOT NULL)"}).out,
@@ -2195,49 +2368,31 @@ _sqlType: {
 		}
 	}
 
-	// A row the floor does not deliver reaches the sync path one shape at a
-	// time, keyed on a column mecha.shape_key declares (rls.sql says what
-	// declaring one asserts). Three edges, each a fact the policies above
-	// encode: a shared entity by its own key, its grant table by the sharee,
-	// a composition by its parent. Only where the parent is shared: a floored
-	// parent's children already carry its scope.
 	_pkName: [for f in P.e.fields if f.pk {f.name}][0]
-	_shapeKeys: list.Concat([
+	// The one question a shape over the table asks (mecha.reach, rls.sql): a
+	// shared entity by its own key, what is under it by the parent's.
+	_reachMembers: [if len(P._members) == 1 {", 'public.\(P._members[0].table)', '\(P._members[0].access.group)', '\(P._members[0].access.user)'"}, ", NULL, NULL, NULL"][0]
+	_reachOf: list.Concat([
 		[if P._isShared {
-			"INSERT INTO mecha.shape_key VALUES ('public.\(P._t)', '\(P._pkName)', 'public.\(P._t)', '\(P._pkName)') ON CONFLICT DO NOTHING;"
-		}],
-		[if P._isShared if P.e.access.shared != _|_ {
-			"INSERT INTO mecha.shape_key VALUES ('public.\(P.e.access.shared.via)', '\(P.e.access.shared.user)', 'subject', 'id') ON CONFLICT DO NOTHING;"
-		}],
-		// A group's grants are one shape over the grant table's group column,
-		// reached by whoever reads a membership row for the group. A column
-		// has one edge, which is why a user and a group each have a column.
-		[if P._granted {
-			"INSERT INTO mecha.shape_key VALUES ('public.\(P.e.access.shared.via)', '\(P.e.access.shared.group)', 'public.\(P._members[0].table)', '\(P._members[0].access.group)') ON CONFLICT DO NOTHING;"
-		}],
-		// A group the row names by another column: one shape over that
-		// column, reached by whoever reads a membership row for its value.
-		[if P._grouped for g in P.e.access.groups if g.of != _|_ {
-			"INSERT INTO mecha.shape_key VALUES ('public.\(P._t)', 'group_\(g.group)', 'public.\(P._members[0].table)', '\(P._members[0].access.group)') ON CONFLICT DO NOTHING;"
-		}],
-		[for g in P._above {
-			"INSERT INTO mecha.shape_key VALUES ('public.\(P._t)', 'group_\(g)', 'public.\(P._members[0].table)', '\(P._members[0].access.group)') ON CONFLICT DO NOTHING;"
+			"INSERT INTO mecha.reach VALUES ('public.\(P._t)', '\(P._pkName)', 'public.\(P._t)_reach'\(P._reachMembers)) ON CONFLICT (table_name) DO UPDATE SET key_column = EXCLUDED.key_column, reach_table = EXCLUDED.reach_table, members = EXCLUDED.members, members_group = EXCLUDED.members_group, members_user = EXCLUDED.members_user;"
 		}],
 		[if P._underShared {
-			"INSERT INTO mecha.shape_key VALUES ('public.\(P._t)', '\(P.e.access.on)', 'public.\(P._p.table)', '\([for f in P._p.fields if f.pk {f.name}][0])') ON CONFLICT DO NOTHING;"
+			"INSERT INTO mecha.reach VALUES ('public.\(P._t)', '\(P.e.access.on)', 'public.\(P._p.table)_reach'\(P._reachMembers)) ON CONFLICT (table_name) DO UPDATE SET key_column = EXCLUDED.key_column, reach_table = EXCLUDED.reach_table, members = EXCLUDED.members, members_group = EXCLUDED.members_group, members_user = EXCLUDED.members_user;"
 		}],
 	])
 
+	if P.e.access.scope != "private" {_reach: []}
 	out: strings.Join(list.Concat([
 		[if !P._ok {""}],
 		P._pre,
+		P._reach,
 		P._scopeTrigger,
 		// The floor's text lives in mecha's rls.sql and is called, never
 		// restated, so a generator cannot emit a subtly wrong one.
 		// Floored is what `_exempt` empty means, and this is the one place it
 		// is read for that.
 		[if P._exempt == "" {"CALL rls_protect('\(P._t)');"}],
-		P._shapeKeys,
+		P._reachOf,
 		// Everything the floor does not cover says so, because an audit that is
 		// permanently non-empty is one nobody reads. Two kinds of reason live
 		// here: a permanent one, where the visibility is genuinely not tenancy,
@@ -3457,7 +3612,7 @@ _traceHeader: include_patterns: ["^traceparent$"]
 	// may name, the pk, unique field or declared unique that witnesses a slot's
 	// cardinality, the durability and type a machine region's writes are held to, the
 	// values a data-when may state (check-markup.ts), and the domain a generated row's
-	// column is drawn from (check-battery.ts). Scoped to the
+	// column is drawn from and the field a mecha machine moves (check-battery.ts). Scoped to the
 	// tables the terminal registers, and to the field attributes those checks
 	// read — shell.yaml carries one projection of the program per reader, and
 	// this is the terminal's.
@@ -3491,11 +3646,15 @@ _traceHeader: include_patterns: ["^traceparent$"]
 				if f.immutable != _|_ if f.immutable {immutable: true}
 				if f.default != _|_ {
 					defaulted: true
+					// The session's subject, which the store states on a row
+					// the session inserts (omnishell's data-sync.js).
+					if strings.TrimSpace(f.default) == "auth_uid()" {subject: true}
 					let literal = #literalDefault & {sql: f.default, type: f.type}
 					if literal.admitted != _|_ if literal.admitted {default: literal.value}
 				}
 				if S.code._machineColumns[e.name] != _|_ if S.code._machineColumns[e.name][f.name] != _|_ {
 					let column = S.code._machineColumns[e.name][f.name]
+					machine: true
 					if f.default == _|_ {defaulted: true, default: column.initial}
 					if f.cel == _|_ {enum: column.states}
 				}
@@ -3525,7 +3684,9 @@ _traceHeader: include_patterns: ["^traceparent$"]
 	_groupMembers: [for _, m in S.code.state.entities if m.access != _|_ if m.access.scope == "group" {table: m.table, group: m.access.group, user: m.access.user}]
 	_access: {for _, e in S.code.state.entities if S._tables[e.table] != _|_ if e.access != _|_ {
 		(e.table): {
-			scope: e.access.scope
+			// What anyone reads is public to the terminal, which still states
+			// its owner on a row it inserts.
+			scope: [if (#readByAnyone & {a: e.access}).out {"public"}, e.access.scope][0]
 			if e.access.scope == "private" {
 				owner: e.access.owner
 				if e.access.shared != _|_ {
@@ -3619,6 +3780,13 @@ _traceHeader: include_patterns: ["^traceparent$"]
 		}
 		floors: S.floors
 		server: S.server
+		// The door of a container serves a page's live polls as one request
+		// (mecha's docs/proxy.md). The page's and the edge's clusters do not,
+		// and no other release hands auth Electric's address, so the one
+		// shell an app's targets share batches only where docker is all of them.
+		if S.server if len(S.code.meta.targets) > 0 if len([for t in S.code.meta.targets if t != "docker" {t}]) == 0 {
+			batchLive: true
+		}
 		if len(S.native) > 0 {
 			native: S.native
 		}
@@ -4145,7 +4313,7 @@ _traceHeader: include_patterns: ["^traceparent$"]
 							for _, e in D.code.state.entities if e.durability == "live" {(e.table): true}
 							for _, c in D.code.state.computations for entity in c.to {(D.code.state.entities[entity].table): true}
 							for _, c in D.code.state.computations if c.declaredReads != _|_ for table in c.declaredReads {(table): true}
-						} if len([for _, e in D.code.state.entities if e.table == table if e.access != _|_ if e.access.scope == "private" || e.access.scope == "internal" {true}]) == 0 {table}])
+						} if len([for _, e in D.code.state.entities if e.table == table if e.access != _|_ if e.access.scope == "private" || e.access.scope == "internal" if !(#readByAnyone & {a: e.access}).out {true}]) == 0 {table}])
 						streams: list.SortStrings([for n, _ in D._streams {"\(D.code.meta.name)-\(n)"}])
 					}
 				}
@@ -4302,7 +4470,7 @@ _traceHeader: include_patterns: ["^traceparent$"]
 					for k in (#ProviderKeys & {code: D.code}).out {(k): true}
 					if D.code.capabilities.ai != _|_ {
 						for k in mecha.#AiProviderKeys {(k): true}
-						if D.code.capabilities.ai.targets != _|_ for _, t in D.code.capabilities.ai.targets for _, m in t for _, o in m if o.secret != _|_ {(o.secret): true}
+						for _, sec in D.code._deployments.config.deployments if sec.ai != _|_ if sec.ai.models != _|_ for _, m in sec.ai.models for _, o in m if o.secret != _|_ {(o.secret): true}
 					}
 					for _, h in D.code.capabilities.hatches if h.edge != _|_ for k in list.Concat([h.edge.environment, h.edge.secrets]) {(k): true}
 					AIRLOCK_SEAL_KEY:          true
@@ -4526,6 +4694,7 @@ _pgrollDir: "services/database/pgroll"
 				tickerCallMs:    resilience.resilience.timeouts.tickerCall * 1000
 			}
 			configEnv: D.code._deployments.references.dev
+			aiEnv:     D.code._deployments.aiReferences.dev
 			let broker = D.code._deployments.config.deployments.dev.identity.broker
 			identityEnv: [if broker != _|_ for r in (#References & {s: broker}).out {r}]
 			// The deployments' config.json, whose running section gives the
@@ -4554,7 +4723,7 @@ _pgrollDir: "services/database/pgroll"
 			issuers:    len([if D.code.state.tokenRoles != _|_ for n, _ in D.code.state.tokenRoles {n}]) > 0
 			tokenRoles: list.SortStrings([if D.code.state.tokenRoles != _|_ for n, _ in D.code.state.tokenRoles {n}])
 			if D.code.capabilities.ai != _|_ {
-				ai: D.code.capabilities.ai
+				ai: {for m in ["text", "image"] if D.code.capabilities.ai[m] != _|_ {(m): D.code.capabilities.ai[m]}}
 			}
 			server: _model._serverOn
 		}
@@ -4632,12 +4801,12 @@ _pgrollDir: "services/database/pgroll"
 			// them by default.
 			effects: [if D.code.state.effects != _|_ for n, x in D.code.state.effects {
 				name: n
-				// The compose stack runs the dev deployment, whose sink a stand-in
-				// bridge takes fake keys for.
+				// The compose stack runs the dev deployment, whose bridge simulators
+				// take fake keys.
 				let at = D.code._deployments._resolved.dev.effects[n].at
 				if at != null {at}
 				if x.request != _|_ {read: true}
-				if at != null if at.bridge != _|_ if D.code._deployments._runs.dev[at.bridge] {standIn: true}
+				if at != null if at.bridge != _|_ if D.code._deployments._runs.dev[at.bridge] {simulator: true}
 				if at != null if at.bridge != _|_ if D.code._deployments._runs.dev[at.bridge] != _|_ if !D.code._deployments._runs.dev[at.bridge] {deployed: false}
 
 				// The credential's variable is required of the environment with
@@ -5207,8 +5376,8 @@ _pgrollDir: "services/database/pgroll"
 
 	// A presenter reads its pinned scripts and files through its own seat, past
 	// the bundled document's shim, so a program with one cannot be bundled yet;
-	// one user shares with nobody, while the client opens a keyed shape per
-	// grant that the page's cluster does not serve; and a validation runs in plv8, which PGlite has none of.
+	// one user shares with nobody, and no test holds a shared entity's reach
+	// in the page's cluster to what the policies show; and a validation runs in plv8, which PGlite has none of.
 	// The pages target, and deno serving the same cluster, are refused rather
 	// than released broken.
 	_pagesBundle: {
@@ -5241,8 +5410,9 @@ _pgrollDir: "services/database/pgroll"
 
 	// A rewrite is the container door's; the page and the edge do not apply one
 	// yet, so those targets are refused rather than released without it.
-	// A shared entity syncs through keyed shapes, which the edge does not serve
-	// (mecha-edge's cluster.ts), so the target is refused as the page's is.
+	// The edge serves a shared entity's reach (mecha-edge's cluster.ts) and no
+	// test holds it there to what the policies show, so the target is refused
+	// until one does.
 	_sharedTargets: cloudflare: true & [if E._targetSet["cloudflare"] != _|_ {len([for _, e in E.code.state.entities if e.access != _|_ if (#isShared & {a: e.access}).out {e}]) == 0}, true][0]
 
 	_rewriteTargets: {
@@ -5770,36 +5940,150 @@ _pgrollDir: "services/database/pgroll"
 		:where(body > nav .shell-chip-label) { font-size: 0.85em; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 		:where(body > nav .shell-chip-label:empty) { display: none; }
 		:where(body > nav .shell-lock) { flex: none; width: 14px; height: 14px; }
-		/* The account's panel is a menu: one row per thing to do. */
-		:where(body > nav .shell-account) { gap: 2px; padding: var(--sp-sm, 8px); }
-		:where(body > nav .shell-signin-panel :is(.shell-account-page, .shell-rename, .shell-signout, .shell-guest-signout, .shell-delete)) { font: inherit; color: inherit; background: none;
+		/* The account's popover: each entry one height, a mark and a word. */
+		:where(body > nav .shell-signin-panel :is(.shell-account-page, .shell-rename, .shell-account-security, .shell-signout, .shell-guest-signout)) { font: inherit; color: inherit; background: none;
 		  border: 0; border-radius: var(--r-md, 8px); cursor: pointer; text-align: start; text-decoration: none;
-		  display: flex; flex-direction: column; justify-content: center; align-items: flex-start; gap: 2px;
-		  min-height: 44px; padding: 6px var(--sp-sm, 12px); box-sizing: border-box; font-weight: 600; white-space: normal; }
-		:where(body > nav .shell-signin-panel :is(.shell-account-page, .shell-rename, .shell-signout, .shell-guest-signout, .shell-delete):hover) {
-		  background: color-mix(in srgb, currentColor 7%, transparent); text-decoration: none; }
-		:where(body > nav .shell-signin-panel .shell-signout) { border-block-start: 1px solid var(--shell-rule); border-radius: 0; }
-		/* Deleting is quiet until asked, and then says what it will do in the danger colour. */
-		:where(body > nav .shell-delete) { font-weight: 400; color: color-mix(in srgb, currentColor 60%, transparent); }
-		:where(body > nav .shell-delete[data-confirm]) { font-weight: 600; color: var(--danger, #b91c1c); }
-		:where(body > nav .shell-delete:not([data-confirm]) .shell-delete-confirm, body > nav .shell-delete[data-confirm] .shell-delete-ask) { display: none; }
-		/* The ways to sign in: a quiet list under its heading, Set up recovery above it when asked. */
-		:where(body > nav .shell-ways) { display: flex; flex-direction: column; gap: 4px; padding: var(--sp-sm, 8px) var(--sp-sm, 12px);
-		  border-block-start: 1px solid var(--shell-rule); }
-		:where(body > nav .shell-ways-title) { margin: 0; font-size: 0.85em; font-weight: 600; opacity: 0.7; }
-		:where(body > nav .shell-recovery) { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: var(--sp-sm, 10px);
-		  border-radius: var(--r-md, 8px); background: color-mix(in srgb, var(--accent, currentColor) 10%, transparent); }
-		:where(body > nav :is(.shell-ways, .shell-recovery, .shell-way-add, .shell-ways-note)[hidden]) { display: none; }
-		:where(body > nav .shell-way-list) { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
-		:where(body > nav .shell-way) { display: flex; align-items: center; gap: 8px; min-height: 36px; }
-		:where(body > nav .shell-way-name) { font-weight: 600; }
-		:where(body > nav .shell-way-detail) { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: 0.7; font-size: 0.9em; }
-		:where(body > nav .shell-way-add) { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-block-start: 4px; }
-		:where(body > nav .shell-way-add-title) { flex-basis: 100%; font-size: 0.85em; opacity: 0.7; }
-		:where(body > nav :is(.shell-way-remove, .shell-later, .shell-way-passkey, .shell-way-provider)) { font: inherit; color: inherit; cursor: pointer;
-		  min-height: 36px; padding: 4px 12px; border: 1px solid var(--shell-rule); border-radius: 999px; background: none; }
-		:where(body > nav :is(.shell-way-remove, .shell-later, .shell-way-passkey, .shell-way-provider):hover) { background: color-mix(in srgb, currentColor 7%, transparent); }
-		:where(body > nav .shell-ways-note) { margin: 0; font-size: 0.9em; opacity: 0.8; }
+		  display: flex; flex-direction: row; align-items: center; justify-content: flex-start; gap: 12px; width: 100%;
+		  min-height: 44px; padding: 0 10px; box-sizing: border-box; font-weight: 400; white-space: normal; }
+		:where(body > nav .shell-signin-panel .shell-menu-icon) { flex: none; width: 18px; height: 18px; stroke-width: 1.8; }
+		:where(body > nav .shell-signin-panel .shell-menu-label) { flex: 1; }
+		:where(body > nav .shell-signin-panel .shell-account-security[hidden], body > nav .shell-account-badge[hidden]) { display: none; }
+		:where(body > nav .shell-account-badge) { width: 8px; height: 8px; border-radius: 50%; background: var(--accent, currentColor); flex: none; }
+		:where(body > nav .shell-signin-panel :is(.shell-account-page, .shell-rename, .shell-account-security, .shell-signout, .shell-guest-signout):hover) {
+		  background: var(--surface-muted, color-mix(in srgb, currentColor 7%, transparent)); text-decoration: none; }
+		:where(body > nav .shell-signin-panel .shell-signout) { margin-block-start: 6px; border-block-start: 1px solid var(--shell-rule); border-radius: 0 0 var(--r-md, 8px) var(--r-md, 8px); }
+		/* Account & security: a modal over the page, a sheet from the bottom on a phone. */
+		:where(dialog.shell-account-dialog) { box-sizing: border-box; width: min(30rem, calc(100vw - 2 * var(--sp-md, 16px)));
+		  max-width: calc(100vw - 2 * var(--sp-md, 16px)); max-height: min(90svh, 48rem); overflow: auto;
+		  padding: var(--sp-lg, 24px); margin: auto; border: 1px solid var(--shell-rule); border-radius: var(--r-lg, 16px);
+		  background: var(--shell-panel-bg, var(--surface, var(--shell-bg))); color: var(--primary, var(--shell-fg));
+		  box-shadow: 0 24px 64px color-mix(in srgb, var(--shell-fg) 22%, transparent), 0 2px 6px color-mix(in srgb, var(--shell-fg) 8%, transparent); font: inherit; }
+		:where(dialog.shell-account-dialog[open]) { display: flex; flex-direction: column; gap: var(--sp-lg, 24px); }
+		:where(dialog.shell-account-dialog::backdrop) { background: color-mix(in srgb, var(--shell-fg, CanvasText) 42%, transparent); }
+		:where(dialog.shell-account-dialog .shell-sr) { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+		:where(dialog.shell-account-dialog svg) { flex: none; fill: none; stroke: currentColor; }
+		:where(dialog.shell-account-dialog .shell-dialog-head) { display: flex; align-items: flex-start; gap: 14px; }
+		:where(dialog.shell-account-dialog .shell-dialog-badge) { flex: none; width: 44px; height: 44px; border-radius: 12px; display: grid; place-items: center;
+		  color: var(--accent, currentColor); background: color-mix(in srgb, var(--accent, currentColor) 12%, transparent); }
+		:where(dialog.shell-account-dialog .shell-dialog-badge svg) { width: 22px; height: 22px; stroke-width: 1.8; }
+		:where(dialog.shell-account-dialog .shell-dialog-titles) { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+		:where(dialog.shell-account-dialog :is(.shell-dialog-title, .shell-delete-title)) { margin: 0; font-family: var(--shell-heading-font, ui-serif, Georgia, serif);
+		  font-size: 1.375rem; font-weight: 600; line-height: 1.2; }
+		:where(dialog.shell-account-dialog .shell-dialog-who) { margin: 0; font-size: 0.875rem; color: var(--secondary, inherit); overflow-wrap: anywhere; }
+		:where(dialog.shell-account-dialog .shell-dialog-who strong) { color: var(--primary, inherit); font-weight: 600; }
+		:where(dialog.shell-account-dialog :is(.shell-signin-close, .shell-delete-back)) { flex: none; width: 44px; height: 44px; padding: 0; display: grid; place-items: center;
+		  font: inherit; color: var(--secondary, inherit); background: none; border: 0; border-radius: 10px; cursor: pointer; }
+		:where(dialog.shell-account-dialog .shell-signin-close) { margin-block-start: -6px; margin-inline-end: -8px; }
+		:where(dialog.shell-account-dialog .shell-delete-back) { margin-block-start: -6px; margin-inline-start: -8px; }
+		:where(dialog.shell-account-dialog :is(.shell-signin-close, .shell-delete-back) svg) { width: 20px; height: 20px; stroke-width: 2; }
+		:where(dialog.shell-account-dialog :is(.shell-signin-close, .shell-delete-back):hover) { color: var(--primary, inherit); background: var(--surface-muted, color-mix(in srgb, currentColor 7%, transparent)); }
+		/* Ways to sign in: one bordered list, the ways to add beneath it, then the recovery codes. */
+		:where(dialog.shell-account-dialog .shell-ways) { display: flex; flex-direction: column; gap: 10px; }
+		:where(dialog.shell-account-dialog :is(.shell-ways-title, .shell-recovery-codes-title)) { margin: 0; font-size: 0.75rem; font-weight: 600;
+		  letter-spacing: 0.06em; text-transform: uppercase; color: var(--secondary, inherit); }
+		:where(dialog.shell-account-dialog .shell-recovery) { display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 12px; padding: var(--sp-md, 16px); margin-block-end: 14px;
+		  border-radius: 12px; border: 1px solid color-mix(in srgb, var(--accent, currentColor) 35%, transparent);
+		  background: color-mix(in srgb, var(--accent, currentColor) 8%, var(--surface, transparent));
+		  color: color-mix(in srgb, var(--accent, currentColor) 72%, var(--primary, currentColor)); }
+		:where(dialog.shell-account-dialog .shell-recovery-icon) { width: 20px; height: 20px; margin-block-start: 2px; stroke-width: 2; color: var(--accent, currentColor); }
+		:where(dialog.shell-account-dialog .shell-recovery-text) { display: flex; flex-direction: column; gap: 4px; font-size: 0.875rem; line-height: 1.5; }
+		:where(dialog.shell-account-dialog .shell-recovery-text strong) { font-size: 0.9375rem; font-weight: 600; line-height: 1.3; }
+		:where(dialog.shell-account-dialog .shell-recovery-actions) { grid-column: 2; display: flex; flex-wrap: wrap; gap: 8px; }
+		:where(dialog.shell-account-dialog :is(.shell-recovery-add, .shell-later)) { font: inherit; font-size: 0.875rem; min-height: 40px; padding: 0 16px;
+		  border: 0; border-radius: 10px; cursor: pointer; box-sizing: border-box; }
+		:where(dialog.shell-account-dialog .shell-recovery-add) { font-weight: 600; color: var(--surface, Canvas); background: var(--primary, CanvasText); }
+		:where(dialog.shell-account-dialog .shell-later) { font-weight: 500; color: inherit; background: none; }
+		:where(dialog.shell-account-dialog .shell-later:hover) { background: color-mix(in srgb, currentColor 8%, transparent); }
+		:where(dialog.shell-account-dialog .shell-pending-recovery) { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
+		  padding: 12px 14px; border-radius: 12px; background: var(--surface-muted, color-mix(in srgb, currentColor 6%, transparent)); font-size: 0.875rem; }
+		:where(dialog.shell-account-dialog .shell-way-list) { list-style: none; margin: 0; padding: 0; border: 1px solid var(--shell-rule); border-radius: 12px; overflow: hidden; }
+		:where(dialog.shell-account-dialog .shell-way-list:empty) { display: none; }
+		:where(dialog.shell-account-dialog .shell-way) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 12px 14px; min-height: 44px; }
+		:where(dialog.shell-account-dialog .shell-way + .shell-way) { border-block-start: 1px solid var(--shell-rule); }
+		:where(dialog.shell-account-dialog .shell-way-icon) { flex: none; width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center;
+		  background: var(--surface-muted, color-mix(in srgb, currentColor 6%, transparent)); font-weight: 700; }
+		:where(dialog.shell-account-dialog .shell-way-icon svg) { width: 18px; height: 18px; stroke-width: 1.8; }
+		:where(dialog.shell-account-dialog .shell-way-text) { flex: 1 1 9rem; min-width: 0; display: flex; flex-direction: column; }
+		/* Too narrow for the way and its pill and actions on one line, those wrap under it, kept to the end. */
+		:where(dialog.shell-account-dialog .shell-way-text + *) { margin-inline-start: auto; }
+		:where(dialog.shell-account-dialog .shell-way-name) { font-size: 0.9375rem; font-weight: 600; }
+		:where(dialog.shell-account-dialog .shell-way-detail) { font-size: 0.8125rem; color: var(--secondary, inherit); white-space: normal; overflow-wrap: anywhere; }
+		:where(dialog.shell-account-dialog .shell-way-detail:empty) { display: none; }
+		:where(dialog.shell-account-dialog .shell-way-current) { flex: none; font-size: 0.75rem; font-weight: 600; padding: 4px 10px; border-radius: 999px;
+		  color: var(--secondary, inherit); background: var(--surface-muted, color-mix(in srgb, currentColor 6%, transparent)); }
+		:where(dialog.shell-account-dialog .shell-way-add) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+		:where(dialog.shell-account-dialog .shell-way-add-title) { font-size: 0.8125rem; color: var(--secondary, inherit); margin-inline-end: 4px; }
+		:where(dialog.shell-account-dialog :is(.shell-way-manage, .shell-way-remove, .shell-way-reauth, .shell-way-passkey, .shell-way-provider, .shell-recovery-start, .shell-recovery-cancel, .shell-recovery-codes-generate, .shell-recovery-codes-revoke, .shell-recovery-codes-copy, .shell-recovery-codes-download)) {
+		  font: inherit; font-size: 0.875rem; font-weight: 500; color: var(--primary, inherit); text-decoration: none; cursor: pointer;
+		  display: inline-flex; align-items: center; justify-content: center; gap: 6px; flex: none;
+		  min-height: 36px; padding: 0 14px; border: 1px solid var(--shell-rule); border-radius: 10px; background: var(--surface, transparent); box-sizing: border-box; }
+		:where(dialog.shell-account-dialog :is(.shell-way-passkey, .shell-way-provider)) { padding-inline-start: 10px; border-style: dashed;
+		  border-color: color-mix(in srgb, var(--secondary, currentColor) 40%, var(--shell-rule)); }
+		:where(dialog.shell-account-dialog :is(.shell-way-passkey, .shell-way-provider) svg) { width: 16px; height: 16px; stroke-width: 2; }
+		:where(dialog.shell-account-dialog :is(.shell-way-manage, .shell-way-remove, .shell-way-reauth, .shell-way-passkey, .shell-way-provider, .shell-recovery-start, .shell-recovery-cancel, .shell-recovery-codes-generate, .shell-recovery-codes-revoke, .shell-recovery-codes-copy, .shell-recovery-codes-download):hover) {
+		  background: var(--surface-muted, color-mix(in srgb, currentColor 7%, transparent)); text-decoration: none; }
+		:where(dialog.shell-account-dialog :is(.shell-way-reauth, .shell-recovery-start)) { align-self: flex-start; }
+		:where(dialog.shell-account-dialog .shell-ways-note) { margin: 0; font-size: 0.875rem; color: var(--secondary, inherit); }
+		:where(dialog.shell-account-dialog .shell-recovery-codes) { display: flex; flex-direction: column; gap: 10px; margin-block-start: 14px; }
+		:where(dialog.shell-account-dialog .shell-recovery-codes-row) { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 12px;
+		  background: var(--surface-muted, color-mix(in srgb, currentColor 6%, transparent)); }
+		:where(dialog.shell-account-dialog .shell-recovery-codes-text) { flex: 1 1 14rem; min-width: 0; display: flex; flex-direction: column; }
+		:where(dialog.shell-account-dialog .shell-recovery-codes-status) { margin: 0; font-size: 0.9375rem; font-weight: 600; }
+		:where(dialog.shell-account-dialog .shell-recovery-codes-about) { font-size: 0.8125rem; color: var(--secondary, inherit); }
+		:where(dialog.shell-account-dialog .shell-recovery-codes-actions) { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+		:where(dialog.shell-account-dialog .shell-recovery-codes-revealed) { display: flex; flex-direction: column; align-items: flex-start; gap: var(--sp-sm, 8px); }
+		:where(dialog.shell-account-dialog .shell-recovery-codes-hint) { margin: 0; font-size: 0.875rem; }
+		:where(dialog.shell-account-dialog .shell-recovery-codes-list) { list-style: none; margin: 0; padding: 0; width: 100%;
+		  display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: 6px; }
+		:where(dialog.shell-account-dialog .shell-recovery-codes-list code) { display: block; padding: 6px 10px; border-radius: var(--r-sm, 6px);
+		  background: var(--surface-muted, color-mix(in srgb, currentColor 6%, transparent)); font-size: 0.9em; text-align: center; }
+		/* Deleting: one quiet row, whose first press asks in the dialog's place. */
+		:where(dialog.shell-account-dialog .shell-danger-zone) { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+		  padding-block-start: var(--sp-md, 16px); border-block-start: 1px solid var(--shell-rule); }
+		:where(dialog.shell-account-dialog .shell-danger-about) { flex: 1; min-width: 12rem; display: flex; flex-direction: column; }
+		:where(dialog.shell-account-dialog .shell-danger-about strong) { font-size: 0.875rem; font-weight: 600; }
+		:where(dialog.shell-account-dialog .shell-danger-about span) { font-size: 0.8125rem; color: var(--secondary, inherit); }
+		:where(dialog.shell-account-dialog .shell-delete-step) { display: none; }
+		:where(dialog.shell-account-dialog .shell-danger-actions) { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
+		:where(dialog.shell-account-dialog :is(.shell-delete, .shell-delete-cancel)) { font: inherit; font-size: 0.875rem; cursor: pointer; box-sizing: border-box;
+		  min-height: 36px; padding: 0 14px; border-radius: 10px; background: var(--surface, transparent); }
+		:where(dialog.shell-account-dialog .shell-delete) { font-weight: 600; color: var(--danger, currentColor); border: 1px solid color-mix(in srgb, var(--danger, currentColor) 35%, transparent); }
+		:where(dialog.shell-account-dialog .shell-delete:hover) { background: color-mix(in srgb, var(--danger, currentColor) 8%, var(--surface, transparent)); }
+		:where(dialog.shell-account-dialog .shell-delete-cancel) { font-weight: 500; color: var(--primary, inherit); border: 1px solid var(--shell-rule); }
+		:where(dialog.shell-account-dialog .shell-delete-cancel:hover) { background: var(--surface-muted, color-mix(in srgb, currentColor 7%, transparent)); }
+		:where(dialog.shell-account-dialog .shell-delete:not([data-confirm]) .shell-delete-confirm, dialog.shell-account-dialog .shell-delete[data-confirm] .shell-delete-ask) { display: none; }
+		:where(dialog.shell-account-dialog:has(.shell-delete[data-confirm]) :is(.shell-dialog-head, .shell-ways, .shell-danger-about)) { display: none; }
+		:where(dialog.shell-account-dialog:has(.shell-delete[data-confirm]) .shell-danger-zone) { flex-direction: column; align-items: stretch; gap: 20px; padding: 0; border: 0; }
+		:where(dialog.shell-account-dialog:has(.shell-delete[data-confirm]) .shell-delete-step) { display: flex; align-items: flex-start; gap: 14px; }
+		:where(dialog.shell-account-dialog .shell-delete-question) { display: flex; flex-direction: column; gap: 6px; }
+		:where(dialog.shell-account-dialog .shell-delete-body) { margin: 0; font-size: 0.9375rem; line-height: 1.5; color: var(--secondary, inherit); }
+		:where(dialog.shell-account-dialog .shell-delete[data-confirm]) { order: 2; color: var(--surface, Canvas); background: var(--danger, CanvasText); border-color: transparent; }
+		:where(dialog.shell-account-dialog .shell-delete[data-confirm]:hover) { background: color-mix(in srgb, var(--danger, CanvasText) 88%, var(--primary, CanvasText)); }
+		:where(dialog.shell-account-dialog .shell-delete-cancel) { order: 1; }
+		:where(dialog.shell-account-dialog:has(.shell-delete[data-confirm]) :is(.shell-delete, .shell-delete-cancel)) { min-height: 44px; padding: 0 18px; font-size: 0.9375rem; }
+		:where(dialog.shell-account-dialog :is(button, a):focus-visible) { outline: 3px solid var(--accent, currentColor); outline-offset: 2px; }
+		@media (max-width: 639.98px) {
+		  :where(dialog.shell-account-dialog) { width: 100%; max-width: 100%; max-height: 92svh; margin: auto 0 0;
+		    padding: 10px 20px calc(28px + env(safe-area-inset-bottom, 0px)); border-width: 1px 0 0; border-radius: 20px 20px 0 0;
+		    box-shadow: 0 -12px 40px color-mix(in srgb, var(--shell-fg) 18%, transparent); }
+		  :where(dialog.shell-account-dialog[open]) { gap: 22px; }
+		  :where(dialog.shell-account-dialog[open])::before { content: ""; flex: none; align-self: center; width: 40px; height: 4px; border-radius: 2px;
+		    background: var(--shell-rule); margin-block-end: -12px; }
+		  :where(dialog.shell-account-dialog .shell-dialog-head) { align-items: center; gap: 12px; }
+		  :where(dialog.shell-account-dialog .shell-dialog-badge) { width: 40px; height: 40px; }
+		  :where(dialog.shell-account-dialog .shell-dialog-badge svg) { width: 20px; height: 20px; }
+		  :where(dialog.shell-account-dialog :is(.shell-dialog-title, .shell-delete-title)) { font-size: 1.25rem; }
+		  :where(dialog.shell-account-dialog .shell-signin-close) { margin-block-start: 0; }
+		  :where(dialog.shell-account-dialog :is(.shell-way-manage, .shell-way-remove, .shell-way-reauth, .shell-way-passkey, .shell-way-provider, .shell-recovery-start, .shell-recovery-cancel, .shell-recovery-codes-generate, .shell-recovery-codes-revoke, .shell-recovery-codes-copy, .shell-recovery-codes-download, .shell-recovery-add, .shell-later, .shell-delete, .shell-delete-cancel)) { min-height: 44px; }
+		  :where(dialog.shell-account-dialog .shell-way-add) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+		  :where(dialog.shell-account-dialog .shell-way-add-title) { grid-column: 1 / -1; }
+		  :where(dialog.shell-account-dialog .shell-recovery-codes-row) { flex-direction: column; align-items: stretch; }
+		  :where(dialog.shell-account-dialog .shell-recovery-codes-text) { flex: none; }
+		  :where(dialog.shell-account-dialog .shell-recovery-codes-actions > *) { flex: 1; }
+		  :where(dialog.shell-account-dialog .shell-danger-zone) { flex-direction: column; align-items: stretch; }
+		  :where(dialog.shell-account-dialog .shell-danger-actions > *) { flex: 1; }
+		}
+		:where(:is(body > nav, dialog.shell-account-dialog) [hidden]) { display: none; }
 		/* Asking a name in place of the ways in, and renaming in place of the chip. */
 		:where(body > nav .shell-name-form) { display: flex; flex-direction: column; gap: var(--sp-sm, 10px); }
 		:where(body > nav .shell-name-back) { font: inherit; color: inherit; background: none; border: 0; cursor: pointer;
@@ -5843,6 +6127,12 @@ _pgrollDir: "services/database/pgroll"
 		  :where(body > nav .shell-me:has(> .shell-signin-panel:not([hidden]))) { flex: 1 0 100%; flex-wrap: wrap; justify-content: flex-end;
 		    margin-inline-start: 0; padding-inline-start: 0; border-inline-start: 0; }
 		  :where(body > nav .shell-signin-panel) { position: static; flex: 1 0 100%; width: 100%; order: \(E._signinPhoneOrder); box-shadow: none; }
+		}
+		/* A person's popover is a menu, its entries carrying their own padding;
+		   on a phone it opens in the strip, whose keyline keeps the panel's. */
+		:where(body > nav .shell-signin-panel.shell-account) { gap: 2px; }
+		@media (min-width: 640px) {
+		  :where(body > nav .shell-signin-panel.shell-account) { padding: 6px; }
 		}
 		:where(body > nav .shell-signin-head) { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-sm, 8px); }
 		:where(body > nav .shell-signin-title) { font-size: 1.05em; font-weight: 700; }
@@ -6140,7 +6430,7 @@ _pgrollDir: "services/database/pgroll"
 	}
 	cluster: capabilities: blobs: E.code.capabilities.blobs
 	if E.code.capabilities.ai != _|_ {
-		cluster: capabilities: ai: E.code.capabilities.ai
+		cluster: capabilities: ai: {for m in ["text", "image"] if E.code.capabilities.ai[m] != _|_ {(m): E.code.capabilities.ai[m]}}
 	}
 	_serverOn: E._model._serverOn
 	// The derived effects whose handler is pronto's own (_frameworkHandlers).
@@ -6232,14 +6522,9 @@ _pgrollDir: "services/database/pgroll"
 	_entry: {
 		_policy: string
 		let _parts = strings.Split(E.terminal.surface.assets.html, "<link rel=\"icon\" href=\"data:,\">")
-		_markerCheck: [if !E._envelope._hasEnvelopeInjections || len(_parts) == 2 {true}, "omnishell html asset must contain exactly one <link rel=\"icon\" href=\"data:,\"> marker, found \(len(_parts)-1)"][0] & true
+		_markerCheck: [if len(_parts) == 2 {true}, "omnishell html asset must contain exactly one <link rel=\"icon\" href=\"data:,\"> marker, found \(len(_parts)-1)"][0] & true
 		format:       "text"
-		_html: [
-			if E._envelope._hasEnvelopeInjections if len(_parts) == 2 {
-				_parts[0] + E._envelope.headLinks + _parts[1]
-			},
-			E.terminal.surface.assets.html,
-		][0]
+		_html:        _parts[0] + E._envelope.headLinks + _parts[1]
 		// The meta travels in the release's hashed bytes, including offline
 		// navigation, so changing resource authority changes its identity.
 		_escaped: strings.Replace(strings.Replace(_policy, "&", "&amp;", -1), "\"", "&quot;", -1)
@@ -6605,6 +6890,12 @@ _pgrollDir: "services/database/pgroll"
 				if E.code.state.effects != _|_ if len(E.code.state.effects) > 0 {
 					deploymentKeys: {for n, d in E.code._deployments.deployments if d.target == "k8s" || d.target == "gcp" {(n): E.code._deployments.keys[n]}}
 				}
+
+				// The name each k8s and gcp deployment runs as: what its release is
+				// told to deploy, and a gcp release keeps apart from another's
+				// resources and its previews'.
+				let releasedNames = {for n, d in E.code._deployments.deployments if d.target == "k8s" || d.target == "gcp" {(n): d.name}}
+				if len(releasedNames) > 0 {deploymentNames: releasedNames}
 
 				// The bridges a release lowers past the cluster: each container's
 				// port, release targets and the cluster target building its image,

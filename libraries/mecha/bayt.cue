@@ -257,7 +257,7 @@ _mecha: bayt.#project & _where & {
 			}
 		}
 		"auth-image": _image & (deno.#cache & {entrypoints: "main.ts", frozen: false}).out & {
-			let _files = [for f in ["deno.json", "deno.lock", "atproto.ts", "claims.ts", "core.ts", "deployment.ts", "handles.ts", "jwt.ts", "main.ts", "notify.ts", "oidc.ts", "schema.ts", "session.ts", "where.ts"] {"services/auth/\(f)"}]
+			let _files = [for f in ["deno.json", "deno.lock", "atproto.ts", "claims.ts", "core.ts", "deployment.ts", "handles.ts", "jwt.ts", "live.ts", "main.ts", "notify.ts", "oidc.ts", "schema.ts", "session.ts", "where.ts"] {"services/auth/\(f)"}]
 			// deployment.ts reads config.json as the airlock does, with its reader.
 			let _airlock = [for f in ["config.ts", "expand.ts", "reentry.ts"] {"services/airlock/\(f)"}]
 			srcs: globs: list.Concat([_files, _airlock, ["services/compute/language.ts"]])
@@ -321,7 +321,7 @@ _mecha: bayt.#project & _where & {
 		"activepieces-image": (activepieces.#Target & {source: "services/activepieces"}).target
 		// The handler cage imports compute's realm through its sibling directory.
 		"airlock-image": _image & (deno.#cache & {entrypoints: "main.ts cage.ts tsbifrost.ts"}).out & {
-			let _airlock = ["deno.json", "deno.lock", "main.ts", "config.ts", "render.ts", "expand.ts", "airlock.ts", "handler.ts", "cage.ts", "reentry.ts", "read.ts", "blobs.ts", "multipart.ts", "seal.ts", "seal-tables.ts", "pdf.ts", "xlsx.ts", "tsbifrost.ts", "ai-models.ts", "white-background.ts", "package.json", "dapr.yaml"]
+			let _airlock = ["deno.json", "deno.lock", "main.ts", "config.ts", "render.ts", "expand.ts", "airlock.ts", "handler.ts", "admission.ts", "cage.ts", "reentry.ts", "read.ts", "blobs.ts", "multipart.ts", "seal.ts", "seal-tables.ts", "pdf.ts", "xlsx.ts", "tsbifrost.ts", "ai-models.ts", "white-background.ts", "package.json", "dapr.yaml"]
 			let _compute = ["compartment.ts", "realm.ts", "crypto.ts", "cheerio.ts", "xml.ts", "endowments.ts", "language.ts", "workers.ts", "wasm-select.ts", "query-stages.ts"]
 			srcs: globs: list.Concat([[for f in _airlock {"services/airlock/\(f)"}], [for f in _compute {"services/compute/\(f)"}], ["packages/compute-snapshot/src/json.ts"]])
 			cmd: "deno-install": (deno.#containerCmd & {

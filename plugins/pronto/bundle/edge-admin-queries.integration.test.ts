@@ -4,7 +4,7 @@ import { pathToFileURL } from 'node:url'
 import { EVENTS_COLUMNS } from '../../../libraries/mecha/services/lake/event.ts'
 import { startWorker } from '../../../libraries/mecha/packages/pglite-workerd/wrangler-dev.ts'
 import { PRONTO_RUNTIME_CLOUDFLARE_WORKER_COMPATIBILITY_DATE } from './cloudflare-runtime.ts'
-import { writeEdgeCompute } from './edge-compute.ts'
+import { placeQueries, writeEdgeCompute } from './edge-compute.ts'
 
 const here = new URL('../', import.meta.url)
 async function run(cmd: string, args: string[], stdin?: string): Promise<string> {
@@ -38,13 +38,15 @@ const TO = '2026-11-30T18:00:00.000Z'
  * it; every sixth page view is delivered twice, 400 s apart, so the copies
  * land in different files; every eleventh visitor's events arrive 30 hours
  * late, in a later partition or after the window's end; every seventh signs
- * up after the funnel's hour. */
+ * up after the funnel's hour. Every third reads one of 400 articles, each
+ * read two or three times, so the top pages end inside a tie. */
 const FIXTURE = (dir: string) => `
 SET TimeZone='UTC';
 CREATE TABLE visitors AS SELECT v, TIMESTAMPTZ '${FROM}' - INTERVAL 1 HOUR + to_seconds(((v * 487) % (7 * 86400 + 3600))::BIGINT) AS start FROM range(3000) t(v);
 CREATE TABLE steps AS
   SELECT v, 'page' AS type, '/' AS name, '{"path":"/"}' AS properties, start AS moment, 0 AS step FROM visitors
   UNION ALL SELECT v, 'page', '/kids', '{"path":"/kids"}', start + INTERVAL 30 SECOND, 1 FROM visitors WHERE v % 9 = 0
+  UNION ALL SELECT v, 'page', '/articles/' || (v % 400), '{"path":"/articles/' || (v % 400) || '"}', start + INTERVAL 90 SECOND, 4 FROM visitors WHERE v % 3 = 1
   UNION ALL SELECT v, 'track', 'cards.open', CASE WHEN v % 3 = 0 THEN '{"deck":"other"}' ELSE '{"deck":"starter"}' END, start + INTERVAL 60 SECOND, 2 FROM visitors WHERE v % 4 <> 3
   UNION ALL SELECT v, 'track', 'intent.signup', '{}', start + CASE WHEN v % 7 = 0 THEN INTERVAL 2 HOUR ELSE INTERVAL 120 SECOND END, 3 FROM visitors WHERE v % 5 IN (0, 1, 2);
 CREATE TABLE deliveries AS
@@ -109,6 +111,8 @@ Deno.test('the query Worker answers Admin over 600 Parquet objects as native Duc
   assert.ok(expected.raw[0].late > 0, 'late arrivals')
 
   const { queries } = await writeEdgeCompute(path.join(root, 'release'), mecha, omnishell, [], 'fixture', { bucket: 'fixture-events', columns: EVENTS_COLUMNS, dedup, funnels: { signup: funnel } })
+  // As publish-edge.ts places it, from what `wrangler r2 bucket info` reports.
+  await placeQueries(path.join(root, 'release', queries!.deployment), () => Promise.resolve(JSON.stringify({ name: 'fixture-events', location: 'ENAM' })))
   // A Worker beside it fills the same local bucket and reaches the query Worker by its service binding, as the app Worker does.
   await Deno.mkdir(path.join(root, 'seed'))
   await Deno.writeTextFile(path.join(root, 'seed/seed.js'), `export default { async fetch(request, env) {
@@ -134,15 +138,21 @@ Deno.test('the query Worker answers Admin over 600 Parquet objects as native Duc
       const started = performance.now()
       const response = await fetch(`${worker.origin}/admin/analytics`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
       const text = await response.text()
-      return { status: response.status, text, milliseconds: performance.now() - started }
+      return { status: response.status, text, timing: response.headers.get('server-timing'), milliseconds: performance.now() - started }
     }
     const timings: number[] = []
+    const splits = []
     let answer
     for (let i = 0; i < 3; i++) {
-      const { status, text, milliseconds } = await ask({ from: FROM, to: TO })
+      const { status, text, timing, milliseconds } = await ask({ from: FROM, to: TO })
       assert.equal(status, 200, text)
       answer = JSON.parse(text)
+      const { listMilliseconds: list, fetchMilliseconds: fetch, queryMilliseconds: query } = answer.scanned
+      assert.equal(timing, `list;dur=${list}, fetch;dur=${fetch}, query;dur=${query}`)
+      // The first request reads every object from R2, the next from the cache.
+      assert.equal(answer.scanned.cached, i === 0 ? 0 : inWindow.length)
       timings.push(milliseconds)
+      splits.push({ list, fetch, query })
     }
     const bytes = await Promise.all(inWindow.map(async ({ file }) => (await Deno.stat(file)).size))
     assert.deepEqual(answer.scanned.objects, inWindow.length)
@@ -150,11 +160,16 @@ Deno.test('the query Worker answers Admin over 600 Parquet objects as native Duc
     assert.deepEqual(answer.window, { from: FROM, to: TO })
     assert.deepEqual(answer.totals, expected.totals[0])
     assert.deepEqual(answer.timeline, expected.timeline)
-    assert.deepEqual(answer.pages, expected.pages)
+    // Native DuckDB's every page, of which the Worker answers the top rows.
+    assert.ok(expected.pages.length > 300, `${expected.pages.length} pages`)
+    assert.equal(expected.pages[19].pageviews, expected.pages[20].pageviews, 'the top rows end inside a tie')
+    assert.equal(answer.pages.length, 20)
+    assert.deepEqual(answer.pages, expected.pages.slice(0, 20))
+    assert.equal(answer.pagesTotal, expected.pages.length)
     assert.deepEqual(answer.funnels.signup.columns, Object.keys(expected.funnel[0]))
     assert.deepEqual(answer.funnels.signup.rows, expected.funnel.map((row: Record<string, unknown>) => Object.values(row)))
     assert.ok(answer.heapBytes < 128 * 1024 * 1024, `engine heap ${answer.heapBytes}`)
-    console.log(JSON.stringify({ objects: answer.scanned.objects, bytes: answer.scanned.bytes, readMilliseconds: answer.scanned.milliseconds, requestMilliseconds: timings.map(Math.round), heapBytes: answer.heapBytes, funnel: answer.funnels.signup.rows }))
+    console.log(JSON.stringify({ objects: answer.scanned.objects, bytes: answer.scanned.bytes, splits, requestMilliseconds: timings.map(Math.round), heapBytes: answer.heapBytes, funnel: answer.funnels.signup.rows }))
     const widest = await ask({ from: '2026-09-02T00:00:00.000Z', to: TO })
     assert.equal(widest.status, 200, widest.text)
     assert.ok(JSON.parse(widest.text).scanned.objects > inWindow.length)

@@ -65,6 +65,13 @@ say:
         priority: -1
         cmds:
           - do: "deno test --no-config --allow-read --allow-run=cue,docker rls-installation.integration.test.ts"
+      # A shared row's reach: what the policies show, and what one shape per
+      # table holds of it through the Electric mecha pins.
+      drive-reach:
+        priority: -1
+        cmds:
+          - do: "deno test --no-config --allow-read --allow-run=cue,docker drive-access.integration.test.ts"
+          - do: "deno test --no-config --allow-read --allow-env --allow-net=127.0.0.1 --allow-run=cue,docker drive-sync.integration.test.ts"
       # Server timers in PostgreSQL, delivered as the ticker delivers them, and
       # in a page's own cluster on its real and its held clock.
       machine-timers:
@@ -168,6 +175,8 @@ say:
           # The compute batch machine, run by mecha's snapshot coordinator over
           # PGlite: claims, captures, publication and materialization.
           - do: "mise exec -- deno test --parallel --config deno.json --allow-read --allow-write --allow-env mecha-snapshot.test.ts mecha-snapshot-materialize.test.ts"
+          # Rows anyone reads and their owner writes, as PostgREST enters PGlite.
+          - do: "mise exec -- deno test --config deno.json --allow-read --allow-write --allow-env --allow-run=cue anyone-reader.test.ts"
           - do: "mise exec -- deno test --parallel --config deno.json --frozen --allow-read --allow-write --allow-env --allow-run=cue cortex-machine.test.ts cortex-sources.test.ts cortex-conformance.test.ts cortex-validation.test.ts"
           - do: "mise exec -- deno test --parallel --config deno.json --allow-read --allow-write --allow-run=cue ir-render_test.ts ir-machine.test.ts"
       # What each Jessie role may be granted, held against both cages and the schema.
@@ -293,3 +302,8 @@ say:
       types:
         cmds:
           - do: "deno check --config deno.json *.ts"
+      # The *_regression.cue files unify with the compiler's own package, which
+      # no app and no scan evaluates.
+      regressions:
+        cmds:
+          - do: "cue vet -c ./..."

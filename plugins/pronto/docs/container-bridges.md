@@ -82,11 +82,14 @@ code: state: bridges: crawler: {
 
 A simulator is the expected local default: it answers the bridge's contract
 from fixtures, so a launched app shows plausible data and a check drives the
-real Airlock path against known answers, one fixture path per case. `{}` runs
-the container itself, for one whose own reach stays inside the stack, such as a
-runner a test points at a local SMTP server. Snapcards wires its checkout,
-Prodigi and Mailpit stand-ins by hand in `program_commerce.cue`; a bridge's
-simulator is that pattern as a declaration.
+real Airlock path against known answers, one fixture path per case. It states
+its image, its own `dockerfile`. A bridge whose container is already a
+simulator, or reaches nothing outside the stack, such as a runner a test points
+at a local SMTP server, is its own, `simulator: true`: the local stack and a
+dev-tier deployment run the container as it is, and a release deploys it only
+on the `targets` it names, so a fixture-backed simulator names none.
+Snapcards' checkout, Prodigi, Cloudprinter and mail containers are their own
+simulators (`program_commerce.cue`), as pronto's ads simulator is.
 
 ## Targets
 

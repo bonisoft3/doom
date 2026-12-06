@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"bonisoft.org/plugins/pronto/initdb"
 	"bonisoft.org/plugins/pronto/resilience"
 )
 
@@ -23,6 +24,13 @@ import (
 	// The Cloud Run service readers reach; the app's name unless it is known by
 	// another.
 	service: *name | =~"^[a-z]([-a-z0-9]{0,47}[a-z0-9])?$"
+	// The deployment released (docs/release-targets.md#deployments), filled
+	// by the release from its name: its service, database, jobs, secrets and
+	// account are named for it. The one running as the app is served as
+	// `service` at `domain`; another, by its own name at its run.app address
+	// alone. Its run account, `<deployment>-run`, is 6 to 30 characters, and
+	// it holds no `--`, which parts it from its previews'.
+	deployment: *name | =~"^[a-z][-a-z0-9]{0,24}[a-z0-9]$" & !~"--"
 	project: =~"^[a-z][a-z0-9-]{4,28}[a-z0-9]$"
 	region:  *"us-central1" | =~"^[a-z]+-[a-z]+[0-9]$"
 	// The Artifact Registry repository, in the region.
@@ -45,7 +53,9 @@ import (
 	// the preview, at the service's run.app address with no domain or alias
 	// mapped. The release sets it (`sayt release@gcp --preview=pr-32`), and
 	// `--delete` removes all of it when the pull request closes.
-	preview: *"" | =~"^[a-z0-9]([-a-z0-9]{0,14}[a-z0-9])?$"
+	// No `--`, which parts another deployment's name from its preview's, nor
+	// a tag of the release's own.
+	preview: *"" | =~"^[a-z0-9]([-a-z0-9]{0,14}[a-z0-9])?$" & !~"--" & !="release" & !="candidate"
 	// The project previews run in, apart from the release's: everything a
 	// preview makes, its images and its account are there, so whoever deploys
 	// previews holds no role in the released app's project. Absent, previews
@@ -102,7 +112,6 @@ import (
 		// The deployment it runs as (k8s/release.nu release-deployment).
 		deployment?: =~"^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$"
 		tsbifrost: *false | bool
-		aiModels:  *"" | string
 		// Provider API keys (e.g. GEMINI_API_KEY) mounted into tsbifrost/airlock
 		// from Secret Manager, keyed by environment variable name.
 		secrets: *{} | {[=~"^[A-Z][A-Z0-9_]*$"]: string}
@@ -242,11 +251,17 @@ import (
 	// Where this release's resources are: a preview's project when it has one.
 	_project:  [if R.preview != "" && R.previewProject != "" {R.previewProject}, R.project][0]
 	_registry: "\(R.region)-docker.pkg.dev/\(R._project)/\(R.repository)"
-	// What a preview's resources are named for: the app, and the preview.
-	_id:      [if R.preview != "" {"\(R.name)-\(R.preview)"}, R.name][0]
-	_service: [if R.preview != "" {"\(R.service)-\(R.preview)"}, R.service][0]
-	_domain:  [if R.domain != "" && R.preview == "" {R.domain}, ""][0]
-	_aliases: [if R.preview != "" {[]}, R.aliases][0]
+	// What a deployment's resources are named for, and a preview's: the
+	// deployment, and the preview, apart by `--` for another deployment than
+	// the app's own, so `app`'s preview staging-pr-32 is never app-staging's
+	// pr-32.
+	_own:     R.deployment == R.name
+	_sep:     [if _own {"-"}, "--"][0]
+	_id:      [if R.preview != "" {"\(R.deployment)\(_sep)\(R.preview)"}, R.deployment][0]
+	_named:   [if _own {R.service}, R.deployment][0]
+	_service: [if R.preview != "" {"\(_named)\(_sep)\(R.preview)"}, _named][0]
+	_domain:  [if R.domain != "" && R.preview == "" && _own {R.domain}, ""][0]
+	_aliases: [if R.preview != "" || !_own {[]}, R.aliases][0]
 	_iap:     R.iap && R.preview == ""
 	// Where readers are, which the door and a passkey's relying party are told
 	// (ORIGIN and WEBAUTHN_* in compose).
@@ -255,6 +270,9 @@ import (
 	_rpId:   _host
 
 	names: {
+		// What every name below starts with, for a resource of an app's own
+		// that is the deployment's and preview's alone, such as a secret.
+		id:         R._id
 		instance:   "\(R._id)-db" + [if R.sqlGeneration > 1 {"-\(R.sqlGeneration)"}, ""][0]
 		connection: "\(R._project):\(R.region):\(instance)"
 		database:             R.name
@@ -264,7 +282,7 @@ import (
 		// Previews share one, made once by the project's owner with only what
 		// a revision needs (docs/release-targets.md#previews), so the release
 		// that makes a preview needs no say over the project's IAM.
-		serviceAccount: [if R.preview != "" {"\(R.name)-preview"}, "\(R.name)-run"][0] + "@\(R._project).iam.gserviceaccount.com"
+		serviceAccount: [if R.preview != "" {"\(R.name)-preview"}, "\(R.deployment)-run"][0] + "@\(R._project).iam.gserviceaccount.com"
 		job:            "\(R._id)-initdb"
 		migrateJob:     "\(R._id)-migrate"
 		// The Cloud Scheduler job that pokes the ticker.
@@ -490,8 +508,10 @@ import (
 						image: (imageOf & {svc: "tsbifrost"}).out
 						env: list.Concat([[
 							{name: "TSBIFROST_PORT", value: "\(P.tsbifrost)"},
-							{name: "AI_TARGET", value: "gcp"},
-							if R.airlock.aiModels != "" {{name: "AI_MODELS", value: R.airlock.aiModels}},
+							// Its models are the deployment's section of the
+							// config.json its image holds.
+							{name: "PRONTO_CONFIG", value: "/airlock/config.json"},
+							{name: "PRONTO_DEPLOYMENT", value: R.airlock.deployment},
 						], [for k, v in R.airlock.secrets {(secretOf & {env: k, secret: v}).out}]])
 						startupProbe: {httpGet: {path: "/healthz", port: P.tsbifrost}, periodSeconds: 2, failureThreshold: 60}
 					}},
@@ -625,8 +645,8 @@ import (
 	// The schema, as compose's database builds it on a fresh volume: the app's
 	// database image runs its initdb directory once against Cloud SQL, over the
 	// socket Cloud Run mounts, and a database comment marks it done (as the k8s
-	// release's initdb Job does). Its re-runnable steps and the roles' grant run
-	// every release.
+	// release's initdb Job does). Its re-runnable steps run when the initialization
+	// set changes; the roles' grant runs every release.
 	//
 	// Where the app has pgroll migrations, the same job then carries the schema
 	// forward with the cluster's pgroll runner, as compose's migrate step does
@@ -654,7 +674,7 @@ import (
 			let pwVar = "EXTRA_DB_PASSWORD_\(strings.ToUpper(db))"
 			"""
 				psql -v ON_ERROR_STOP=1 -Xq --set=db="\(db)" --set=pw="${\(pwVar)}" <<'__EXTRA_DB__'
-				SELECT format($$DO $role$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = %L) THEN EXECUTE %L; ELSE EXECUTE %L; END IF; END $role$;$$, :'db', format('CREATE ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION PASSWORD %L', :'db', :'pw'), format('ALTER ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION PASSWORD %L', :'db', :'pw'))
+				SELECT format($$DO $role$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = %L AND rolsuper) THEN RAISE EXCEPTION 'extra database role %% must not be superuser', %L; END IF; IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = %L) THEN EXECUTE %L; ELSE EXECUTE %L; END IF; END $role$;$$, :'db', :'db', :'db', format('CREATE ROLE %I WITH LOGIN NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION PASSWORD %L', :'db', :'pw'), format('ALTER ROLE %I WITH LOGIN NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION PASSWORD %L', :'db', :'pw'))
 				\\gexec
 				SELECT format('GRANT %I TO postgres', :'db') \\gexec
 				SELECT format('REVOKE CONNECT, TEMPORARY ON DATABASE %I FROM PUBLIC', :'db') \\gexec
@@ -691,17 +711,19 @@ import (
 						image: [if R.migrate != _|_ {(imageOf & {svc: "schema"}).out}, (imageOf & {svc: "database"}).out][0]
 						command: ["bash", "-c", """
 							set -euo pipefail
+							pronto_initdb_psql() { psql "$@"; }
+							\(initdb.#Functions)
 							# Validation migrations and machine writers run as this owner
 							# under forced RLS; switched roles still meet every policy.
 							psql -v ON_ERROR_STOP=1 -XqAc "ALTER ROLE postgres BYPASSRLS"
+							# Replay selection matches the k8s release; applied bytes stay history.
+							replayed=()
+							for f in /docker-entrypoint-initdb.d/005_create_tables.sql /docker-entrypoint-initdb.d/006_policies.sql /docker-entrypoint-initdb.d/007_txid.sql /docker-entrypoint-initdb.d/008_publication.sql /docker-entrypoint-initdb.d/[0-7][0-9][0-9]_machines.sql /docker-entrypoint-initdb.d/[0-7][0-9][0-9]_mecha_actors.sql /docker-entrypoint-initdb.d/802_signals.sql; do
+							  case " \(strings.Join(R.database.applied, " ")) " in *" ${f##*/} "*) continue ;; esac
+							  if [ -f "$f" ]; then replayed+=("$f"); fi
+							done
 							marker=$(psql -XtAc "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = current_database()")
 							if [ "$marker" = "pronto initdb" ]; then echo "initdb: already built"
-							  # Its re-runnable steps are the release's, though (k8s.cue's list).
-							  replayed=()
-							  for f in /docker-entrypoint-initdb.d/005_create_tables.sql /docker-entrypoint-initdb.d/006_policies.sql /docker-entrypoint-initdb.d/007_txid.sql /docker-entrypoint-initdb.d/008_publication.sql /docker-entrypoint-initdb.d/[0-7][0-9][0-9]_machines.sql /docker-entrypoint-initdb.d/[0-7][0-9][0-9]_mecha_actors.sql /docker-entrypoint-initdb.d/802_signals.sql; do
-							    case " \(strings.Join(R.database.applied, " ")) " in *" ${f##*/} "*) continue ;; esac
-							    if [ -f "$f" ]; then replayed+=("$f"); fi
-							  done
 							  # A timer interpreter the database runs changes only with its
 							  # deadlines' migration (emit.cue's timer check), which replaying the
 							  # step would pass by stamping the new one over deadlines it misreads.
@@ -715,11 +737,12 @@ import (
 							      fi
 							    done < <(grep '^COMMENT ON FUNCTION "[^"]*_timer_arm"() IS ' "$f")
 							  done
-							  for f in "${replayed[@]}"; do psql -v ON_ERROR_STOP=1 -Xq -f "$f"; done
+							  pronto_generated_set apply "${replayed[@]}"
 							else
 							  source /usr/local/bin/docker-entrypoint.sh
 							  docker_process_sql() { psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --no-password --no-psqlrc --dbname "$POSTGRES_DB" "$@"; }
 							  docker_process_init_files /docker-entrypoint-initdb.d/*
+							  pronto_generated_set record "${replayed[@]}"
 							  psql -XqAc "COMMENT ON DATABASE \\"$POSTGRES_DB\\" IS 'pronto initdb'"
 							fi
 							# Cloud SQL's postgres is no superuser: crud and auth connect as it
@@ -771,6 +794,11 @@ import (
 		registry:   R._registry
 		service:    R._service
 		if R.preview != "" {preview: R.preview}
+		// The tags its images take in the app's repositories, which another
+		// deployment's release, running at once, never moves.
+		let own = [if R._own {""}, "\(R.deployment)--"][0]
+		tag:          own + [if R.preview != "" {R.preview}, "release"][0]
+		candidateTag: own + "candidate"
 		names:    R.names
 		sqlTier:  R.sqlTier
 		sqlFlags: [if R.preview != "" {#PreviewSqlFlags}, #SqlFlags][0]

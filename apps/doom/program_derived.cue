@@ -14,6 +14,7 @@ code: surface: screens: {
 			{table: "player", op: "reduce"},
 		]
 		charts: []
+		controls: []
 		files: {handlers: ["shell/handlers/match_control.js"], adapters: []}
 	}
 	lobby: {
@@ -24,6 +25,7 @@ code: surface: screens: {
 			{table: "match", op: "reduce"},
 		]
 		charts: []
+		controls: []
 		files: {handlers: ["shell/handlers/enter_arena.js"], adapters: []}
 	}
 }

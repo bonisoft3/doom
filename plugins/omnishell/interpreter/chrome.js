@@ -25,7 +25,7 @@ const LOGIN = {
 // The nav's, drawn wherever a session exists — behind a gate, or as the guest
 // every app with a table of its own is handed.
 const SESSION = {
-  chrome_signout: "sign out",
+  chrome_signout: "Sign out",
 };
 
 // The ways in, drawn for anyone not signed in as a person wherever the app
@@ -138,7 +138,25 @@ export const CHROME_KEYS = {
   recovery: Object.keys(RECOVERY),
 };
 
-export const CHROME = { ...LOGIN, ...SESSION, ...SIGNIN, ...PROVIDERS, ...CONSENT, ...RECOVERY };
+// Optional UI strings with built-in English fallbacks so existing app catalogues remain valid.
+const ACCOUNT_EXTRA = {
+  chrome_account_security: "Account & security",
+  chrome_account_security_menu: "Security",
+  chrome_danger_zone: "Danger zone",
+  chrome_way_manage: "Manage",
+  chrome_way_reauth: "Sign in again",
+  chrome_signed_in_as: "Signed in as",
+  chrome_passkey_hint: "Fingerprint, face or screen lock",
+  chrome_way_only: "Your only way in — can't be removed",
+  chrome_recovery_codes_hint: "Each one signs you in once if you lose your passkey.",
+  chrome_delete_hint: "Removes your account and everything in it.",
+  chrome_delete_start: "Delete…",
+  chrome_delete_title: "Delete your account?",
+  chrome_delete_body: "This removes your account and everything in it, and signs you out on every device. It can't be undone.",
+  chrome_delete_keep: "Keep my account",
+};
+
+export const CHROME = { ...LOGIN, ...SESSION, ...SIGNIN, ...PROVIDERS, ...CONSENT, ...RECOVERY, ...ACCOUNT_EXTRA };
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -350,7 +368,7 @@ export const supportsPasskeys = () =>
  * others (`lemon-manatee-8048` is "lemon manatee"). */
 export const nameOf = (handle) => (handle ?? "").replace(/-[0-9a-f]{4}$/, "").replaceAll("-", " ");
 
-function stroke(doc, cls, shapes) {
+export function stroke(doc, cls, shapes) {
   const svg = doc.createElementNS(SVG_NS, "svg");
   svg.setAttribute("class", cls);
   svg.setAttribute("viewBox", "0 0 24 24");
@@ -367,6 +385,20 @@ function stroke(doc, cls, shapes) {
   }
   return svg;
 }
+
+/** The account's marks: its menu entries' and its dialog's. */
+export const ACCOUNT_ICONS = {
+  page: [["circle", { cx: "12", cy: "8", r: "4" }], ["path", { d: "M4 21c0-4.4 3.6-8 8-8s8 3.6 8 8" }]],
+  rename: [["path", { d: "M4 20h4L19 9l-4-4L4 16v4z" }]],
+  shield: [["path", { d: "M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6l7-3z" }]],
+  shieldCheck: [["path", { d: "M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6l7-3z" }], ["path", { d: "M9 12l2 2 4-4" }]],
+  signout: [["path", { d: "M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10" }]],
+  key: [["circle", { cx: "8", cy: "15", r: "4" }], ["path", { d: "M11 12l9-9M17 6l3 3M15 8l2 2" }]],
+  close: [["path", { d: "M6 6l12 12M18 6L6 18" }]],
+  plus: [["path", { d: "M12 5v14M5 12h14" }]],
+  back: [["path", { d: "M15 6l-6 6 6 6" }]],
+  alert: [["circle", { cx: "12", cy: "12", r: "9" }], ["path", { d: "M12 8v5M12 16h.01" }]],
+};
 
 const moreIcon = (doc) => stroke(doc, "shell-more-icon", [
   ["circle", { cx: "5", cy: "12", r: "1", fill: "currentColor" }],
@@ -507,14 +539,14 @@ function renameItem(doc) {
   rename.setAttribute("type", "button");
   rename.className = "shell-rename";
   rename.setAttribute("data-auth-action", "rename");
-  rename.append(worded(doc, "span", "", "chrome_rename"));
+  rename.append(stroke(doc, "shell-menu-icon", ACCOUNT_ICONS.rename), worded(doc, "span", "", "chrome_rename"));
   return rename;
 }
 
-/** A person's end of the nav: their chip, opening the account's panel in
- * place — their page where the app has one, Rename, and Sign out, after which
- * the account is still among Passkey's. `label` is the word under the name:
- * the address a provider vouched for, or the copy key of how they signed in. */
+/** A person's end of the nav: their chip, opening the account's popover in
+ * place — their page where the app has one, Rename, Account & security (which
+ * opens a centered dialog for ways, recovery, and account deletion), and
+ * Sign out, after which the account is still among Passkey's. */
 export function accountBox(doc, cfg, user, label) {
   const box = doc.createElement("span");
   box.className = "shell-me";
@@ -543,24 +575,29 @@ export function accountBox(doc, cfg, user, label) {
     if (route === undefined) throw new Error(`auth.self names "${self.route}", which is no route of this app`);
     // The person is fixed for the session; only the locale of their address
     // moves, so the strip's own pass composes the href (localizeStrip).
-    const page = worded(doc, "a", "shell-account-page", "chrome_profile");
+    const page = doc.createElement("a");
+    page.className = "shell-account-page";
+    page.append(stroke(doc, "shell-menu-icon", ACCOUNT_ICONS.page), worded(doc, "span", "", "chrome_profile"));
     page.setAttribute("data-route", self.route);
     for (const [, name] of route.path.matchAll(/:(\w+)/g)) page.setAttribute(`data-param-${name}`, user[name]);
     panel.append(page);
   }
+  const security = doc.createElement("button");
+  security.setAttribute("type", "button");
+  security.className = "shell-account-security";
+  security.setAttribute("data-auth-action", "account-security");
+  const badge = doc.createElement("span");
+  badge.className = "shell-account-badge";
+  badge.setAttribute("hidden", "");
+  badge.setAttribute("aria-hidden", "true");
+  security.append(stroke(doc, "shell-menu-icon", ACCOUNT_ICONS.shield), worded(doc, "span", "shell-menu-label", "chrome_account_security_menu"), badge);
+  if (!cfg.auth?.service) security.setAttribute("hidden", "");
   const out = doc.createElement("button");
   out.setAttribute("type", "button");
   out.className = "shell-signout";
   out.setAttribute("data-auth-action", "signout");
-  out.append(worded(doc, "span", "", "chrome_signout"));
-  // Deleting is for good, so the first press only asks (data-confirm) and the
-  // panel closing takes the question back.
-  const drop = doc.createElement("button");
-  drop.setAttribute("type", "button");
-  drop.className = "shell-delete";
-  drop.setAttribute("data-auth-action", "delete-account");
-  drop.append(worded(doc, "span", "shell-delete-ask", "chrome_delete_account"), worded(doc, "span", "shell-delete-confirm", "chrome_delete_confirm"));
-  panel.append(renameItem(doc), out, drop);
+  out.append(stroke(doc, "shell-menu-icon", ACCOUNT_ICONS.signout), worded(doc, "span", "", "chrome_signout"));
+  panel.append(renameItem(doc), security, out);
   box.append(open, panel);
   return box;
 }

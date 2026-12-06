@@ -13,6 +13,7 @@ use release.nu [
 	get-operator-cache-dir
 	fetch-verified
 	resolve-app
+	deployment-name
 	render-manifests
 	read-environment
 	auth-provider-environment
@@ -24,7 +25,7 @@ use release.nu [
 	release-deployment
 	read-config
 	airlock-secrets
-	stand-in-env
+	simulator-env
 	registered-clients
 	roles-reconciled
 	opaque-secret
@@ -64,6 +65,8 @@ def run-tests [] {
 	test_events_rollouts
 	test_airlock_manifests
 	test_deployment_domain
+	test_two_deployments
+	test_deployment_name
 	test_airlock_wall
 	test_wall_probes
 	test_airlock_secrets
@@ -72,8 +75,8 @@ def run-tests [] {
 	test_airlock_seal
 	test_airlock_refusals
 	test_release_refusals
-	test_stand_ins_release
-	test_stand_ins_on_kind
+	test_simulators_release
+	test_simulators_on_kind
 	test_resolve_app_by_path
 	test_resolve_app_nonexistent_fails
 	test_schema_jobs
@@ -116,25 +119,24 @@ def test_operators_metadata [] {
 def test_resolve_app_by_path [] {
 	print "test resolve-app finds sample..."
 	let app = (resolve-app ($fixtures_dir | path join "sample"))
-	assert equal $app.name "sample"
+	assert equal $app.dir ($fixtures_dir | path join "sample")
 	assert ($app.cue_path | path exists)
 
 	print "test resolve-app finds minimal..."
 	let minimal = (resolve-app ($fixtures_dir | path join "minimal"))
-	assert equal $minimal.name "minimal"
 	assert ($minimal.cue_path | path exists)
+}
 
-	# A checkout or worktree whose directory basename differs from App.name (or GCP.name)
-	# resolves the declared release name rather than the checkout directory's basename.
-	let tmp = (mktemp -d)
-	let wt = ($tmp | path join "workspace-checkout")
-	let gcp_wt = ($tmp | path join "gcp-checkout")
-	mkdir $wt $gcp_wt
-	"package fixture\nApp: name: \"declared-k8s\"\n" | save -f ($wt | path join "release.cue")
-	"package fixture\nGCP: name: \"declared-gcp\"\n" | save -f ($gcp_wt | path join "release.cue")
-	assert equal (resolve-app $wt).name "declared-k8s"
-	assert equal (resolve-app $gcp_wt).name "declared-gcp"
-	rm -rf $tmp
+# The k8s and gcp releases named what they deployed by release.cue, so a
+# second deployment of either released over the first: the deployment's
+# name, which its generated rule sets, names it now.
+def test_deployment_name [] {
+	print "test a release takes its deployment's name from --name or its rule, and refuses none..."
+	assert equal (deployment-name "given") "given"
+	assert equal (with-env {SAY_RELEASE_ARGS_NAME: "ruled"} { deployment-name }) "ruled"
+	assert equal (with-env {SAY_VERIFY_ARGS_NAME: "checked"} { deployment-name --verb VERIFY }) "checked"
+	let refused = (try { with-env {SAY_RELEASE_ARGS_NAME: ""} { deployment-name }; "" } catch {|e| $e.msg })
+	assert ($refused | str contains "the deployment's name is not set: run release@<deployment>") $refused
 }
 
 def test_resolve_app_nonexistent_fails [] {
@@ -681,7 +683,7 @@ def test_fetch_verified_cache_hit [] {
 
 def test_release_k8s_dry_run_cli [] {
 	print "test release.nu --dry-run prints manifests without cluster mutation..."
-	let res = (do { nu ($k8s_dir | path join "release.nu") --dry-run --app ($fixtures_dir | path join "sample") } | complete)
+	let res = (do { nu ($k8s_dir | path join "release.nu") --dry-run --app ($fixtures_dir | path join "sample") --name sample } | complete)
 
 	assert equal $res.exit_code 0
 	assert ($res.stdout | str contains "kind: Service")
@@ -695,7 +697,7 @@ def test_release_nu_k8s_platform_cli [] {
 	print "test release.nu --dry-run -e eks renders EKS manifests..."
 	let res = (do {
 		cd ($fixtures_dir | path join "sample")
-		nu ($k8s_dir | path join "release.nu") --dry-run -e eks
+		nu ($k8s_dir | path join "release.nu") --dry-run -e eks --name sample
 	} | complete)
 
 	assert equal $res.exit_code 0
@@ -707,7 +709,7 @@ def test_cloud_release_refused [] {
 	print "test a cloud release that would deploy is refused before touching anything..."
 	# The Kind path alone provisions operators, observability and TLS; an EKS
 	# release once went ahead without them.
-	let res = (do { nu ($k8s_dir | path join "release.nu") --app ($fixtures_dir | path join "sample") -e eks } | complete)
+	let res = (do { nu ($k8s_dir | path join "release.nu") --app ($fixtures_dir | path join "sample") --name sample -e eks } | complete)
 	assert ($res.exit_code != 0)
 	assert ($res.stderr | str contains "release to eks is not implemented")
 }
@@ -783,7 +785,7 @@ def test_native_runtime [] {
 	assert equal ($redis.env | where name == REDIS_MAXMEMORY | first | get value) "256mb"
 	let refused = (try { runtime-services {services: {compute: {environment: {DUCKSTREAM_ENGINE: duckdb-snapshot}}}}; false } catch { true })
 	assert $refused
-	let gcp = (do { nu ($pronto_dir | path join gcp release.nu) --dry-run --app $app.dir } | complete)
+	let gcp = (do { nu ($pronto_dir | path join gcp release.nu) --dry-run --app $app.dir --name native } | complete)
 	assert equal $gcp.exit_code 0
 	assert ($gcp.stdout | str contains "us-central1-docker.pkg.dev/test-project/pronto/native-compute:latest")
 	assert ($gcp.stdout | str contains "storageClassName: standard-rwo")
@@ -898,6 +900,38 @@ def test_deployment_domain [] {
 	let app = (resolve-app ($fixtures_dir | path join effects))
 	let docs = (render-manifests $app.cue_path kind | from yaml)
 	assert equal ($docs | where kind == Gateway | first | get spec.listeners.0.hostname) "effects.example.test"
+	print "  ok"
+}
+
+# Both k8s deployments of one app released into App.namespace, App.name's:
+# the second over the first. Each runs as its own name now, its namespace and
+# every resource apart from the other's.
+def test_two_deployments [] {
+	print "test two k8s deployments render disjoint namespaces and resources..."
+	let cue_path = ($fixtures_dir | path join effects release.cue)
+	let render = {|deployment, name| with-env {PRONTO_DEPLOYMENT: $deployment} { render-manifests $cue_path kind --name $name } | from yaml }
+	let production = (do $render k8s effects)
+	let sandbox = (do $render hosted effects-hosted)
+	let placed = {|docs| $docs | each {|d| $"($d.metadata.namespace? | default '')/($d.kind)/($d.metadata.name)" } }
+	let namespaces = {|docs| $docs | where kind == Namespace | get metadata.name }
+	assert equal (do $namespaces $production) [effects]
+	assert equal (do $namespaces $sandbox) [effects-hosted]
+	let shared = (do $placed $production | where {|p| $p in (do $placed $sandbox) })
+	assert equal $shared [] $"both deployments render ($shared | str join ', ')"
+	assert ($sandbox | where kind == Deployment | all {|d| $d.metadata.name starts-with "effects-hosted-" and $d.metadata.namespace == "effects-hosted" })
+	assert equal ($sandbox | where kind == Gateway | first | get spec.listeners.0.hostname) "effects.example.test"
+	assert equal ($production | where kind == Gateway | first | get spec.listeners.0.hostname) "effects.localhost"
+	# Codex: a release.cue stating App.namespace put both in it, where each
+	# answered the other's fixed Dapr app ids.
+	let file = (mktemp -t effects.XXXXXX.json | str trim)
+	{App: {namespace: shop}} | to json | save -f $file
+	let stated = (try { with-env {PRONTO_DEPLOYMENT: hosted} { render-manifests $cue_path kind --name effects-hosted --data $file }; "" } catch {|e| $e.msg })
+	rm $file
+	assert ($stated | str contains "App.namespace: conflicting values") $stated
+	# Codex: told hosted by PRONTO_DEPLOYMENT and production's name, a release
+	# deployed into production's namespace what hosted's section configures.
+	let crossed = (try { with-env {PRONTO_DEPLOYMENT: hosted} { render-manifests $cue_path kind --name effects }; "" } catch {|e| $e.msg })
+	assert ($crossed | str contains "PRONTO_DEPLOYMENT names hosted, which runs as effects-hosted, and the release is told effects") $crossed
 	print "  ok"
 }
 
@@ -1351,34 +1385,36 @@ def test_release_refusals [] {
 	print "  ok"
 }
 
-# kind runs a dev-tier deployment's stand-ins: a conversion released as one
+# kind runs a dev-tier deployment's simulators: a conversion released as one
 # reaches the ads simulator, never the platform, so its placeholder ids are
 # accepted as launch accepts them; a deployment of any other tier, on kind
 # or elsewhere, is refused them, and reaches no stand-in.
-def test_stand_ins_release [] {
-	print "test a dev-tier deployment reaches the stand-ins its section names, with compose's keys..."
-	let app = (resolve-app ($fixtures_dir | path join stand-ins))
+def test_simulators_release [] {
+	print "test a dev-tier deployment reaches the simulators its section names, with compose's keys..."
+	let app = (resolve-app ($fixtures_dir | path join simulators))
 	let compose = (do { hide-env -i META_CAPI_TOKEN; cd $app.dir; docker compose config --format json } | from json)
 	let facts = (open ($app.dir | path join .pronto cluster.json))
 	let named = {|name| with-env {PRONTO_DEPLOYMENT: $name} { release-deployment (read-config $app.dir) k8s } }
 	let refused = (try { with-env {PRONTO_DEPLOYMENT: k8s} { render-manifests $app.cue_path kind }; "" } catch {|e| $e.msg })
 	assert ($refused | str contains "ads.buy.meta.pixel is \"0\"") $refused
 	let airlock = (airlock-services $compose $facts (do $named kind))
-	assert $airlock.standIns
+	assert $airlock.simulators
 	# The containers compose runs at the URLs the section names, the AI
 	# gateway among them, on their own compose services.
 	assert equal ($airlock.bridges | items {|c, b| [$c $b.port $b.build] }) [[ads-simulator 8080 ads-simulator] [checkout-simulator 8080 checkout-simulator] [mail-simulator 8080 mail-simulator] [tsbifrost 8090 tsbifrost] [mailpit 8025 mailpit]]
 	let secrets = (with-env {META_CAPI_TOKEN: ""} { airlock-secrets $compose $airlock })
 	assert equal $secrets.values {META_CAPI_TOKEN: simulator}
-	assert equal $secrets.bridges.tsbifrost.values {GEMINI_API_KEY: the-developers-own}
+	# The gateway compose runs as the local stack's deployment calls the
+	# released one's models, its section of the configuration its image holds.
+	assert equal $secrets.bridges.tsbifrost.values {GEMINI_API_KEY: the-developers-own, PRONTO_DEPLOYMENT: kind}
 	let docs = (with-env {PRONTO_DEPLOYMENT: kind} { render-manifests $app.cue_path kind } | from yaml)
-	for d in [stand-ins-airlock stand-ins-airlock-mesh] {
+	for d in [simulators-airlock simulators-airlock-mesh] {
 		assert equal ($docs | where kind == Deployment and metadata.name == $d | first | get spec.template.spec.containers.0.env | where name == PRONTO_DEPLOYMENT | first | get value) kind
 	}
 	assert equal ($docs | where {|d| $d.kind == Service and ($d.metadata.labels? | default {} | get -o "pronto.dev/bridge") == "true" } | get metadata.name | sort) [ads-simulator checkout-simulator mail-simulator mailpit tsbifrost]
 	# The production deployment reaches its origins: no stand-in runs for it.
 	let live = (airlock-services $compose $facts (do $named k8s))
-	assert not $live.standIns
+	assert not $live.simulators
 	assert equal $live.bridges {}
 	print "  ok"
 }
@@ -1387,9 +1423,9 @@ def test_stand_ins_release [] {
 # simulator's webhooks and the printers' artwork fetches never reached the
 # door, the mail simulator's Mailpit was never deployed, and the checkout page
 # named a host port nothing on kind listens on.
-def test_stand_ins_on_kind [] {
+def test_simulators_on_kind [] {
 	print "test a stand-in reaches what it names and nothing else, its own containers run beside it, and a browser reaches its page..."
-	let app = (resolve-app ($fixtures_dir | path join stand-ins))
+	let app = (resolve-app ($fixtures_dir | path join simulators))
 	let compose = (do { hide-env -i META_CAPI_TOKEN; cd $app.dir; docker compose config --format json } | from json)
 	let facts = (open ($app.dir | path join .pronto cluster.json))
 	let kind = (with-env {PRONTO_DEPLOYMENT: kind} { release-deployment (read-config $app.dir) k8s })
@@ -1404,7 +1440,7 @@ def test_stand_ins_on_kind [] {
 	assert ("ORIGIN" not-in $secrets.bridges.checkout-simulator.values)
 	# agy on #2601: compose resolved the effects' secrets from the host, so a
 	# key exported there reached the cluster in the simulator's place.
-	let resolved = (with-env {META_CAPI_TOKEN: live-key-from-the-host} { stand-in-env $app.dir $airlock.secrets })
+	let resolved = (with-env {META_CAPI_TOKEN: live-key-from-the-host} { simulator-env $app.dir $airlock.secrets })
 	assert equal $resolved.META_CAPI_TOKEN simulator
 	let refusal = {|f| try { do $f; "" } catch {|e| $e.msg } }
 	# A section naming a container compose no longer runs is refused by name.
@@ -1412,45 +1448,45 @@ def test_stand_ins_on_kind [] {
 	assert ((do $refusal { airlock-services ($compose | upsert services.database {image: x} | upsert services.mailpit {image: x, environment: {DB: "postgres://database:5432/x"}}) $facts $kind }) | str contains "caddy, alone")
 
 	let docs = (with-env {PRONTO_DEPLOYMENT: kind} { render-manifests $app.cue_path kind } | from yaml)
-	let policy = {|c| $docs | where kind == NetworkPolicy and metadata.name == $"stand-ins-bridge-($c)" | first | get spec }
+	let policy = {|c| $docs | where kind == NetworkPolicy and metadata.name == $"simulators-bridge-($c)" | first | get spec }
 	let checkout = (do $policy checkout-simulator)
 	# Out: the door alone, by its pods; no world.
-	assert equal ($checkout.egress | skip 1) [{to: [{podSelector: {matchLabels: {"app.kubernetes.io/name": stand-ins, "app.kubernetes.io/component": caddy}}}], ports: [{port: 8080, protocol: TCP}]}]
+	assert equal ($checkout.egress | skip 1) [{to: [{podSelector: {matchLabels: {"app.kubernetes.io/name": simulators, "app.kubernetes.io/component": caddy}}}], ports: [{port: 8080, protocol: TCP}]}]
 	# In: the daprd, and a browser through the gateway.
 	assert equal ($checkout.ingress | length) 2
 	assert equal ($checkout.ingress | last) {from: [{namespaceSelector: {matchLabels: {"kubernetes.io/metadata.name": envoy-gateway-system}}}], ports: [{port: 8080, protocol: TCP}]}
 	# Mailpit: the mail simulator in, nothing out; the daprd never calls it.
 	let mailpit = (do $policy mailpit)
-	assert equal $mailpit.ingress [{from: [{podSelector: {matchLabels: {"app.kubernetes.io/name": stand-ins, "app.kubernetes.io/component": mail-simulator}}}], ports: [{port: 8025, protocol: TCP}]}]
+	assert equal $mailpit.ingress [{from: [{podSelector: {matchLabels: {"app.kubernetes.io/name": simulators, "app.kubernetes.io/component": mail-simulator}}}], ports: [{port: 8025, protocol: TCP}]}]
 	assert equal ($mailpit.egress | length) 1
-	let mesh = ($docs | where kind == NetworkPolicy and metadata.name == stand-ins-airlock-mesh | first | get spec.egress | each {|e| $e.to?.0?.podSelector?.matchLabels?."app.kubernetes.io/component"? } | compact)
+	let mesh = ($docs | where kind == NetworkPolicy and metadata.name == simulators-airlock-mesh | first | get spec.egress | each {|e| $e.to?.0?.podSelector?.matchLabels?."app.kubernetes.io/component"? } | compact)
 	assert ("mailpit" not-in $mesh)
 	assert ("checkout-simulator" in $mesh)
 	# The page at its own host on the gateway, which the simulator is told.
 	let listener = ($docs | where kind == Gateway | first | get spec.listeners | where name == bridge-checkout-simulator | first)
-	assert equal [$listener.hostname $listener.port $listener.protocol] [checkout-simulator.stand-ins.localhost 80 HTTP]
-	let route = ($docs | where kind == HTTPRoute and metadata.name == stand-ins-bridge-checkout-simulator | first | get spec)
-	assert equal $route.parentRefs [{name: stand-ins-gateway, sectionName: bridge-checkout-simulator}]
+	assert equal [$listener.hostname $listener.port $listener.protocol] [checkout-simulator.simulators.localhost 80 HTTP]
+	let route = ($docs | where kind == HTTPRoute and metadata.name == simulators-bridge-checkout-simulator | first | get spec)
+	assert equal $route.parentRefs [{name: simulators-gateway, sectionName: bridge-checkout-simulator}]
 	assert equal $route.rules.0.backendRefs [{name: checkout-simulator, port: 8080}]
 	# The page is framed by the payments realm, which the gateway serves beside
 	# the app, under a certificate of its own, to the door.
 	let listeners = ($docs | where kind == Gateway | first | get spec.listeners)
-	assert equal ($listeners | where protocol == HTTPS | each {|l| [$l.hostname $l.tls.certificateRefs.0.name] }) [[stand-ins.localhost stand-ins-tls] [payments.stand-ins.localhost stand-ins-payments-tls]]
-	assert ("payments.stand-ins.localhost" in ($docs | where kind == HTTPRoute and metadata.name == stand-ins-route | first | get spec.hostnames))
-	let container = ($docs | where kind == Deployment and metadata.name == stand-ins-bridge-checkout-simulator | first | get spec.template.spec.containers.0)
-	assert equal $container.env [{name: ORIGIN, value: "http://checkout-simulator.stand-ins.localhost"}]
+	assert equal ($listeners | where protocol == HTTPS | each {|l| [$l.hostname $l.tls.certificateRefs.0.name] }) [[simulators.localhost simulators-tls] [payments.simulators.localhost simulators-payments-tls]]
+	assert ("payments.simulators.localhost" in ($docs | where kind == HTTPRoute and metadata.name == simulators-route | first | get spec.hostnames))
+	let container = ($docs | where kind == Deployment and metadata.name == simulators-bridge-checkout-simulator | first | get spec.template.spec.containers.0)
+	assert equal $container.env [{name: ORIGIN, value: "http://checkout-simulator.simulators.localhost"}]
 
 	# Codex on #2601: the airlock on kind was told it ran on k8s, so a bridge
 	# simulated locally but naming no k8s target settled as not deployed and
 	# never reached its simulator. The runtime's own check, on the deployment
 	# the Deployment states, of a bridge the dev tier runs and production's not.
-	let deployment = ($docs | where kind == Deployment and metadata.name == stand-ins-airlock | first | get spec.template.spec.containers.0.env | where name == PRONTO_DEPLOYMENT | first | get value)
+	let deployment = ($docs | where kind == Deployment and metadata.name == simulators-airlock | first | get spec.template.spec.containers.0.env | where name == PRONTO_DEPLOYMENT | first | get value)
 	let config = ($fixtures_dir | path join .. .. deno.json)
 	let settles = {|d| ^deno eval --config $config $"import { deploymentNamed, notDeployed } from '@bonisoft3/mecha/services/airlock/config.ts'; const c = { deployments: { kind: { effects: { ads: { bridge: 'ads', url: 'http://ads-simulator:8080' } } }, k8s: { effects: { ads: { bridge: 'ads', deployed: false } } } } }; console.log\(JSON.stringify\(notDeployed\(deploymentNamed\(c, '($d)'\), 'ads', 'failed'\)\)\)" | str trim }
 	assert equal $deployment kind
 	assert equal (do $settles $deployment) "null"
 	assert ((do $settles k8s) | str contains "not deployed")
-	assert equal ($docs | where kind == Deployment and metadata.name == stand-ins-airlock | first | get spec.template.spec.containers.0.env | where name == AIRLOCK_RELEASE | first | get value) k8s
+	assert equal ($docs | where kind == Deployment and metadata.name == simulators-airlock | first | get spec.template.spec.containers.0.env | where name == AIRLOCK_RELEASE | first | get value) k8s
 
 	# The wall's probes hold a simulator to what it names: no world, its own
 	# container reached, the daprd's calls none of Mailpit.
@@ -1473,7 +1509,7 @@ def test_airlock_refusals [] {
 	let facts = (open ($app.dir | path join .pronto cluster.json))
 	let k8s = (release-deployment (read-config $app.dir) k8s)
 	let refusal = {|f| try { do $f; "" } catch {|e| $e.msg } }
-	# The AI gateway runs only among a dev-tier deployment's stand-ins: a gcp
+	# The AI gateway runs only among a dev-tier deployment's simulators: a gcp
 	# deployment on GKE reaching it otherwise is refused here, a k8s one at
 	# generate, and an app whose effects reach it elsewhere alone releases
 	# without it.
@@ -1495,7 +1531,7 @@ def test_airlock_refusals [] {
 	assert ($unwalled | str contains "the airlock's wall is its NetworkPolicies") $unwalled
 	# Nor an app in a namespace of the cluster's own, whose services admit
 	# every pod of theirs.
-	let shared = (try { effects-manifests --data {namespace: cnpg-system}; "" } catch {|e| $e.msg })
+	let shared = (try { effects-manifests --data {name: cnpg-system}; "" } catch {|e| $e.msg })
 	assert ($shared | str contains "would share namespace cnpg-system") $shared
 	# Nor one CloudNativePG's Services for the database hold.
 	let cnpg = (try { effects-manifests --data {airlock: {bridges: {effects-db-rw: {port: 8080, build: echo-appliance}}}}; "" } catch {|e| $e.msg })

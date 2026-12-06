@@ -13,7 +13,7 @@
 # address wherever the machine verifying is, on 32 vCPUs: a driver's browser
 # renders in software, and a 2-CPU runner timed a 3D page out.
 
-use ../k8s/release.nu [resolve-app]
+use ../k8s/release.nu [resolve-app deployment-name]
 use build.nu [builder stamp save-app-files]
 
 # What uploads the drivers' screenshots: Google's own gsutil builder.
@@ -32,14 +32,31 @@ def render [cue_path: string, data?: string]: nothing -> record {
 	$res.stdout | from json
 }
 
-# The plan a release or a preview renders.
-export def plan-of [cue_path: string, preview: string]: nothing -> record {
-	if ($preview | is-empty) { return (render $cue_path) }
+# The plan a deployment's release or a preview of it renders.
+export def plan-of [cue_path: string, preview: string, deployment: string]: nothing -> record {
 	let base_file = (mktemp -t gcp.XXXXXX.json | str trim)
-	{GCP: {preview: $preview}} | to json | save -f $base_file
+	{GCP: ({deployment: $deployment} | merge (if ($preview | is-empty) { {} } else { {preview: $preview} }))} | to json | save -f $base_file
 	let plan = (render $cue_path $base_file)
 	rm $base_file
 	$plan
+}
+
+# The address release.nu configures the plan's service for, its passkeys'
+# relying party among it: the domain mapped to it, else its own run.app
+# address; Cloud Run's other one, status.url, is another host.
+export def address-of [plan: record]: nothing -> string {
+	if ($plan.domain? | is-not-empty) { return $"https://($plan.domain)" }
+	let number = (gc projects describe $plan.project --format "value(projectNumber)" | str trim)
+	$"https://($plan.service)-($number).($plan.region).run.app"
+}
+
+# Whether release.cue declares GKE, whose release is the k8s release's.
+export def declares-gke [cue_path: string]: nothing -> bool {
+	let gke = (do { ^cue export --expression GKE --out json $cue_path } | complete)
+	if $gke.exit_code != 0 and not ($gke.stderr | str contains 'reference "GKE" not found') {
+		error make {msg: $"($cue_path): ($gke.stderr)"}
+	}
+	$gke.exit_code == 0
 }
 
 # The drivers' build, started before the service they test is up: their
@@ -48,10 +65,7 @@ export def plan-of [cue_path: string, preview: string]: nothing -> record {
 # A record `go-drivers`, `finish-drivers` and `cancel-drivers` take.
 export def start-drivers [app_dir: string, plan: record]: nothing -> record {
 	let p = $plan.project
-	# The address release.nu configures the service for, its passkeys' relying
-	# party among it: Cloud Run's other one, status.url, is another host.
-	let number = (gc projects describe $p --format "value(projectNumber)" | str trim)
-	let url = $"https://($plan.service)-($number).($plan.region).run.app"
+	let url = (address-of $plan)
 	let work = (mktemp -d -t gcp-verify.XXXXXX | str trim)
 	# Where the drivers' layer caches live: the project's registry, beside the
 	# images the release pushes there.
@@ -199,11 +213,47 @@ export def run-drivers [app_dir: string, plan: record] {
 	drivers-log $run --just-ended
 }
 
-export def main [
-	--app: string     # Application name or path
-	--preview: string # The preview to test, such as pr-32; the release when absent
-] {
+# The plan of the deployment and preview a verify names.
+def verified-plan [app?: string, name?: string, preview?: string]: nothing -> record {
 	let app_info = (resolve-app $app)
 	let preview = ($preview | default ($env.SAY_VERIFY_ARGS_PREVIEW? | default ""))
-	run-drivers $app_info.dir (plan-of $app_info.cue_path $preview)
+	{dir: $app_info.dir, plan: (plan-of $app_info.cue_path $preview (deployment-name $name --verb VERIFY))}
+}
+
+export def main [
+	--app: string     # Application name or path
+	--name: string    # The deployment's name, which names its service
+	--preview: string # The preview to test, such as pr-32; the release when absent
+] {
+	let v = (verified-plan $app $name $preview)
+	run-drivers $v.dir $v.plan
+}
+
+# The address a GKE release's gateway answers the deployment at, from
+# release.cue alone: rendering its manifests would read the compose project,
+# whose services require the release's secrets, which a verify never holds.
+export def gke-address [cue_path: string, name: string]: nothing -> string {
+	let work = (mktemp -d -t gke-address.XXXXXX | str trim)
+	let package = (open --raw $cue_path | lines | where ($it starts-with "package ") | first | str replace "package " "" | str trim)
+	$"package ($package)\nimport \"bonisoft.org/plugins/pronto/k8s/schema\"\n_verifyAddress: \(schema.#GatewayAddress & {release: App, env: GKE.environment}\).url\n" | save -f ($work | path join address.cue)
+	{App: {name: $name}} | to json | save -f ($work | path join named.json)
+	let res = (do { cd ($cue_path | path dirname); ^cue export --out text --expression "[if App.gateway.enabled {_verifyAddress}][0]" ($"./($cue_path | path basename)") ($work | path join address.cue) ($work | path join named.json) } | complete)
+	rm -rf $work
+	if $res.exit_code != 0 { error make {msg: $"($cue_path): the GKE gateway's address: ($res.stderr)"} }
+	$res.stdout | str trim
+}
+
+# The address the deployment answers at, which the browser runner is handed:
+# on GKE its gateway's, else the one the drivers are run against.
+export def "main address" [
+	--app: string     # Application name or path
+	--name: string    # The deployment's name, which names its service
+	--preview: string # The preview to address, such as pr-32; the release when absent
+] {
+	let app_info = (resolve-app $app)
+	if (declares-gke $app_info.cue_path) {
+		if ($preview | default ($env.SAY_VERIFY_ARGS_PREVIEW? | default "") | is-not-empty) { error make {msg: "a GKE release has no previews to address"} }
+		return (gke-address $app_info.cue_path (deployment-name $name --verb VERIFY))
+	}
+	address-of (verified-plan $app $name $preview).plan
 }

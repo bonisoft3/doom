@@ -165,6 +165,8 @@ sudo sayt --install --global
 sayt --commit
 ```
 
+Once committed, the wrappers follow the `say.self.version` pin: `sayt generate` rewrites a `saytw` or `saytw.ps1` whose default version lags the pinned release.
+
 **Bootstrap wrapper scripts without installing sayt globally:**
 ```bash
 # One-liner: pipe saytw to sh with --commit flag
@@ -278,7 +280,7 @@ A repository can also pin the sayt version it expects under the `self` block:
 ```yaml
 say:
   self:
-    version: "v0.49.7"
+    version: "v0.50.0"
 ```
 
 When the invoked sayt's version differs from the pin, it re-execs itself through the colocated `saytw` wrapper with `SAYT_VERSION` set to the pinned version, so every contributor and CI run uses the same sayt regardless of what's installed. The `sayt/install` GitHub action treats this pin as the version authority.
