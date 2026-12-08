@@ -1,7 +1,7 @@
 import { assertEquals } from "jsr:@std/assert@1.0.11";
 import { replayDatabase, type UpgradeFixture } from "./check-replay.ts";
 
-const DATABASE = "bonitao/mecha-database:0.47.0@sha256:b3f42791f415a83142f226212c2e60da826601a392b59b79a826e7437f1b20df";
+const DATABASE = "bonitao/mecha-database:0.51.0@sha256:d07c2397d48d828f73f19688ed73f7b52e08c240959e18b8733686e6f2315cd2";
 
 async function docker(args: string[]) {
   const result = await new Deno.Command("docker", { args, stdout: "piped", stderr: "piped" }).output();
@@ -97,12 +97,12 @@ set -eu
     });
     await t.step("a machine's SQL reading the clock outside its clock() is a finding on its migration", async () => {
       const actors = "030_mecha_actors.sql";
-      await Deno.mkdir(`${context}/services/database/migrations`, { recursive: true });
-      await Deno.writeTextFile(`${context}/services/database/migrations/${actors}`, `CREATE SCHEMA hybrid_turn;
+      await Deno.mkdir(`${context}/.pronto/database/migrations`, { recursive: true });
+      await Deno.writeTextFile(`${context}/.pronto/database/migrations/${actors}`, `CREATE SCHEMA hybrid_turn;
         CREATE FUNCTION hybrid_turn.clock() RETURNS bigint LANGUAGE sql AS $$ SELECT (extract(epoch FROM now()) * 1000)::bigint $$;
         CREATE FUNCTION hybrid_turn.step() RETURNS bigint LANGUAGE sql AS $$ SELECT (extract(epoch FROM now()) * 1000)::bigint $$;`);
       const findings = await replayDatabase({ ...options, appDir: context, actors });
-      assertEquals(findings.filter(f => f.severity === "error").map(f => [f.severity, f.path, f.message]), [["error", `services/database/migrations/${actors}`,
+      assertEquals(findings.filter(f => f.severity === "error").map(f => [f.severity, f.path, f.message]), [["error", `.pronto/database/migrations/${actors}`,
         "hybrid_turn.step: calls now(), the transaction's clock: a machine reads time and randomness only through its clock and draw"]]);
     });
     await t.step("a row machine's guard or expression reading the clock is a finding; machine_clock() and an id's draw are not", async () => {

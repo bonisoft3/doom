@@ -280,7 +280,7 @@ A repository can also pin the sayt version it expects under the `self` block:
 ```yaml
 say:
   self:
-    version: "v0.50.0"
+    version: "v0.51.1"
 ```
 
 When the invoked sayt's version differs from the pin, it re-execs itself through the colocated `saytw` wrapper with `SAYT_VERSION` set to the pinned version, so every contributor and CI run uses the same sayt regardless of what's installed. The `sayt/install` GitHub action treats this pin as the version authority.
@@ -329,6 +329,8 @@ say:
       visual: { cmds: [{ do: "..." }] }
       window: { cmds: [{ do: "..." }] }
 ```
+
+Set `jobs: 4` on a verb to run up to four independent rules of the same priority concurrently. Priority groups finish before the next group starts; commands within each rule remain ordered and stop on failure. Parallel execution reports all failures in the current group, then stops unless `keep_going: true`. Active rules with `stop: true` are rejected before execution, so remove the builtin rule or set its `stop` to `false`. The default `jobs: 1` keeps sequential execution.
 
 Rules are evaluated in `priority` order (lower first, default 0). You can override, extend, or remove built-in rules by referencing their key in the rulemap:
 

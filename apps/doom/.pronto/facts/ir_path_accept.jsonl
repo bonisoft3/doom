@@ -1,0 +1,8 @@
+{"screen":"arena","name":"instant_arena","accept":"accept-instant-arena"}
+{"screen":"arena","name":"instant_arena","accept":"accept-status-hud"}
+{"screen":"arena","name":"instant_arena","accept":"accept-doomguy-face"}
+{"screen":"arena","name":"combat","accept":"accept-frag-feed"}
+{"screen":"arena","name":"combat","accept":"accept-weapon-switch"}
+{"screen":"arena","name":"match_finish","accept":"accept-match-over"}
+{"screen":"arena","name":"offline","accept":"accept-offline"}
+{"screen":"lobby","name":"enter_arena","accept":"accept-instant-arena"}

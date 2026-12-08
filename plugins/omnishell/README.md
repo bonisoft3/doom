@@ -47,7 +47,7 @@ application code only declares screens and derives writes.
 | Region grammar, bindings, forms, clicks | `interpreter/screen.js` (the comments are the spec) |
 | The reduce sandbox and its denylist | `plugins/pronto/jessie.ts` |
 | What may be declared: entities, screens, forms, seeds | `plugins/pronto/schema.cue` |
-| Emission — markup, `shell.yaml`, compose, docker | `plugins/pronto/write.ts` |
+| Emission — markup, `.pronto/shell/`, compose, docker | `plugins/pronto/write.ts` |
 | Design tokens and roles | `plugins/pronto/styles.ts`, `apps/shadcnui` |
 | Terminal doctrine, the event surface, the arguments | [`docs/`](docs/) |
 | Unbreakable machines, effect safety, and verification | [`docs/machines.md`](docs/machines.md) |
@@ -65,7 +65,7 @@ project's `.mise.toml` and `omnishell` is on PATH:
 
 ```toml
 [tools]
-"github:bonisoft3/omnishell" = "0.48.0"
+"github:bonisoft3/omnishell" = "0.51.0"
 ```
 
 ```

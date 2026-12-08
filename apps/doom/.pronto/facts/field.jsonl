@@ -1,0 +1,21 @@
+{"entity":"Match","name":"id","type":"string","cel":"this.size() <= 64"}
+{"entity":"Match","name":"map","type":"string","cel":"this in ['e1m1', 'e1m2', 'e1m3', 'e1m4', 'e1m5', 'e1m6', 'e1m7', 'e1m8', 'e1m9']"}
+{"entity":"Match","name":"status","type":"string","cel":"this in ['warmup', 'active', 'over']"}
+{"entity":"Match","name":"frag_limit","type":"int32","cel":"this >= 1 && this <= 100"}
+{"entity":"Match","name":"frags_us","type":"int32","cel":"this >= 0"}
+{"entity":"Match","name":"frags_them","type":"int32","cel":"this >= 0"}
+{"entity":"Match","name":"winner","type":"string","cel":"this.size() <= 32"}
+{"entity":"Player","name":"id","type":"string","cel":"this.size() <= 64"}
+{"entity":"Player","name":"handle","type":"string","cel":"this.size() <= 16"}
+{"entity":"Player","name":"health","type":"int32","cel":"this >= 0 && this <= 200"}
+{"entity":"Player","name":"armor","type":"int32","cel":"this >= 0 && this <= 200"}
+{"entity":"Player","name":"ammo","type":"int32","cel":"this >= 0 && this <= 999"}
+{"entity":"Player","name":"weapon","type":"string","cel":"this in ['fist', 'chainsaw', 'pistol', 'shotgun', 'chaingun', 'rocket', 'rocketlauncher', 'plasmarifle', 'bfg']"}
+{"entity":"Player","name":"in_pain","type":"string","cel":"this in ['true', 'false']"}
+{"entity":"Player","name":"is_god","type":"string","cel":"this in ['true', 'false']"}
+{"entity":"Player","name":"health_tier","type":"string","cel":"this in ['healthy', 'scratched', 'bloody', 'critical', 'dead']"}
+{"entity":"Frag","name":"id","type":"string","cel":"this.size() <= 64"}
+{"entity":"Frag","name":"killer","type":"string","cel":"this.size() <= 32"}
+{"entity":"Frag","name":"victim","type":"string","cel":"this.size() <= 32"}
+{"entity":"Frag","name":"weapon","type":"string","cel":"this.size() <= 32"}
+{"entity":"Frag","name":"tick","type":"int32","cel":"this >= 0"}

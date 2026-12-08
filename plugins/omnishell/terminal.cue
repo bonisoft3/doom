@@ -1,6 +1,6 @@
 // The virtual terminal, published as CUE: omnishell's unconfigured shell for
 // one app — the entry page and the static-file wiring the cluster's proxy
-// serves, against default entrypoints (shell/shell.yaml, the interpreter at
+// serves, against default entrypoints (.pronto/shell/, the interpreter at
 // /omnishell/interpreter/). Configure or override by unification; pin or fork
 // this package to version the terminal independently of the app.
 @extern(embed)
@@ -384,7 +384,7 @@ _presenterPolicy: _ @embed(file="presenter-security-policy.txt", type=text)
 			), "{sharedstyles}", _sharedStyles, 1), "{splashstyle}", T.surface._splashStyle, 1), "{splash}", T.surface._splash, 1)
 			css:  _shellCssAsset
 			boot: *_bootJsAsset | string
-			sw:   _swJsAsset
+			sw:   *_swJsAsset | string
 		}
 
 		interpreterRoot: #Path
@@ -474,7 +474,7 @@ _presenterPolicy: _ @embed(file="presenter-security-policy.txt", type=text)
 		// it, so deferring it moves a first paint later by its whole chain.
 		// What stays off loads only on a path a first paint does not take:
 		// storybook.js under ?storybook, ses when a handler first runs,
-		// js-yaml for a shell.yaml config, morphlex when a template changes
+		// js-yaml for legacy YAML shell configs, morphlex when a template changes
 		// under a mounted screen, kinetic, prng and game-inputs for a kinetic
 		// child and its mount, its sound seat, the rollback session, its channel and GGRS for
 		// a duel, and the
@@ -484,6 +484,9 @@ _presenterPolicy: _ @embed(file="presenter-security-policy.txt", type=text)
 			"deferred-boot.js":              true
 			"storybook.js":                  true
 			"vendor/ses.umd.min.js":         true
+			"vendor/flagd.js": true
+			"vendor/openfeature.js": true
+			"feature-flags.js": true
 			"vendor/js-yaml.js":             true
 			"vendor/morphlex.js":            true
 			"kinetic.js":                    true
@@ -503,11 +506,11 @@ _presenterPolicy: _ @embed(file="presenter-security-policy.txt", type=text)
 
 		modules: [...#Path]
 		modules: [
-			"shell.js", "cortex-navigation.js", "row-attachments.js", "machine-engine.js", "observe-actor.js", "invoked-actors.js", "chrome.js", "screen.js", "fragment.js", "data-sync.js", "abort.js", "validate.js", "render.js",
+			"shell.js", "cortex-navigation.js", "row-attachments.js", "machine-engine.js", "observe-actor.js", "invoked-actors.js", "chrome.js", "screen.js", "time.js", "fragment.js", "data-sync.js", "feature-flags.js", "abort.js", "validate.js", "render.js",
 			"release-plan.js", "read-contract.js", "early-gestures.js", "early-replay.js", "nav-feedback.js", "preloads.js", "link-prefetch.js", "passkey-signals.js", "signin.js", "consent.js", "attribution.js", "events.js", "conversions.js", "markup.js", "script-url.js", "deferred-boot.js", "revalidation.js",
 			"host-dom.js", "hatch.js", "hatch-worker.js", "hatch-presenter.js", "presenter-realm.js", "presenter.js",
 			"storybook.js", "jessie.js", "statechart.js", "kinetic.js", "kinetic-milestones.js", "kinetic-session.js", "kinetic-sound.js", "kinetic-mount.js", "rtc-channel.js", "prng.js",
-			"vendor/mecha-client.js", "vendor/xstate.js", "vendor/js-yaml.js", "vendor/ses.umd.min.js", "vendor/morphlex.js",
+			"vendor/mecha-client.js", "vendor/flagd.js", "vendor/openfeature.js", "vendor/xstate.js", "vendor/js-yaml.js", "vendor/ses.umd.min.js", "vendor/morphlex.js",
 			"vendor/messages.js", "vendor/game-inputs.js", "vendor/ggrs/ggrs_wasm.js", "vendor/ggrs/ggrs_wasm_bg.wasm",
 		]
 
@@ -563,6 +566,14 @@ _presenterPolicy: _ @embed(file="presenter-security-policy.txt", type=text)
 		// catalogs by URL rather than embedding them into screen markup.
 		messages: [...#Path]
 		messages: *[] | [...#Path]
+
+		// Split shell config fragments emitted by pronto under `.pronto/shell/`.
+		shellSchemaTables: [...string]
+		shellSchemaTables: *[] | [...string]
+		shellRouteScreens: [...string]
+		shellRouteScreens: *[] | [...string]
+		shellSeedTables:   [...string]
+		shellSeedTables:   *[] | [...string]
 
 		// The addresses answered with a document rendered before any request
 		// (render-documents.ts), each at documents<address>/index.html in the
@@ -649,8 +660,16 @@ _presenterPolicy: _ @embed(file="presenter-security-policy.txt", type=text)
 				}
 				{file: T.surface.boot, target: "/srv/\(T.surface.boot)", watch: true}
 				{file: T.surface.sw, target: "/srv/\(T.surface.sw)", watch: true}
-				{file: "shell/shell.yaml", target: "/srv/shell/shell.yaml", watch: true}
-				{file: "shell/shell.json", target: "/srv/shell/shell.json", watch: true}
+				{file: ".pronto/shell/index.json", target: "/srv/.pronto/shell/index.json", watch: true}
+				for t in T.surface.shellSchemaTables {
+					{file: ".pronto/shell/schema/\(t).json", target: "/srv/.pronto/shell/schema/\(t).json", watch: true}
+				}
+				for s in T.surface.shellRouteScreens {
+					{file: ".pronto/shell/routes/\(s).json", target: "/srv/.pronto/shell/routes/\(s).json", watch: true}
+				}
+				for t in T.surface.shellSeedTables {
+					{file: ".pronto/shell/seed/\(t).jsonl", target: "/srv/shell/seed/\(t).jsonl", watch: true}
+				}
 				{file: "shell/design.css", target: "/srv/shell/design.css", watch: true}
 			],
 			[for s in T.surface.screens for kind in ["html", "css"] {
@@ -700,7 +719,7 @@ _presenterPolicy: _ @embed(file="presenter-security-policy.txt", type=text)
 				watch:  true
 			}],
 			[for a in T.surface.documents {
-				file:   "documents\(strings.TrimSuffix(a, "/"))/index.html"
+				file:   ".pronto/documents\(strings.TrimSuffix(a, "/"))/index.html"
 				target: "/srv\(strings.TrimSuffix(a, "/"))/index.html"
 				watch:  true
 			}],

@@ -37,7 +37,7 @@ export { routeAt } from "./fragment.js";
 import { assetURL, preloadLinkedScreens, preloadScreen, releaseOf, setRelease } from "./preloads.js";
 import { startLinkPrefetch } from "./link-prefetch.js";
 import { signalName } from "./passkey-signals.js";
-import { accountLives, adoptDeviceSession, adoptGuest, askAhead, cover, deviceAccounts, deviceName, dropAhead, forgetAccount, forgetSession, keepsWork, learnDeviceAlone, loginCeremony, mintGuest, provisionalKey, provisionalWorkKey, mintsGuests, nameForm, nameTaken, openRecoveryDialog, postJson, recoveryCodeStep, requireIdentity, providersOffered, recoveryKey, registerCeremony, rememberAccount, renameAccount, renderLogin, renderSession, renderSignin, sessionOwner, storedSessionOwner, syncAuthDOM, uncover, upgradeEarlierGuest } from "./signin.js";
+import { accountLives, admitsSession, adoptDeviceSession, adoptGuest, askAhead, cover, deviceAccounts, deviceName, dropAhead, forgetAccount, forgetSession, keepsWork, learnDeviceAlone, loginCeremony, mintGuest, provisionalKey, provisionalWorkKey, mintsGuests, nameForm, nameTaken, openRecoveryDialog, postJson, recoveryCodeStep, requireIdentity, providersOffered, recoveryKey, registerCeremony, rememberAccount, renameAccount, renderLogin, renderSession, renderSignin, sessionOwner, storedSessionOwner, syncAuthDOM, uncover, upgradeEarlierGuest } from "./signin.js";
 
 const releaseKey = (imports) => templateHash(JSON.stringify(imports));
 // How often an open page asks whether a deployment landed, besides whenever it
@@ -457,6 +457,7 @@ export async function createShell({ config, mount, preload = true, hostDomModule
     // before any write mints a guest (events.js).
     const events = cfg.events
       ? createEventSender({
+        ...(cfg.flags && { flags: () => store?.flagSnapshot()?.variants }),
         post: async (batch) => {
           const res = await fetch("/e", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ batch }), keepalive: true });
           if (!res.ok) throw new Error(`/e answered ${res.status}`);
@@ -534,7 +535,7 @@ export async function createShell({ config, mount, preload = true, hostDomModule
     // keeps its account; a visitor tab adopts a guest session in place so
     // unsaved form input stays intact.
     addEventListener("storage", (e) => {
-      if (e.key !== "pronto-token" || (session === null && guestSession !== null)) return;
+      if ((e.key !== "pronto-token" && e.key !== null) || (session === null && guestSession !== null)) return;
       if (session === null && !cfg.auth?.required && e.newValue !== null) {
         const next = JSON.parse(e.newValue);
         if (next?.user?.guest) {
@@ -552,7 +553,12 @@ export async function createShell({ config, mount, preload = true, hostDomModule
       }
       if (sessionOwner(e.newValue === null ? null : JSON.parse(e.newValue)) !== sessionOwner(session)) location.reload();
     });
-    if (cfg.auth) await upgradeEarlierGuest(cfg);
+    if (cfg.auth?.required && cfg.auth.guests === false) {
+      sessionStorage.removeItem("pronto-token");
+      addEventListener("pagehide", (event) => { if (event.persisted) mount.hidden = true; });
+      addEventListener("pageshow", (event) => { if (event.persisted) location.reload(); });
+    }
+    else if (cfg.auth) await upgradeEarlierGuest(cfg);
     const adopted = cfg.auth?.required || mintsGuests(cfg) ? await adoptDeviceSession(cfg, conversions?.signedIn) : null;
     let clearedBadSession = false;
     if (offered !== null) Object.assign(cfg.auth, await offered);
@@ -567,7 +573,8 @@ export async function createShell({ config, mount, preload = true, hostDomModule
       // cheaper than that experience, and it is the read the auth plane
       // guarantees: app_user is the cluster's own table, written by the auth
       // service itself, so this holds for any app on this terminal.
-      if (stored && !(await accountLives(JSON.parse(stored)))) {
+      const saved = stored && JSON.parse(stored);
+      if (saved && (!admitsSession(cfg.auth, saved) || !(await accountLives(saved)))) {
         forgetSession();
       }
       const live = localStorage.getItem("pronto-token");
@@ -584,6 +591,14 @@ export async function createShell({ config, mount, preload = true, hostDomModule
         // sign-in it gated and sits above every screen for the session.
         mount.replaceChildren();
         localStorage.setItem("pronto-token", JSON.stringify(session));
+      }
+      if (cfg.auth.entry) {
+        const { rpc, admit, redirect } = cfg.auth.entry;
+        const role = await postJson(`/crud/rpc/${rpc}`, {}, session.token);
+        if (role !== admit) {
+          location.replace(redirect);
+          return;
+        }
       }
     } else if (mintsGuests(cfg)) {
       let stored = localStorage.getItem("pronto-token");

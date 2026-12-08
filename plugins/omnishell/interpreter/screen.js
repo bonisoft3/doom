@@ -26,12 +26,14 @@ import {
   PLACEHOLDER,
   PLACEHOLDERS,
   ProgramError,
+  ClientFlagsPending,
   routeHref,
   routeParams,
   Unanswered,
   IMAGE_WIDTHS,
 } from "./fragment.js";
 import { evaluateRole } from "./jessie.js";
+import { createTime } from "./time.js";
 import { hostDomScreen } from "./host-dom.js";
 import { observeActor } from "./observe-actor.js";
 import { invokedActors } from "./invoked-actors.js";
@@ -293,8 +295,8 @@ if (TEMPO > 1 && typeof globalThis.document?.addEventListener === "function") {
 // waits themselves stay, so a mutation landing while a chain is waiting still
 // lands there.
 const MANUAL = params.get("clock") === "manual";
-const pending = new Set();
-let held = 0;
+const epoch = params.get("epoch");
+const { time, clock } = createTime({ manual: MANUAL, epoch: epoch === null ? Date.now() : Date.parse(epoch) });
 
 // How much the terminal still has in flight, for a driver outside the page.
 //
@@ -352,7 +354,7 @@ const busyOf = (shown) => {
 };
 globalThis.__prontoBusy = () => ({
   regions: busyOf(true) + (globalThis.__prontoStore?.wakes?.() ?? 0),
-  waits: pending.size,
+  waits: clock.due().length,
   syncing: globalThis.__prontoStore?.syncing?.() ?? 0,
 });
 // The seed's generators, declared ahead of the clock because a held clock can
@@ -377,15 +379,7 @@ if (MANUAL) {
   globalThis.__prontoClock = {
     // Returns how many waits are still outstanding, so a caller can tell a
     // table that is thinking from one that has stopped.
-    advance(ms) {
-      held += ms;
-      for (const w of [...pending]) {
-        if (w.at > held) continue;
-        pending.delete(w);
-        w.fire();
-      }
-      return pending.size;
-    },
+    advance: clock.advance,
     // Back to table time zero and the seed's first draw, so a second mount in
     // the same process replays the first one rather than continuing it. A
     // queued wait or a refresh in flight belongs to a screen still running:
@@ -393,21 +387,17 @@ if (MANUAL) {
     // for, so a dirty queue is refused, not cleared.
     reset() {
       const busy = busyOf(false);
-      if (pending.size > 0 || busy > 0) {
-        throw new Error(`reset over ${pending.size} waits, ${busy} regions`);
+      if (clock.due().length > 0 || busy > 0) {
+        throw new Error(`reset over ${clock.due().length} waits, ${busy} regions`);
       }
-      held = 0;
+      clock.reset();
       streams.clear();
       drawn = 0;
     },
     // What is queued and how far off each is, soonest first, so a driver can
     // jump to the next thing that happens instead of stepping toward it, and
     // can tell a metronome from a wait that ends.
-    due() {
-      return [...pending]
-        .map((w) => ({ in: w.at - held, label: w.label }))
-        .sort((a, b) => a.in - b.in);
-    },
+    due: clock.due,
     // Jumps to the soonest wait and returns the due() entries that fired, so a
     // driver steps to the next thing that happens instead of guessing a number
     // of milliseconds. Waits sharing the instant fire together; an empty queue
@@ -428,24 +418,13 @@ if (MANUAL) {
 // clock with an unlabelled wait could only answer "something". `cancelling`
 // is handed the wait's cancel: a cancelled wait never comes due, and a held
 // clock stops counting it.
-const rest = (ms, label, cancelling) => {
-  if (!MANUAL) {
-    return new Promise((resolve) => {
-      const timer = setTimeout(resolve, ms);
-      cancelling?.(() => clearTimeout(timer));
-    });
-  }
-  if (label?.kind === undefined) throw new Error(`a held wait of ${ms}ms names no kind`);
-  return new Promise((fire) => {
-    const wait = { at: held + ms, fire, label };
-    pending.add(wait);
-    cancelling?.(() => pending.delete(wait));
-  });
-};
+const rest = (ms, label, cancelling) => new Promise(resolve => {
+  const cancel = time.after(ms, resolve, label);
+  cancelling?.(cancel);
+});
 // The clock the screen reads, not the one the host runs: a held clock answers
 // from where the caller advanced it, so a row stamped {now} lands on the same
 // instant in every run. `?epoch` names that start; unset it starts at zero.
-const epoch = params.get("epoch");
 // A `timestamp` type is six fractional digits; toISOString spells three, so
 // the stamp is padded rather than left a spelling the column refuses and every
 // other holder of the same instant disagrees with.
@@ -455,29 +434,29 @@ const now = () => {
   // A held clock with no start would stamp 1970, which reads as a fixture
   // mistake rather than a missing knob — so the screen says which it is.
   if (epoch === null) throw new Error("a held clock stamps {now} only from an ?epoch");
-  return stamp(Date.parse(epoch) + held);
+  return stamp(time.now());
 };
 // The same clock for a host that runs server-shaped timers in the page: mecha's
 // page cluster sweeps its schedules and resumes its computations on it, so
 // advance() steps them with the screen's own waits, due() lists them and
 // `waits` counts them. Its instant starts at `?epoch`, or where the page
 // loaded without one. Absent on the real clock, where the host keeps its own.
-const loaded = Date.now();
 // The instant an event happened, in milliseconds: every event a handler meets
 // carries it as `at`, read off this clock, so a replay hands each handler the
 // instant it had the first time.
-const instant = () => (MANUAL ? (epoch === null ? loaded : Date.parse(epoch)) + held : Date.now());
-const stamped = (event) => (event.at === undefined ? { ...event, at: instant() } : event);
-export const heldTime = MANUAL
-  ? {
-    now: instant,
-    after: (ms, fire) => {
-      let cancel = () => {};
-      rest(ms, { kind: "cluster" }, (c) => { cancel = c; }).then(fire);
-      return () => cancel();
-    },
-  }
-  : undefined;
+const stamped = (event) => (event.at === undefined ? { ...event, at: time.now() } : event);
+export const heldTime = MANUAL ? {
+  now: time.now,
+  after: (ms, fire, label = { kind: "cluster" }) => {
+    let cancel;
+    rest(ms, label, (value) => { cancel = value; }).then(fire);
+    return () => cancel();
+  },
+} : undefined;
+const hostDomTime = {
+  now: time.now,
+  after: (ms, fire, label = { kind: "host-dom" }) => time.after(ms, fire, label),
+};
 const streamOf = (actor) => {
   let stream = streams.get(actor);
   if (stream === undefined) {
@@ -2702,6 +2681,70 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
     });
   }
 
+  function wireImageFile(form, picker) {
+    const preview = form.querySelector("[data-file-preview]");
+    const remove = form.querySelector("[data-file-remove]");
+    const error = form.querySelector("[data-file-error]");
+    let encoded = "";
+    let revision = 0;
+    function clear() {
+      revision++;
+      encoded = "";
+      preview.removeAttribute("src");
+      preview.hidden = true;
+      remove.hidden = true;
+      error.hidden = true;
+      picker.setCustomValidity("");
+    }
+    picker.addEventListener("change", async () => {
+      clear();
+      const current = revision;
+      const file = picker.files[0];
+      if (!file) return;
+      remove.hidden = false;
+      picker.setCustomValidity(picker.dataset.pending);
+      try {
+        if (!["image/jpeg", "image/png", "image/webp"].includes(file.type) || file.size > 16 * 1024 * 1024) throw new Error("unsupported image");
+        const bitmap = await createImageBitmap(file);
+        let url;
+        try {
+          const canvas = form.ownerDocument.createElement("canvas");
+          const scale = Math.min(1, 2048 / Math.max(bitmap.width, bitmap.height));
+          canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+          canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+          const ctx = canvas.getContext("2d");
+          ctx.fillStyle = "white";
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+          url = canvas.toDataURL("image/jpeg", 0.86);
+          if (url.length > 1048576) url = canvas.toDataURL("image/jpeg", 0.60);
+          if (!url.startsWith("data:image/jpeg;base64,") || url.length > 1048576) throw new Error("encoded image too large");
+        } finally { bitmap.close(); }
+        if (current !== revision) return;
+        encoded = url;
+        preview.src = url;
+        preview.hidden = false;
+        picker.setCustomValidity("");
+      } catch {
+        if (current !== revision) return;
+        error.hidden = false;
+        picker.setCustomValidity(error.textContent);
+      }
+    });
+    remove.addEventListener("click", () => {
+      picker.value = "";
+      clear();
+      picker.dispatchEvent(new form.ownerDocument.defaultView.Event("input", { bubbles: true }));
+      picker.focus();
+    });
+    form.addEventListener("reset", event => queueMicrotask(() => {
+      if (event.defaultPrevented) return;
+      clear();
+      form.closest("[popover]")?.hidePopover();
+    }));
+    return () => encoded;
+  }
+
   function wireForm(form, rowId, getCtx = () => ({ params, row: {} }), region) {
     // Once per form, and everything it acts on is read at the gesture: what
     // it declares, which a newer template may change, and the row and region
@@ -2713,6 +2756,8 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
     }
     form._prontoForm = true;
     const wiring = () => form._prontoWiring;
+    const picker = form.querySelector("input[data-image-file]");
+    const image = picker && wireImageFile(form, picker);
     // The shell owns validation so the storyboard's validation-error state is
     // observable; native tooltips would swallow the submit instead.
     form.noValidate = true;
@@ -2739,6 +2784,10 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
           // A radio group shares one name; only the checked member speaks
           // (iterating all would leave the last radio's value).
           if (input.checked) out[input.name] = input.value;
+        } else if (input === picker) {
+          if (image()) out[input.name] = image();
+        } else if (input.hasAttribute("data-file-caption") && image?.() && !input.value.trim()) {
+          out[input.name] = input.dataset.fileCaption;
         } else if (input.type === "checkbox") out[input.name] = input.checked;
         else if (input.type === "file" && input.dataset.upload !== undefined) {
           // The blob goes to the store's object bucket first; the mutation
@@ -2930,7 +2979,8 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
         if (!fromId || fromId === toId) return;
         try {
           const state = { items: getRows().map((r) => ({ id: r.id, position: r.position })) };
-          const result = reduce({ context: state, event: { type: "move", fromId, toId } });
+          const result = await reduceWithFlags(reduce, { context: state, event: { type: "move", fromId, toId } });
+          if (held === "stopped") return;
           await apply(result.updates ?? [], deliver);
         } catch (err) {
           report(err);
@@ -2938,6 +2988,20 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
         }
       });
     }
+  }
+
+  async function reduceWithFlags(reduce, input) {
+    Object.defineProperty(input.context, "flags", { enumerable: true, get: () => store.flagSnapshot?.(true)?.values ?? {} });
+    let result;
+    try { result = reduce(input); }
+    catch (error) {
+      if (!(error instanceof ClientFlagsPending)) throw error;
+      await store.waitForFlags(screenOpts.signal);
+      if (held === "stopped") return;
+      result = reduce(input);
+    }
+    if (typeof result?.then === "function") throw new Error(`handler for "${input.event.type}" returned a promise; a reduce returns its updates`);
+    return result;
   }
 
   // Any DOM event the app declared, reduced against the region's rows. Same
@@ -3252,11 +3316,8 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
           event = { ...event, visit: seat.visitEpoch !== visitEpoch };
           seat.visitEpoch = visitEpoch;
         }
-        const result = reduce({ context: { items, rows, params: { ...ctx.params }, locale: currentLocale, get timeZone() { return ctx.timeZone; }, ssr: opts.mountUnits === false }, event });
-        // A promise is not a continuation command and cannot be a reduce.
-        if (typeof result?.then === "function") {
-          throw new Error(`handler for "${event.type}" returned a promise; a reduce returns its updates`);
-        }
+        const result = await reduceWithFlags(reduce, { context: { items, rows, params: { ...ctx.params }, locale: currentLocale, get timeZone() { return ctx.timeZone; }, ssr: opts.mountUnits === false }, event });
+        if (held === "stopped") return;
         if (automatic || reduce === rowsReduce) assertMutationWrites(result, mutationOutputs, region.dataset.live);
         if (!await applyUpdates(result?.updates ?? [], deliver, automatic ? mutationActive : undefined)) return;
         if (result?.effects && result.effects.length > 0) {
@@ -3687,7 +3748,7 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
           const name = typeof ref === "string" ? ref : ref.type;
           const g = handlers.get(name);
           if (g === undefined) throw new Error(`machine guard "${name}" names no module`);
-          const value = g({ context: { items: [{ ...(run.effective ?? run.row), [machine.field]: run.guardState }] }, event: run.event }, typeof ref === "object" ? ref.params : undefined);
+          const value = g({ context: { get flags() { return store.flagSnapshot?.(true)?.values ?? {}; }, items: [{ ...(run.effective ?? run.row), [machine.field]: run.guardState }] }, event: run.event }, typeof ref === "object" ? ref.params : undefined);
           if (value && typeof value.then === "function") throw new Error(`machine guard "${name}" returned a promise`);
           return value;
         },
@@ -3696,7 +3757,7 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
           run.patch ??= {};
           run.effective ??= { ...run.row };
           run.effects ??= [];
-          const raised = runAction(act, run.patch, run.effective, run.effects, { items: [run.row] }, run.event);
+          const raised = runAction(act, run.patch, run.effective, run.effects, { items: [run.row], get flags() { return store.flagSnapshot?.(true)?.values ?? {}; } }, run.event);
           if (raised === NO_FIELD) throw NO_FIELD;
           if (raised !== undefined) run.raised = raised;
         },
@@ -3954,7 +4015,7 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
         const spec = node?.after ?? machine.states[stateName]?.after;
         if (spec === undefined) return;
         for (const [key, t] of Object.entries(spec)) {
-          const world = { items: row === undefined ? [] : [row] };
+          const world = { items: row === undefined ? [] : [row], get flags() { return store.flagSnapshot?.(true)?.values ?? {}; } };
           const ms = /^\d+$/.test(key) ? Number(key) : handlers.get(key)?.({ context: world, event: stamped({ type: "after" }) });
           if (typeof ms !== "number") {
             throw new Error(`machine after "${key}" is neither milliseconds nor a module returning them`);
@@ -4662,6 +4723,10 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
       const renderPass = new Map();
       drawn = null;
       reading = true;
+      if (first && mounted.some(chart => {
+        const shape = machineShape(chart);
+        return shape.refs.length || [...shape.assignStrings].some(name => handlers.has(name));
+      })) await store.waitForFlags?.(screenOpts.signal);
       const stored = await store.query(table, opts.order, opts);
       reading = false;
       if (stopped) return;
@@ -5409,7 +5474,7 @@ export async function interpretScreen(mount, appBase, route, store, params = {},
   opts.signal?.addEventListener("abort", abortScreen, { once: true });
   cleanups.push(() => opts.signal?.removeEventListener("abort", abortScreen));
   const mountHostDom = () => {
-    try { hostDom.start(screen, { messages: opts.messages, params, store }); }
+    try { hostDom.start(screen, { messages: opts.messages, params, store, time: hostDomTime }); }
     catch (error) {
       try { stopScreen(); } catch (cleanupError) { throw new AggregateError([error, cleanupError], "screen mount failed"); }
       throw error;

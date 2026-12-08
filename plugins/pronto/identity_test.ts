@@ -1,5 +1,6 @@
+import { fileURLToPath } from "node:url";
 import { strict as assert } from "node:assert";
-import { collisions, identitiesOf, importStrings, irDisagreements, lost, stampCue, stampIr } from "./identity.ts";
+import { collisions, identitiesOf, importStrings, irDisagreements, irFindings, lost, stampCue } from "./identity.ts";
 
 const row = {
   name: "Row",
@@ -119,20 +120,20 @@ Deno.test("a field declared in a shape mint does not read is refused, not skippe
   assert.throws(() => stampCue(multiline, bare, "0xc75ee275aaa2d971"), /not declared as a/);
 });
 
-Deno.test("the ir is stamped where it has a section and agrees afterwards", () => {
-  const ir = '<section id="Row" data-kind="entity" data-durability="tab">\n<tr><td>id</td><td>text</td></tr>\n<tr><td>label</td></tr>\n</section>';
-  const stamped = stampIr(ir, row);
+Deno.test("irDisagreements ignores unstamped ir sections and rejects mismatched attributes", () => {
+  const unstamped = '<section id="Row" data-kind="entity" data-durability="tab">\n<tr><td>id</td><td>text</td></tr>\n<tr><td>label</td></tr>\n</section>';
+  assert.deepEqual(irDisagreements(unstamped, [row]), []);
+  const stamped = '<section id="Row" data-kind="entity" data-durability="tab" data-type-id="0xc75ee275aaa2d971">\n<tr data-ordinal="1"><td>id</td></tr>\n<tr data-ordinal="2"><td>label</td></tr>\n</section>';
   assert.deepEqual(irDisagreements(stamped, [row]), []);
   assert.deepEqual(irDisagreements(stamped.replace("<td>label</td>", "<td>title</td>"), [row]).length, 1);
-  assert.deepEqual(stampIr(stamped, row), stamped);
+  assert.deepEqual(irDisagreements(stamped.replace('data-type-id="0xc75ee275aaa2d971"', 'data-type-id="0x8000000000000001"'), [row]).length, 1);
 });
 
-// An app started by copying another's ir.html carries that app's type ids;
-// before any snapshot exists the program's ids are the only ones recorded.
-Deno.test("a fresh app's ir takes the program's type id over a copied one", () => {
-  const copied = '<section id="Row" data-kind="entity" data-durability="tab" data-type-id="0x8000000000000001">\n<tr><td>id</td></tr>\n</section>';
-  assert.deepEqual(irDisagreements(stampIr(copied, row), [row]).length, 1);
-  assert.deepEqual(irDisagreements(stampIr(copied, row, true), [row]), []);
+Deno.test("irFindings checks a section that lives in an ir/*.html fragment", async () => {
+  const appDir = fileURLToPath(new URL("./testdata/identity-fragments", import.meta.url));
+  assert.deepEqual(await irFindings(appDir, [row]), []);
+  const renamed = { ...row, fields: [row.fields[0], { ...row.fields[1], name: "title" }] };
+  assert.equal((await irFindings(appDir, [renamed])).length, 1);
 });
 
 // A rule's cases are minted with its field, once: a field that already has

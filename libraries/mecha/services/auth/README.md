@@ -90,7 +90,8 @@ Every route here is `core.ts`, written once over a two-method database
 PGlite ([mecha-edge](../../packages/mecha-edge/README.md)), so the two answer
 alike by construction.
 
-Native Android passkey ceremonies verify against `WEBAUTHN_ORIGIN` plus any
+Native Android passkey ceremonies verify against `WEBAUTHN_ORIGIN` (or the
+listed site's, [below](#a-door-serving-several-sites)) plus any
 `android:apk-key-hash:<sha256-b64url>` entries from `ANDROID_APK_KEY_HASHES`.
 
 ## Refresh tokens and account deletion
@@ -233,6 +234,25 @@ Each is refused (403) from another origin than the door's: `WEBAUTHN_ORIGIN`
 when configured; behind the dev door, the forwarded Host's when it is
 localhost or a one-label container name such as `caddy`. Passkey ceremonies
 there stay on localhost.
+
+### A door serving several sites
+
+Set `WEBAUTHN_ORIGINS` to a comma-separated list of additional origins. For
+example, a door with `WEBAUTHN_RP_ID=app.example` and
+`WEBAUTHN_ORIGIN=https://app.example` can add
+`WEBAUTHN_ORIGINS=https://ops.app.example`. The forwarded Host selects the
+origin for session adoption, passkey verification and provider callbacks.
+Register each site's callback URI with the provider. Other hosts keep the
+primary origin or the dev-door behavior above.
+
+Each entry must be a bare HTTPS origin on or under the relying party's domain.
+HTTP is also accepted on localhost. Only the primary origin may use the
+dev-door wildcard. Auth refuses to start if two different origins match the
+same Host header, including when a default port is omitted.
+
+Sites that need separate device sessions must use distinct hostnames. Browsers
+share cookies across ports on the same hostname. The edge cluster takes its
+door from its own [[../../packages/mecha-edge/README|configuration]].
 
 ### Cookie isolation
 
@@ -395,6 +415,16 @@ and a provider whose client neither gives refuses to start:
 A person signed in through a provider and one holding a passkey are two
 `app_user`s until one adds the other's way ([Ways in](#ways-in)): a guest
 becomes one or the other, once, and accounts are never merged.
+
+The Postgres auth service records schema upgrades in `mecha_auth.schema_migrations`
+under the startup advisory lock. That transaction disables pgroll inference for
+auth-owned DDL. A database from before the ledger runs the
+baseline once. The version commits with the upgrade, so a failed upgrade is
+retried on the next start. A current database skips the schema upgrade and
+still checks private grants, compatibility views and the Airlock effect trigger.
+When an existing database needs new DDL, add the upgrade to
+`upgradeAuthSchema`, increment `AUTH_SCHEMA_VERSION`, and test the upgrade
+from the previous version.
 
 All auth tables (`webauthn_credential`, `identity_link`, `webauthn_challenge`,
 `auth_native_ticket`, `auth_refresh_token`, `account_recovery`) live in

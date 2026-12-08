@@ -6,8 +6,8 @@ import (
 	saycfg "bonisoft.org/plugins/sayt:say"
 )
 
-#Version:     "1.32.0"
-#SaytVersion: "0.50.0"
+#Version:     "1.35.0"
+#SaytVersion: "0.51.1"
 
 // Checkout-only modules: the compiler's test fixtures read omnishell beside
 // pronto, and the portable types are refreshed from the checkout's mecha
@@ -185,7 +185,7 @@ import (
 	derive:      (_run & {args: "run-mise exec -- deno run -A --config ($pronto | path join bundle deno.json) ($pronto | path join bundle derived.ts) . --tables \(strings.Join(P.derived.tables, ","))\([if len(P.derived.streams) > 0 {" --streams \(strings.Join(P.derived.streams, ","))"}, ""][0]) --out \(P._derivedOut)"}).out
 	// The browser tier's artifact: the app bundled into dist/browser/index.html,
 	// under the path prefix `sayt release@pages --base=/<prefix>` names.
-	bundle: (_run & {args: "run-mise exec -- deno run -A --config ($pronto | path join bundle deno.json) ($pronto | path join bundle bundle.ts) . --omnishell \(P._omnishell) --mecha \(P._mecha) --out dist/browser --base ($env.SAY_RELEASE_ARGS_BASE? | default \"\")\([if len(P.derived.tables) > 0 {" --derived \(P._derivedOut)"}, ""][0])\([if P.edgeClock == "disabled" {" --clock disabled"}, ""][0])"}).out
+	bundle: (_run & {args: "run-mise exec -- deno run -A --config ($pronto | path join bundle deno.json) ($pronto | path join bundle bundle.ts) . --omnishell \(P._omnishell) --mecha \(P._mecha) --out dist/browser \((#DeploymentFlag & {verb: "RELEASE", name: "DEPLOYMENT", flag: "--deployment", default: ""}).out) --base ($env.SAY_RELEASE_ARGS_BASE? | default \"\")\([if len(P.derived.tables) > 0 {" --derived \(P._derivedOut)"}, ""][0])\([if P.edgeClock == "disabled" {" --clock disabled"}, ""][0])"}).out
 	// The edge tier's artifact, dist/cloudflare (bundle/edge.ts): the page, the
 	// Worker on mecha's edge cluster and the data directory its object loads.
 	// `--from`, given to `sayt release@cloudflare`, starts that directory from
@@ -237,6 +237,9 @@ import (
 		proto:    (_run & {args: "run-mise exec -- deno run --config ($pronto | path join deno.json) --allow-read --allow-run --allow-env ($pronto | path join check-proto.ts) ."}).out
 		outcomes: (_run & {args: "run-mise exec -- deno run --config ($pronto | path join deno.json) --allow-read ($pronto | path join check-verification.ts) . --omnishell \(P._omnishell)"}).out
 		mecha:    (_run & {args: "run-mise exec -- deno run --config ($pronto | path join deno.json) --allow-read ($pronto | path join check-mecha.ts) ."}).out
+		mechaCoverage: (_run & {args: "let mecha = \(P._mecha); let omnishell = \(P._omnishell); run-mise exec -- deno run --config ($mecha | path join packages machine-test deno.json) --lock ($mecha | path join packages machine-test deno.lock) --frozen --allow-read --allow-env --allow-write=.pronto/development ($mecha | path join packages machine-test check.ts) . $omnishell .pronto/development/mecha-coverage.json"}).out
+		mechaSqlCoverage: (_run & {args: "let mecha = \(P._mecha); let omnishell = \(P._omnishell); run-mise exec -- deno run --config ($mecha | path join packages machine-test deno.json) --lock ($mecha | path join packages machine-test deno.lock) --frozen --allow-read --allow-env --allow-write=.pronto/development ($mecha | path join packages machine-test check-sql.ts) . $pronto $omnishell .pronto/development/mecha-sql-coverage.json"}).out
+		mechaNativeCoverage: (_run & {args: "let mecha = \(P._mecha); let omnishell = \(P._omnishell); run-mise exec -- deno run --config ($mecha | path join packages machine-test deno.json) --lock ($mecha | path join packages machine-test deno.lock) --frozen --allow-read --allow-env --allow-run=docker --allow-net=127.0.0.1 --allow-write=.pronto/development ($mecha | path join packages machine-test check-sql.ts) . $pronto $omnishell .pronto/development/mecha-native-coverage.json --native --replay .pronto/development/mecha-sql-coverage.json"}).out
 		// Under the compute service's own pins, as it runs them: queries over
 		// DuckDB, the cage's workers, the wasm.
 		computations: (_run & {args: "if ('computations' | path exists) { run-mise exec -- deno test --config (\(P._mecha) | path join services compute deno.json) --frozen --permit-no-files --unstable-worker-options --allow-read --allow-ffi --allow-env --allow-sys=homedir computations }"}).out
@@ -245,7 +248,7 @@ import (
 		admit: (_run & {args: "run-mise exec -- deno run --config (\(P._mecha) | path join services compute deno.json) --frozen --unstable-worker-options --allow-read --allow-env (\(P._mecha) | path join services compute admit.ts)"}).out
 		// Each effect's handler admitted as the airlock admits it at startup,
 		// against the manifest write emits beside it.
-		admitEffects: (_run & {args: "run-mise exec -- deno run --config (\(P._mecha) | path join services airlock deno.json) --frozen --unstable-worker-options --allow-read --allow-env (\(P._mecha) | path join services airlock admit.ts) services/airlock/effects.json ."}).out
+		admitEffects: (_run & {args: "run-mise exec -- deno run --config (\(P._mecha) | path join services airlock deno.json) --frozen --unstable-worker-options --allow-read --allow-env (\(P._mecha) | path join services airlock admit.ts) .pronto/airlock/effects.json ."}).out
 	}
 	say: say: {
 		...

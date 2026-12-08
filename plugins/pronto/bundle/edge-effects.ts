@@ -1,5 +1,5 @@
 // Renders an edge release's src/effects.js: the app's external effects from
-// services/airlock/effects.json, each bound to its handler module, and the
+// .pronto/airlock/effects.json, each bound to its handler module, and the
 // bridges the release runs on cloudflare by binding, for mecha-edge's
 // dispatch.ts, which takes each effect's sink from the deployment's section
 // of config.json at each run.
@@ -10,7 +10,7 @@ import { bridgeBinding, CLOUDFLARE, clusterBridges, onCloudflare } from './edge-
 /** A bridge on cloudflare: the dispatcher's own container, reached by its
  * binding (edge-bridges.ts) on the port its class holds, or an isolate's
  * Worker, reached by its service binding. */
-export type EdgeBridges = Record<string, { binding: string; isolate: boolean }>
+export type EdgeBridges = Record<string, { binding: string; isolate: boolean; instanceKey?: string }>
 
 type Sink = { bridge: string; url: string } | Record<string, unknown> | null
 type Config = { deployments: Record<string, { target: string; effects?: Record<string, Sink> }> }
@@ -19,7 +19,7 @@ type Config = { deployments: Record<string, { target: string; effects?: Record<s
  * deployment of config.json reaches; one reached and not bound is a tree
  * generated apart from its config.json. */
 export async function edgeBridges(appDir: string): Promise<EdgeBridges> {
-  const bridges: EdgeBridges = Object.fromEntries(onCloudflare(await clusterBridges(appDir)).map(b => [b.name, { binding: bridgeBinding(b.name), isolate: b.isolate !== undefined }]))
+  const bridges: EdgeBridges = Object.fromEntries(onCloudflare(await clusterBridges(appDir)).map(b => [b.name, { binding: bridgeBinding(b.name), isolate: b.isolate !== undefined, ...(b.instances && { instanceKey: b.instances.key }) }]))
   const config = JSON.parse(await Deno.readTextFile(path.join(appDir, 'config.json'))) as Config
   for (const [name, d] of Object.entries(config.deployments)) {
     if (d.target !== CLOUDFLARE) continue
@@ -32,15 +32,13 @@ export async function edgeBridges(appDir: string): Promise<EdgeBridges> {
   return bridges
 }
 
-/** The release's effects twice over: `effects`, each declaration bound to its
- * handler module, and the bridges by binding, which only the dispatcher
- * Worker imports; and `declarations`, the declarations alone, which the
- * object reads without loading a handler into its isolate. */
+/** The object and dispatcher must agree on keyed routes to redeem a claim.
+ * Only the dispatcher's module imports the handlers. */
 export async function renderEffects(app: string, appDir: string, mecha: string, outDir: string): Promise<{ effects: string; declarations: string }> {
   const { parseManifest } = await import(pathToFileURL(path.join(mecha, 'services/airlock/reentry.ts')).href) as {
     parseManifest: (text: string) => Record<string, { handler: string; endowments?: string[] }>
   }
-  const effects = parseManifest(await Deno.readTextFile(path.join(appDir, 'services/airlock/effects.json')))
+  const effects = parseManifest(await Deno.readTextFile(path.join(appDir, '.pronto/airlock/effects.json')))
   const names = Object.keys(effects).sort()
   const imports: string[] = []
   const entries: string[] = []
@@ -88,6 +86,7 @@ export async function renderEffects(app: string, appDir: string, mecha: string, 
   return value
 }`
 
+  const bridgeCatalog = `export const bridges = harden(${JSON.stringify(bridges)})`
   const handlers = `// Written by pronto's edge.ts for ${app}: the airlock effects, their handlers and the bridges bound, for the dispatcher Worker (mecha-edge's dispatch.ts).
 ${imports.join('\n')}
 
@@ -99,14 +98,14 @@ const effect = (declaration, mod) => {
   harden(declaration)
   return {
     declaration,
-    issue: (input, sink, secrets) => mod.issue(harden(input), harden(sink), harden(secrets)),
+    issue: (input, sink, secrets, flags) => mod.issue(harden(input), harden(sink), harden(secrets), harden(flags)),
     ...(typeof mod.reconcile === 'function'
       ? { reconcile: (input, sink, secrets) => mod.reconcile(harden(input), harden(sink), harden(secrets)) }
       : {}),
   }
 }
 
-export const bridges = harden(${JSON.stringify(bridges)})
+${bridgeCatalog}
 
 export default {
 ${entries.join('\n')}
@@ -114,6 +113,8 @@ ${entries.join('\n')}
 `
   const declarations = `// Written by pronto's edge.ts for ${app}: the airlock effects' declarations, for the object (mecha-edge's airlock.ts).
 ${harden}
+
+${bridgeCatalog}
 
 export default harden({
 ${declared.join('\n')}

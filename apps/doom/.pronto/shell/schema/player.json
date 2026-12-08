@@ -1,0 +1,95 @@
+{
+  "durability": "tab",
+  "fields": [
+    {
+      "bounds": {
+        "sizeMax": 64
+      },
+      "name": "id",
+      "pk": true,
+      "type": "string",
+      "required": true
+    },
+    {
+      "bounds": {
+        "sizeMax": 16
+      },
+      "name": "handle",
+      "type": "string",
+      "required": true
+    },
+    {
+      "bounds": {
+        "intMin": 0,
+        "intMax": 200
+      },
+      "name": "health",
+      "type": "int32",
+      "required": true
+    },
+    {
+      "bounds": {
+        "intMin": 0,
+        "intMax": 200
+      },
+      "name": "armor",
+      "type": "int32",
+      "required": true
+    },
+    {
+      "bounds": {
+        "intMin": 0,
+        "intMax": 999
+      },
+      "name": "ammo",
+      "type": "int32",
+      "required": true
+    },
+    {
+      "enum": [
+        "fist",
+        "chainsaw",
+        "pistol",
+        "shotgun",
+        "chaingun",
+        "rocket",
+        "rocketlauncher",
+        "plasmarifle",
+        "bfg"
+      ],
+      "name": "weapon",
+      "type": "string",
+      "required": true
+    },
+    {
+      "enum": [
+        "true",
+        "false"
+      ],
+      "name": "in_pain",
+      "type": "string",
+      "required": true
+    },
+    {
+      "enum": [
+        "true",
+        "false"
+      ],
+      "name": "is_god",
+      "type": "string",
+      "required": true
+    },
+    {
+      "enum": [
+        "healthy",
+        "scratched",
+        "bloody",
+        "critical",
+        "dead"
+      ],
+      "name": "health_tier",
+      "type": "string",
+      "required": true
+    }
+  ]
+}

@@ -9,7 +9,7 @@ import {
   type CloudflareAiBinding,
   createTsBifrost,
 } from '../../../services/airlock/tsbifrost.ts'
-import { type Answer, CALL_TIMEOUT_MS, type Effect, encodedBody, outcome, type Outcome, sinkHeaders, sinkMethod, step } from '../../../services/airlock/reentry.ts'
+import { type Answer, sinkCallTimeout, type Effect, encodedBody, outcome, type Outcome, sinkHeaders, sinkMethod, step } from '../../../services/airlock/reentry.ts'
 import { type Config, type Deployment, tieredBody } from '../../../services/airlock/config.ts'
 import { type EdgeBridges, edgeDeployment, type EdgeTarget, edgeTarget } from './deployment.ts'
 
@@ -44,7 +44,7 @@ export interface IsolateBinding {
 /** An effect as the dispatcher holds it: its declaration and handler. */
 export interface EdgeHandler {
   declaration: Effect
-  issue(input: unknown, sink: EdgeSink, secrets: Record<string, string>): Promise<unknown> | unknown
+  issue(input: unknown, sink: EdgeSink, secrets: Record<string, string>, flags: Record<string, unknown>): Promise<unknown> | unknown
   reconcile?(input: unknown, sink: EdgeSink, secrets: Record<string, string>): Promise<unknown> | unknown
 }
 
@@ -55,6 +55,20 @@ export interface EdgeEffect extends EdgeHandler {
 
 export type EdgeEffects = Record<string, EdgeHandler>
 
+
+/** A dispatcher overlapping deployment of the database Worker must agree on
+ * every keyed container's address before it enters a run. Unkeyed deployments
+ * use the same claim as a dispatcher predating keyed containers. */
+export function keyedEffectRoutes(deployment: Deployment, bridges: EdgeBridges): string | undefined {
+  const routes = []
+  for (const name of Object.keys(deployment.effects).sort()) {
+    const sink = deployment.effects[name]
+    if (!sink || !('bridge' in sink) || 'deployed' in sink) continue
+    const bridge = bridges[sink.bridge]
+    if (bridge && !bridge.isolate && bridge.instanceKey !== undefined) routes.push([name, sink.bridge, bridge.instanceKey])
+  }
+  return routes.length ? JSON.stringify(routes) : undefined
+}
 
 /** One run as the object hands it to the dispatcher: the ledger key and the
  * dispatch it was sent under, which only one claim can redeem. */
@@ -164,6 +178,7 @@ function jsonAnswer(call: 'issue' | 'reconcile', answer: Answer): Answer {
 }
 
 export interface PerformConfig {
+  flags?: () => Promise<Record<string, unknown>>
   /** The deployment's models, its section's `ai`. */
   ai?: AiDeploymentConfig
   env?: Record<string, unknown>
@@ -178,12 +193,12 @@ export interface PerformConfig {
   origin?: string
 }
 
-function containerStub(env: Record<string, unknown> | undefined, binding: string, bridge: string) {
+function containerStub(env: Record<string, unknown> | undefined, binding: string, bridge: string, name: string) {
   const namespace = env?.[binding] as ContainerBinding | undefined
   if (typeof namespace?.getByName !== 'function') {
     throw new Error(`${binding} is not a Durable Object binding of this dispatcher: the bridge ${bridge} is on cloudflare and its container is not bound`)
   }
-  return namespace.getByName(bridge)
+  return namespace.getByName(name)
 }
 
 function isolateService(env: Record<string, unknown> | undefined, binding: string, bridge: string): IsolateBinding {
@@ -194,12 +209,20 @@ function isolateService(env: Record<string, unknown> | undefined, binding: strin
   return service
 }
 
+function recordedContainerName(target: Extract<EdgeEffect['target'], { kind: 'container' }>, input: unknown): string | undefined {
+  if (target.instanceKey === undefined) return target.bridge
+  const field = target.instanceKey
+  const value = input !== null && typeof input === 'object' && Object.hasOwn(input, field) ? (input as Record<string, unknown>)[field] : undefined
+  return typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value) ? value : undefined
+}
+
 /** Whether the handler call a sink was handed for is over: its answer, its
  * throw or its bound decided, after which the sink starts no call. */
 type Gate = { over: boolean }
 
-function makeSink(spec: EdgeEffect, key: string, at: string, cfg: PerformConfig, { strings, aiBinding }: ReturnType<typeof extractEnv>, gate: Gate = { over: false }): EdgeSink {
-  const { fetcher = fetch, callTimeoutMs = CALL_TIMEOUT_MS } = cfg
+function makeSink(spec: EdgeEffect, key: string, at: string, input: unknown, cfg: PerformConfig, { strings, aiBinding }: ReturnType<typeof extractEnv>, gate: Gate = { over: false }): EdgeSink {
+  const { fetcher = fetch, callTimeoutMs } = cfg
+  const instance = spec.target.kind === 'container' ? recordedContainerName(spec.target, input) : undefined
   const tsbifrost = createTsBifrost({ target: 'cloudflare', config: cfg.ai, env: strings, aiBinding, fetcher })
   const credHeader: Record<string, string> = {}
   if (spec.declaration.credential) {
@@ -221,7 +244,7 @@ function makeSink(spec: EdgeEffect, key: string, at: string, cfg: PerformConfig,
       if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//')) {
         throw new Error(`sink.fetch path must begin with one '/', got ${JSON.stringify(path)}`)
       }
-      const { method: asking = 'GET', body: requested, headers: asked } = (init ?? {}) as { method?: unknown; body?: unknown; headers?: unknown }
+      const { method: asking = 'GET', body: requested, headers: asked, timeoutMs } = (init ?? {}) as { method?: unknown; body?: unknown; headers?: unknown; timeoutMs?: unknown }
       // A body naming no tier takes the deployment's (tieredBody), as the node airlock sends it.
       const body = spec.target.kind === 'tsbifrost' ? tieredBody(spec.declaration.handler, spec.target.tier, requested) : requested
       const method = sinkMethod(asking, body)
@@ -256,7 +279,7 @@ function makeSink(spec: EdgeEffect, key: string, at: string, cfg: PerformConfig,
       // answered without awaiting this call settle first.
       await new Promise((resolve) => setTimeout(resolve, 0))
       if (gate.over) throw new Error(`${key}: ${method} ${path} after its handler call ended`)
-      const answered = await within(callTimeoutMs, `${key}: ${method} ${path}`, (async () => {
+      const answered = await within(callTimeoutMs ?? sinkCallTimeout(timeoutMs), `${key}: ${method} ${path}`, (async () => {
         let res: Response
         if (spec.target.kind === 'tsbifrost') {
           res = await tsbifrost(new Request(`http://tsbifrost:${TSBIFROST_PORT}${path}`, request))
@@ -270,7 +293,9 @@ function makeSink(spec: EdgeEffect, key: string, at: string, cfg: PerformConfig,
           // ready, a connection lost mid-flight, an isolate that threw) the
           // binding rejects, and the run errs as on an origin's transport.
           const { bridge, binding } = spec.target
-          const bound = spec.target.kind === 'container' ? containerStub(cfg.env, binding, bridge) : isolateService(cfg.env, binding, bridge)
+          const bound = spec.target.kind === 'container'
+            ? containerStub(cfg.env, binding, bridge, instance ?? die(`effect input lacks a valid instance key for bridge ${bridge}`))
+            : isolateService(cfg.env, binding, bridge)
           res = await bound.fetch(new Request(`http://${bridge}${path}`, request))
         }
         return { status: res.status, text: await res.text() }
@@ -298,8 +323,8 @@ export async function performEffect(spec: EdgeEffect, run: { key: string; entere
   // container airlock ends each call's cage.
   const reconciling: Gate = { over: false }
   const issuing: Gate = { over: false }
-  const reconcileSink = makeSink(spec, key, run.at, cfg, env, reconciling)
-  const sink = makeSink(spec, key, run.at, cfg, env, issuing)
+  const reconcileSink = makeSink(spec, key, run.at, input, cfg, env, reconciling)
+  const sink = makeSink(spec, key, run.at, input, cfg, env, issuing)
   // Closed in the bound's own callback, so a blob read that lands in the same
   // moment as the bound finds it closed, and again when the call settles.
   // and the moment the handler's own promise settles, ahead of the race.
@@ -331,7 +356,8 @@ export async function performEffect(spec: EdgeEffect, run: { key: string; entere
     const known = checkAnswer('reconcile', await closing(reconciling, `effect ${effect.handler}: reconcile`, () => spec.reconcile!(input, reconcileSink, secrets)))
     if (!('absent' in known)) return outcome(effect, await stow('reconcile', known), true)
   }
-  const ans = await stow('issue', checkAnswer('issue', await closing(issuing, `effect ${effect.handler}: issue`, () => spec.issue(input, sink, secrets))))
+  const flags = cfg.flags ? await cfg.flags() : {}
+  const ans = await stow('issue', checkAnswer('issue', await closing(issuing, `effect ${effect.handler}: issue`, () => spec.issue(input, sink, secrets, flags))))
   if ('failed' in ans) log(`airlock effect ${key} returned failed on attempt ${entered}: ${JSON.stringify(ans.failed)}`)
   return outcome(effect, ans, false)
 }
@@ -350,7 +376,8 @@ function sealKeysOf(strings: Record<string, string | undefined>): Promise<SealKe
 
 /** The cluster object's side of the protocol, as the dispatcher reaches it. */
 export interface ClusterRuns {
-  effectClaim(key: string, token: string, claimant: string): Promise<ClaimedRun | null>
+  effectFlags?(): Promise<Record<string, unknown>>
+  effectClaim(key: string, token: string, claimant: string, keyedRoutes?: string): Promise<ClaimedRun | null>
   effectAnswer(key: string, entered: number, answer: RunAnswer): Promise<void>
 }
 
@@ -392,7 +419,8 @@ export async function dispatchRun(cluster: ClusterRuns, effects: EdgeEffects, ru
   // This delivery's own name: asked again after a lost reply, the claim it
   // made comes back; a second delivery of the same message claims nothing.
   const claimant = crypto.randomUUID()
-  const claimed = await reaching(() => cluster.effectClaim(run.key, run.token, claimant), backoff)
+  const routes = keyedEffectRoutes(deployment, bridges)
+  const claimed = await reaching(() => cluster.effectClaim(run.key, run.token, claimant, routes), backoff)
   if (claimed === null) return 'superseded'
   const { entered } = claimed
   let answer: RunAnswer
@@ -400,7 +428,7 @@ export async function dispatchRun(cluster: ClusterRuns, effects: EdgeEffects, ru
     const handler = effects[claimed.effect] ?? die(`${run.key}: effect ${claimed.effect} is not in this dispatcher's effects.json`)
     const target = edgeTarget(deployment, claimed.effect, bridges, extractEnv(cfg.env).strings)
     // The deployment's models, its section's `ai`, as its sinks are its section's.
-    answer = { outcome: await performEffect({ ...handler, target }, { key: run.key, entered, at: claimed.at, row: claimed.row, sealed: claimed.sealed }, claimed.input, { ...cfg, ai: deployment.section.ai as AiDeploymentConfig | undefined }) }
+    answer = { outcome: await performEffect({ ...handler, target }, { key: run.key, entered, at: claimed.at, row: claimed.row, sealed: claimed.sealed }, claimed.input, { ...cfg, flags: deployment.section.flags === undefined ? undefined : () => reaching(() => cluster.effectFlags?.() ?? die('flag-enabled deployment needs effectFlags'), backoff, claimed.until, cfg.now), ai: deployment.section.ai as AiDeploymentConfig | undefined }) }
   } catch (e) {
     answer = { error: e instanceof Error ? e.message : String(e) }
   }

@@ -12,7 +12,7 @@ import { Admission } from "./admission.ts";
 import { compile } from "../compute/workers.ts";
 import { endowable } from "../compute/language.ts";
 import { type Deployment, tieredBody } from "./config.ts";
-import { type Answer, CALL_TIMEOUT_MS, type Effect, encodedBody, parseManifest, sinkHeaders, sinkMethod } from "./reentry.ts";
+import { type Answer, sinkCallTimeout, type Effect, encodedBody, parseManifest, sinkHeaders, sinkMethod } from "./reentry.ts";
 import { type BlobStore, contentBlob } from "./blobs.ts";
 import { MULTIPART, multipartBody } from "./multipart.ts";
 
@@ -26,7 +26,7 @@ export type Response = { status: number; body: unknown };
 export type Transport = (
   endpoint: string,
   path: string,
-  init: { method: string; body?: unknown; headers?: Record<string, string>; contentType?: string },
+  init: { method: string; body?: unknown; headers?: Record<string, string>; contentType?: string; timeoutMs?: number },
   key: string,
   headers: Record<string, string>,
 ) => Promise<Response>;
@@ -49,7 +49,7 @@ export function sinkPath(path: unknown): string {
 
 /** Where a run happens: the blob plane, the door's origin, and the instant the
  * ledger recorded the run as begun (sink.at), RFC 3339. */
-export type Place = { blobs?: BlobStore; origin?: string; at?: string };
+export type Place = { blobs?: BlobStore; origin?: string; at?: string; flags?: Record<string, unknown> };
 
 /** The sink's breaker is open: daprd called nothing, so this is no run. */
 export class BreakerOpen extends Error {}
@@ -78,7 +78,7 @@ export function meshTransport(mesh: string): Transport {
   return async (endpoint, path, init, key, headers) => {
     const res = await fetch(`${mesh}/v1.0/invoke/${endpoint}/method${sinkPath(path)}`, {
       method: init.method,
-      signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+      signal: AbortSignal.timeout(sinkCallTimeout(init.timeoutMs)),
       headers: {
         Accept: "application/json",
         ...init.headers,
@@ -174,7 +174,8 @@ export class Handler {
         return;
       }
       try {
-        const { path, method: asking, body, headers: asked } = data.fetch as { path: unknown; method: unknown; body: unknown; headers: unknown };
+        const { path, method: asking, body, headers: asked, timeoutMs } = data.fetch as { path: unknown; method: unknown; body: unknown; headers: unknown; timeoutMs?: unknown };
+        const bound = timeoutMs === undefined ? {} : { timeoutMs: sinkCallTimeout(timeoutMs) };
         const method = sinkMethod(asking, body);
         const own = sinkHeaders(asked, Object.keys(headers));
         const sinkAt = sinkPath(path);
@@ -194,7 +195,7 @@ export class Handler {
         // host reads an answer the cage has already posted.
         if (over) return;
         started++;
-        const answer = await transport(this.name, sinkAt, { method, ...sent, headers: own }, key, headers);
+        const answer = await transport(this.name, sinkAt, { method, ...sent, ...bound, headers: own }, key, headers);
         worker.postMessage({ id, answer });
       } catch (e) {
         if (e instanceof BreakerOpen && started === 1) return refuse(e);
@@ -210,7 +211,7 @@ export class Handler {
     });
     const run = async () => {
       await exchange(worker, { source: this.compiled, file: this.file, endowments: this.endowments }, serve);
-      return (await exchange(worker, { call: fn, input, key, secrets, origin: place.origin, at: place.at }, serve, () => (over = true))).result;
+      return (await exchange(worker, { call: fn, input, key, secrets, flags: place.flags ?? {}, origin: place.origin, at: place.at }, serve, () => (over = true))).result;
     };
     try {
       return checked(this.name, fn, await Promise.race([run(), timeout, refused]));

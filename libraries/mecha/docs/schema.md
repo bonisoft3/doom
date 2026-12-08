@@ -75,8 +75,8 @@ recreates the container empty, and every service waiting on the database's
 health restarts with it.
 
 `surface.schema` publishes `{target: "database", initdb:
-"/docker-entrypoint-initdb.d"}`, and for a cluster given pgroll migrations or
-SQL reconciliation
+"/docker-entrypoint-initdb.d"}`, and for a cluster given pgroll migrations,
+SQL reconciliation or engines
 `pgroll: {target: "migrate", dir: "/pgroll", baseline: "00_initdb"}`, so
 anything that applies, inspects or reproduces the schema reads those services
 and directories instead of copying the layout.
@@ -163,23 +163,19 @@ without the `name` field the pinned pgroll's reader refuses. A cluster given
 any runs a one-shot `migrate` target between the database turning healthy and
 its readers starting. crud, auth, electric and conduit wait on it completing,
 so a migration that fails stops them all rather than leaving them to serve the
-schema it did not reach. A cluster given none has no `migrate` target, and one
-without a database refuses them.
+schema it did not reach. A cluster given none, and no reconciliation or
+engines, has no `migrate` target, and one without a database refuses them all.
 
-Clusters with external effects also run `airlock-upgrade` before pgroll,
-schema readers or the worker start. It renames a retained ledger's `request`
-column to `input` and refreshes `state.effectInterpreters` in one transaction, retaining
-pending claims and outcomes. Trigger refresh runs only when the legacy column
-exists, so restarts preserve subsequent app migrations. Pronto supplies the current invoking machines' SQL;
-a native cluster supplies its current claim triggers. The upgrade is repeatable,
-and a failure rolls back both the column change and trigger refresh. Stop the
-previous application and worker before upgrading a retained volume; old worker
-binaries must not run against the new ledger contract.
+For a retained database with external effects, the supported upgrade starts
+from Pronto v1.32 with its Airlock upgrade completed. This supplies the
+ledger's `input` column, its claim triggers and `airlock.job_key(text)`.
+Run that release first when upgrading an older effects database. A change to
+the job-key function belongs in a new numbered migration.
 
 Pronto emits each vetted migration as JSON under `services/database/pgroll`.
 It sets the cluster's `state.pgrollDir` to that directory, and the migrate
 image copies the named files. Keeping the payload in files prevents large
-engine migrations from exceeding BuildKit's request limit. A cluster supplied
+migrations from exceeding BuildKit's request limit. A cluster supplied
 only `state.pgroll` embeds its values in Dockerfile heredocs; when `pgrollDir`
 is supplied, its `<name>.json` files must contain those same vetted values. The
 runner, [`services/migrate/migrate.sh`](../services/migrate/migrate.sh), runs
@@ -202,9 +198,19 @@ only what the ledger lacks. Each migration completes as it starts: no two
 versions of a table are served at once, and the readers keyed on the table, the
 REST gateway, the sync shapes and row-level security, stay on `public`.
 
-Compose runs the step on every boot. No other tier runs it yet
-([pending](../PENDING.md#tiers-and-clouds)); the browser tier never will,
-because PGlite cannot run pgroll.
+Compose runs the step on every boot, and the k8s and gcp releases run it as a
+job before their readers start; the browser tier never will, because PGlite
+cannot run pgroll.
+
+`roles.sql` and `databases.sql` run before the set. After it, on every run, the
+runner applies the cluster's `state.reconcile` statements in name order and
+then `state.engines`, the file pronto emits with every machine's current engine
+(`CREATE OR REPLACE`, refused over a schema no migration built or one built
+under another protocol). Engines are code, not schema: a database runs the
+engine of the release it serves, and nothing is numbered or carried by hand;
+what a changed protocol does to its instances is still a migration's to say,
+and a migration that itself steps a machine runs against the engine installed
+before it, so one that needs the release's engine installs it first.
 
 ## What bites
 

@@ -8,7 +8,7 @@ import { driveProgram } from "./drive-access-fixture.ts";
 // them, as grants, groups and owners change under shapes that stay open: one
 // shape per table, its predicate mecha.reach_where's, synced by the Electric
 // mecha pins through the collection its client ships.
-const DATABASE = "bonitao/mecha-database:0.47.0@sha256:b3f42791f415a83142f226212c2e60da826601a392b59b79a826e7437f1b20df";
+const DATABASE = "bonitao/mecha-database:0.51.0@sha256:d07c2397d48d828f73f19688ed73f7b52e08c240959e18b8733686e6f2315cd2";
 const ELECTRIC = "docker.io/electricsql/electric:1.8.1@sha256:efb6fa43859d67cb8c73439e0c8bc0f7a3daa467500fb06f2a924bcb2070c139";
 const TABLES = ["company", "expense_type", "company_grant", "advance", "advance_grant"];
 
@@ -32,7 +32,7 @@ const SUBJECTS = { requester, approver, finance, employee, admin, outsider };
 
 Deno.test({ name: "one shape per table holds what the policies show, as reach changes under it", sanitizeOps: false, sanitizeResources: false, fn: async () => {
   const files = await emitFiles(driveProgram());
-  const migrations = Object.entries(files).filter(([name]) => name.startsWith("services/database/migrations/")).sort(([a], [b]) => a < b ? -1 : 1);
+  const migrations = Object.entries(files).filter(([name]) => name.startsWith(".pronto/database/migrations/")).sort(([a], [b]) => a < b ? -1 : 1);
   const id = crypto.randomUUID().slice(0, 8);
   const [net, db, electric] = [`pronto-sync-${id}`, `pronto-sync-db-${id}`, `pronto-sync-electric-${id}`];
   const must = async (args: string[], input?: string) => {

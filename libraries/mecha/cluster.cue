@@ -156,10 +156,10 @@ _machineTimersSql: _ @embed(file="services/ticker/machine-timers.sql", type=text
 
 // Graphile Worker's schema, the airlock's tables and the job key's function,
 // placed where an effect is declared, by default on the first digits after the
-// steps a caller opens with (pronto's 000-010: extensions, roles, grants,
-// types, tables, policies, publication, validations, and the machines, whose
-// guards are plpgsql and resolve add_job, the ledger and the job key only when
-// they run). A caller whose own steps hold those digits places them elsewhere
+// steps a caller opens with (pronto's 000-010 by default: extensions, roles,
+// grants, types, tables, policies, publication, functions, validations, and
+// the machines, whose guards are plpgsql and resolve add_job, the ledger and
+// the job key only when they run). A caller whose own steps hold those digits places them elsewhere
 // (state.steps), keeping the ledger before the airlock and the airlock before
 // the job key. Every caller step that can write a row into an invoking
 // state, a held seed included, is numbered above them, since such a row claims
@@ -178,35 +178,6 @@ _machineTimersSql: _ @embed(file="services/ticker/machine-timers.sql", type=text
 // data directory applies a step it lacks and refuses one whose text changed.
 #JobKeyMigration: "013_airlock_job_key.sql"
 #JobKeyStep:      =~"^[0-7][0-9]{2}_airlock_job_key\\.sql$"
-
-#PostgresLiteral: {
-	text: string
-	sql:  "E'\(strings.Replace(strings.Replace(text, "\\", "\\\\", -1), "'", "''", -1))'"
-}
-
-// What every start of an effect's cluster brings a retained database up to:
-// the ledger's current column and interpreters, and the job key's function,
-// which initdb places only on a fresh volume (#JobKeyMigration).
-_jobKeySql: _ @embed(file="services/airlock/job_key.sql", type=text)
-#AirlockUpgradeSql: {
-	interpreters: string
-	_body: """
-		BEGIN
-		  IF EXISTS (SELECT FROM information_schema.columns WHERE table_schema = 'airlock' AND table_name = 'external_effect_ledger' AND column_name = 'request') THEN
-		    ALTER TABLE airlock.external_effect_ledger RENAME COLUMN request TO input;
-		    EXECUTE \((#PostgresLiteral & {text: interpreters}).sql);
-		  END IF;
-		  PERFORM input FROM airlock.external_effect_ledger LIMIT 0;
-		END
-		"""
-	sql: """
-		SET LOCAL lock_timeout = '5s';
-		SET LOCAL statement_timeout = '60s';
-		LOCK TABLE airlock.external_effect_ledger IN ACCESS EXCLUSIVE MODE;
-		DO \((#PostgresLiteral & {text: _body}).sql);
-		\(_jobKeySql)
-		"""
-}
 
 // The airlock daprd's wall, against mistakes rather than an attacker: declared
 // destinations are the only ones reached by accident. Only the declared endpoints'
@@ -317,6 +288,10 @@ _jobKeySql: _ @embed(file="services/airlock/job_key.sql", type=text)
 	targets: *[] | [...=~#EffectName]
 	// Cloudflare Containers instance tier; unset keeps Wrangler's default.
 	instance_type?: #BridgeInstanceType
+	instances?: {
+		key: =~"^[A-Za-z_][A-Za-z0-9_]*$"
+		max: int & >=1
+	}
 	// What the compose cluster, the local stack launch, the checks and a
 	// dev-tier deployment run for the bridge. `true`: the container itself, a
 	// simulator already or one that reaches nothing outside the stack; a
@@ -503,20 +478,17 @@ _jobKeySql: _ @embed(file="services/airlock/job_key.sql", type=text)
 	image?: {for t in ["device", "cheap", "heavy"] {(t)?: #AiModelSpec | (string & !="")}}
 }
 
-// A deployment's choice among declared models: the edge's dispatcher reads
-// `secret` from its environment before each call and calls the route it
-// names, refusing an unset or undeclared one (services/airlock/ai-models.ts).
-// Only the edge's airlock reads its environment per call, so only cloudflare
-// routes; a stack's environment is fixed when it starts.
+// A secret routes every call on its tier. An image request can select a
+// declared route on a tier with requestRoute, which names its default.
 #AiRouted: close({
-	secret: =~"^[A-Z][A-Z0-9_]*$"
+	({secret: =~"^[A-Z][A-Z0-9_]*$"} | {requestRoute: =~"^[a-z][a-z0-9-]*$"})
 	routes: {[=~"^[a-z][a-z0-9-]*$"]: #AiModelSpec | (string & !="")}
 })
 
 #AiEdgeOverrides: {
 	text?: {
 		device?: #AiModelSpec | (string & !="")
-		for t in ["cheap", "heavy"] {(t)?: #AiModelSpec | (string & !="") | #AiRouted}
+		for t in ["cheap", "heavy"] {(t)?: #AiModelSpec | (string & !="") | (#AiRouted & {requestRoute?: _|_})}
 	}
 	image?: {
 		device?: #AiModelSpec | (string & !="")
@@ -659,6 +631,7 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 #Cluster: {
 	let X = self
 	_cdcPipelineGroups: [for p in X.state.pipelines if p.group != _|_ {p.group}]
+	_hostCdcGroups: list.SortStrings(list.Concat([X._cdcPipelineGroups, [if len(X.state.computations) > 0 {"\(X.meta.app)-compute"}]]))
 	_cdcGroups: list.SortStrings(list.Concat([
 		X._cdcPipelineGroups,
 		[if len(X.state.computations) > 0 && X.state.duckstreamEngine == "duckdb-snapshot" {"\(X.meta.app)-compute"}],
@@ -673,9 +646,14 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 		pgroll: [grammar.#Name]: grammar.#Migration
 		// Idempotent SQL restated after ledger migrations on every release;
 		// `roles`, before them, so a migration may grant a role it creates.
-		reconcile: [=~"^[a-z][a-z0-9_]*$"]: string & !=""
+		reconcile: [=~"^[a-z][a-z0-9_]*$" & !="engines"]: string & !=""
 		// Materialized JSON, one <name>.json per vetted pgroll value, relative to the app.
+		reconcileFiles?: [=~"^[a-z][a-z0-9_.-]*$"]: string & !=""
 		pgrollDir?: string & !=""
+		// The machines' engines as the program compiles them now, relative to the
+		// app: installed after the set on every migrate, so the engine a database
+		// runs is its release's (pronto's engines.sql).
+		engines?: string & !=""
 		// `replay`: the stream reads a redelivered record at /<name>/replay,
 		// which durable retry sends back there.
 		pipelines: [...{name: string, file: string, group?: string, replay?: true}]
@@ -717,9 +695,8 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 		// (#GraphileMigration, #AirlockMigration, the schedule table inside
 		// the latter).
 		effects: [...#Effect]
-		// Current claim triggers are refreshed with the ledger in one transaction,
-		// and the job key's function with them (#AirlockUpgradeSql).
-		if len(effects) > 0 {effectInterpreters: string & !=""}
+		// Older native cluster declarations supply this field.
+		effectInterpreters?: string
 
 		// The container endpoints those effects reach through (#Bridge).
 		bridges: *[] | [...#Bridge]
@@ -769,7 +746,7 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 		// deployment's section of config.json (meta.config), whose dev section,
 		// where mecha writes it, turns on these. A provider signs a person in,
 		// so it presupposes `auth`.
-		admin?: {emails: [...string], membership: {table: string, group: string, user: string}, conversions?: bool}
+		admin?: {emails: [...string], membership: {table: string, group: string, user: string}, conversions?: bool, flags?: bool}
 		recovery?: {delaySeconds: int & >=0, codes: *true | bool}
 		signIn: {
 			[!~"^(google|apple|bluesky|email)$"]~(K,_): error("signIn.\(K): field not allowed")
@@ -797,22 +774,9 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 			auth: true
 		}
 
-		// The change feed: conduit reading the WAL onto the bus (redis, behind
-		// the mesh-events sidecar) and transform running the pipelines off it.
-		// A pipeline, computation or schedule turns it on, and refuses it off: the
-		// pipeline would never run, and the ticker's wake is addressed to that
-		// sidecar. Off otherwise, since nothing in the cluster reads the feed.
-		// The WAL is the data plane's, so it presupposes `server`.
-		capture: *false | bool
-		if len(X.state.pipelines)+len(X.state.computations)+len(X.state.schedules) > 0 {
-			capture: true
-		}
-		if capture {
-			server: true
-		}
-
-		// An effect runs from the database's queue and settles in its ledger.
-		if len(X.state.effects) > 0 {
+		// Host computations consume CDC invalidations even when containers run RisingWave.
+		capture: len(X._hostCdcGroups) > 0
+		if capture || X._wakes || len(X.state.pipelines) > 0 {
 			server: true
 		}
 
@@ -849,7 +813,7 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 	}
 	// A migration given to a cluster with no database is one nothing applies.
 	if !X.capabilities.server {
-		state: {pgroll: [string]: _|_, reconcile: [string]: _|_}
+		state: {pgroll: [string]: _|_, reconcile: [string]: _|_, engines?: _|_}
 	}
 
 	// Every step postgres runs at initdb, keyed by the three digits its name
@@ -949,8 +913,7 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 	// conditional list resolves that branch before reading reconciliation.
 	_schemaReady: {
 		database: "healthy"
-		if [if len(X.state.pgroll) > 0 {true}, if len(X.state.pgroll) == 0 {len(X.state.reconcile) > 0}][0] {migrate: "completed"}
-		if len(X.state.effects) > 0 {"airlock-upgrade": "completed"}
+		if [if len(X.state.pgroll) > 0 {true}, if len(X.state.pgroll) == 0 {len(X.state.reconcile) > 0 || X.state.engines != _|_}][0] {migrate: "completed"}
 		if len(X.state.timers) > 0 {"timer-check": "completed"}
 	}
 
@@ -1034,6 +997,10 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 	let origin = "${ORIGIN:-\(X.meta.door.scheme)://localhost:${\(X.meta.door.env)}}"
 
 	surface: {
+		containerCapture: len(X._cdcGroups) > 0
+		hostOnlyServices: [
+			if X.capabilities.capture && !X.surface.containerCapture for n in ["redis", "mesh-events", "conduit", if len(X.state.pipelines) == 0 {"transform"}] {n},
+		]
 		// What the app's absolute addresses are spelled against
 		// (docs/proxy.md, "The origin").
 		"origin": origin
@@ -1064,7 +1031,7 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 				target: "database"
 				// The directory the image applies from.
 				initdb: #InitdbDir
-				if [if len(X.state.pgroll) > 0 {true}, if len(X.state.pgroll) == 0 {len(X.state.reconcile) > 0}][0] {
+				if [if len(X.state.pgroll) > 0 {true}, if len(X.state.pgroll) == 0 {len(X.state.reconcile) > 0 || X.state.engines != _|_}][0] {
 					pgroll: {
 						// The target that applies them, named the same way.
 						target: "migrate"
@@ -1184,17 +1151,22 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 						if len(X.state.effects) > 0 {networks: ["default", "airlock"]}
 					}
 				}
-				// Permissions are reconciled even when no ledger migration is due.
-				if [if len(X.state.pgroll) > 0 {true}, if len(X.state.pgroll) == 0 {len(X.state.reconcile) > 0}][0] {
+				// Permissions are reconciled, and the engines installed, even when
+				// no ledger migration is due.
+				if [if len(X.state.pgroll) > 0 {true}, if len(X.state.pgroll) == 0 {len(X.state.reconcile) > 0 || X.state.engines != _|_}][0] {
 					migrate: X._image & {
-						if X.state.pgrollDir != _|_ {
-							srcs: globs: [for n, _ in X.state.pgroll {"\(X.state.pgrollDir)/\(n).json"}]
-						}
+						let sources = [
+							if X.state.pgrollDir != _|_ for n, _ in X.state.pgroll {{srcs: ["\(X.state.pgrollDir)/\(n).json"], dst: "\(#PgRollDir)/\(n).json"}},
+							if X.state.reconcileFiles != _|_ for filename, source in X.state.reconcileFiles {{srcs: [source], dst: "\(#PgRollDir)/\(filename)"}},
+							if X.state.engines != _|_ {{srcs: [X.state.engines], dst: "\(#PgRollDir)/engines.sql"}},
+						]
+						if len(sources) > 0 {srcs: globs: [for f in sources {f.srcs[0]}]}
 						"process-compose": activate: "mise x --"
 						entrypoint: {
 							shell: "nu"
 							do:    #"let os = (match $nu.os-info.name { 'macos' => 'macos', 'windows' => 'windows', _ => 'linux' }); let dir = (if (($env.PRONTO_REPLAY_PGROLL_DIR? | default '') != '') { $env.PRONTO_REPLAY_PGROLL_DIR } else if ('\#(#PgRollDir)' | path exists) { '\#(#PgRollDir)' } else { let d = (($env.BAYT_LOCAL_WORK_DIR? | default $nu.temp-dir) | path join 'pgroll'); rm -rf $d; mkdir $d; let m = (open .bayt/bayt.migrate.json | get dockerfile); ($m | get -o copy | default []) | each {|c| cp ($c.srcs.0) ($d | path join ($c.dst | path basename)) } | ignore; ($m | get -o epilogue | default []) | each {|e| let lines = ($e | lines); if ($lines.0 | str starts-with "COPY <<'PGROLL' /tmp/") { let name = ($lines.0 | parse "COPY <<'PGROLL' /tmp/{name}.parts" | get 0.name); ($lines | skip 1 | take while {|l| $l != "PGROLL" } | str join "" | decode base64) | save --raw -f ($d | path join $name) } else if ($lines.0 | str starts-with "COPY <<'PGROLL' /pgroll/") { let name = ($lines.0 | parse "COPY <<'PGROLL' /pgroll/{name}" | get 0.name); $lines.1 | save --raw -f ($d | path join $name) } else if ($lines.0 | str starts-with "COPY <<'RECONCILE' /pgroll/") { let name = ($lines.0 | parse "COPY <<'RECONCILE' /pgroll/{name}" | get 0.name); ($lines | skip 1 | drop 1 | str join "\n") | save --raw -f ($d | path join $name) } } | ignore; $d }); let script = (if (($env.PRONTO_MIGRATE_SH? | default '') != '') { $env.PRONTO_MIGRATE_SH } else if ('services/migrate/migrate.nu' | path exists) { 'services/migrate/migrate.nu' } else if ('/migrate.sh' | path exists) and ($os != 'windows') { '/migrate.sh' } else { ((^mise where github:bonisoft3/mecha | str trim) | path join 'services/migrate/migrate.nu') }); if ($script | str ends-with '.nu') { ^nu $script $dir \#(grammar.#Baseline) } else { ^bash $script $dir \#(grammar.#Baseline) }"#
 							env: {
+								if X.state.reconcileFiles["flags.config"] != _|_ {PRONTO_DEPLOYMENT: "dev"}
 								DATABASE_URL: ["postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@", {peer: "database", port: "pg"}, "/${POSTGRES_DB:-\(X.meta.app)}?sslmode=disable"]
 								// The schedule step is initdb's alone, so a volume older
 								// than the cluster's first schedule lacks its table.
@@ -1204,10 +1176,7 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 									LAKE_READER_PASSWORD: lakeReaderPassword
 								}
 							}
-							after: {
-								database: "healthy"
-								if len(X.state.effects) > 0 {"airlock-upgrade": "completed"}
-							}
+							after: database: "healthy"
 						}
 						dockerfile: {
 							// The database's own image, run as the runner.
@@ -1216,9 +1185,7 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 							cmd:        [#PgRollDir, grammar.#Baseline]
 							// Docker's heredoc parser limits each input line to 64 KiB.
 							// Base64 keeps each chunk ASCII and preserves the vetted JSON.
-							if X.state.pgrollDir != _|_ {
-								copy: [for n, _ in X.state.pgroll {srcs: ["\(X.state.pgrollDir)/\(n).json"], dst: "\(#PgRollDir)/\(n).json"}]
-							}
+							if len(sources) > 0 {copy: sources}
 							epilogue: list.Concat([[if X.state.pgrollDir == _|_ for n, m in X.state.pgroll {
 								let jsonText = json.Marshal(m)
 								if len(jsonText) <= 8192 {
@@ -1234,32 +1201,6 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 								"COPY <<'RECONCILE' \(#PgRollDir)/\(n).sql\n\(sql)\nRECONCILE"
 							}],
 							])
-						}
-						compose: {}
-					}
-				}
-				if len(X.state.effects) > 0 {
-					"airlock-upgrade": X._image & {
-						"process-compose": {
-							activate: "mise x --"
-							env: PGPORT: {peer: "database", port: "pg", part: "port"}
-						}
-						entrypoint: {
-							shell: "nu"
-							do:    "open .bayt/bayt.airlock-upgrade.json | get dockerfile.epilogue.0 | lines | skip 1 | drop 1 | str join (char nl) | ^psql -X --set=ON_ERROR_STOP=1 --single-transaction"
-							env: {
-								PGHOST:     {peer: "database", port: "pg", part: "host"}
-								PGUSER:     "${POSTGRES_USER:-postgres}"
-								PGPASSWORD: "${POSTGRES_PASSWORD:-postgres}"
-								PGDATABASE: "${POSTGRES_DB:-\(X.meta.app)}"
-							}
-							after: database: "healthy"
-						}
-						dockerfile: {
-							from:       (_from & {in: X.meta.images.database}).out
-							entrypoint: ["psql"]
-							cmd:        ["-X", "--set=ON_ERROR_STOP=1", "--single-transaction", "--file=/airlock-upgrade.sql"]
-							epilogue:   ["COPY <<'AIRLOCK' /airlock-upgrade.sql\n\((#AirlockUpgradeSql & {interpreters: X.state.effectInterpreters}).sql)\nAIRLOCK"]
 						}
 						compose: {}
 					}
@@ -1282,8 +1223,7 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 							}
 							after: {
 								database: "healthy"
-								if [if len(X.state.pgroll) > 0 {true}, if len(X.state.pgroll) == 0 {len(X.state.reconcile) > 0}][0] {migrate: "completed"}
-								if len(X.state.effects) > 0 {"airlock-upgrade": "completed"}
+								if [if len(X.state.pgroll) > 0 {true}, if len(X.state.pgroll) == 0 {len(X.state.reconcile) > 0 || X.state.engines != _|_}][0] {migrate: "completed"}
 							}
 						}
 						dockerfile: {
@@ -1388,7 +1328,12 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 								ELECTRIC_URL:    {peer: "electric", port: "http", prefix: "http://"}
 								ELECTRIC_SECRET: "${ELECTRIC_SECRET:-\(_devElectricSecret)}"
 							}
-							if X.capabilities.admin != _|_ {ADMIN_POLICY: json.Marshal(X.capabilities.admin)}
+							if X.capabilities.admin != _|_ {
+								ADMIN_POLICY: json.Marshal(X.capabilities.admin)
+								if X.capabilities.admin.flags != _|_ if X.capabilities.admin.flags {
+									AUTH_EVENTS_URL: {peer: "lake", port: "http", prefix: "http://"}
+								}
+							}
 							if X.capabilities.recovery != _|_ {
 								AUTH_RECOVERY_DELAY_S:  "\(X.capabilities.recovery.delaySeconds)"
 								AUTH_RECOVERY_CODES:    "\(X.capabilities.recovery.codes)"
@@ -1402,6 +1347,9 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 							// The door's port is the host's pick; auth reads this
 							// default as whichever port the request came through.
 							WEBAUTHN_ORIGIN:        "${WEBAUTHN_ORIGIN:-https://localhost:*}"
+							// Further sites the door serves by Host, each under
+							// WEBAUTHN_RP_ID; empty, WEBAUTHN_ORIGIN is the only one.
+							WEBAUTHN_ORIGINS:       "${WEBAUTHN_ORIGINS:-}"
 							ANDROID_APK_KEY_HASHES: "${ANDROID_APK_KEY_HASHES:-}"
 							NATIVE_SCHEMES:         "${NATIVE_SCHEMES:-}"
 							// The local stack is the dev deployment.
@@ -1633,6 +1581,7 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 					}
 				}
 			}
+			for n in X.surface.hostOnlyServices {(n): compose: manual: true}
 			if X.capabilities.capture {
 				redis: X._image & {
 					"process-compose": activate: "mise x --"
@@ -1829,18 +1778,24 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 				transform: X._image & {
 					"process-compose": {
 						activate: "mise x --"
+						if !X.surface.containerCapture && len(X.state.computations) > 0 {
+							after: redis: "healthy"
+							env: REDIS_URL: {peer: "redis", port: "redis", prefix: "redis://"}
+						}
 						if len(X.state.computations) > 0 {
 							env: {
 								COMPUTE_URL:   {peer: "compute", port: "tcp", prefix: "http://"}
 								COMPUTE_GROUP: "\(X.meta.app)-compute"
-								CDC_GROUPS:    json.Marshal(list.SortStrings(list.Concat([X._cdcPipelineGroups, ["\(X.meta.app)-compute"]])))
+								CDC_GROUPS:    json.Marshal(X._hostCdcGroups)
 							}
 						}
 					}
 					entrypoint: {
 						shell: "nu"
 						do: strings.Join(list.Concat([
-							["let mecha = (if ('services/transform/cdc-trace.yaml' | path exists) { $env.PWD } else { (^mise where github:bonisoft3/mecha | str trim) }); let tdir = (if (($env.MECHA_TRANSFORM_DIR? | default '') != '') { $env.MECHA_TRANSFORM_DIR } else { ($mecha | path join 'services/transform') }); let cdir = (if (($env.COMPUTE_APP_DIR? | default '') != '') { $env.COMPUTE_APP_DIR } else { ($mecha | path join 'services/compute') }); exec redpanda-connect streams --set ('http.enabled=' + ((($env.CDC_REPLAY_PORT? | default '') != '') | into string)) --set ('http.address=127.0.0.1:' + ($env.CDC_REPLAY_PORT? | default '0')) --no-api -r ($tdir | path join 'cdc-trace.yaml') ($tdir | path join 'durable-retry.yaml')"],
+							[if X.capabilities.capture {"let mecha = (if ('services/transform/cdc-trace.yaml' | path exists) { $env.PWD } else { (^mise where github:bonisoft3/mecha | str trim) }); let tdir = (if (($env.MECHA_TRANSFORM_DIR? | default '') != '') { $env.MECHA_TRANSFORM_DIR } else { ($mecha | path join 'services/transform') }); let cdir = (if (($env.COMPUTE_APP_DIR? | default '') != '') { $env.COMPUTE_APP_DIR } else { ($mecha | path join 'services/compute') });"}],
+							["exec redpanda-connect streams --set ('http.enabled=' + ((($env.CDC_REPLAY_PORT? | default '') != '') | into string)) --set ('http.address=127.0.0.1:' + ($env.CDC_REPLAY_PORT? | default '0')) --no-api"],
+							[if X.capabilities.capture {"-r ($tdir | path join 'cdc-trace.yaml') ($tdir | path join 'durable-retry.yaml')"}],
 							[for p in X.state.pipelines {"'\(p.file)'"}],
 							[if len(X.state.computations) > 0 {"($cdir | path join 'events.yaml')"}],
 						]), " ")
@@ -1848,7 +1803,7 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 							// Straight to PostgREST: the proxy's client-facing Prefer
 							// injection would clobber the pipelines' merge-duplicates upserts.
 							CRUD_URL:   {peer: "crud", port: "http", prefix: "http://"}
-							REDIS_URL:  {peer: "redis", port: "redis", prefix: "redis://"}
+							if X.surface.containerCapture {REDIS_URL: {peer: "redis", port: "redis", prefix: "redis://"}}
 							CDC_GROUPS: json.Marshal(X._cdcGroups)
 							if len(X.state.computations) > 0 && X.state.duckstreamEngine == "duckdb-snapshot" {COMPUTE_GROUP: "\(X.meta.app)-compute"}
 							if X.capabilities.auth {
@@ -1856,7 +1811,7 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 							}
 						}
 						after: {
-							redis: "healthy"
+							if X.surface.containerCapture {redis: "healthy"}
 							crud:  "healthy"
 							if len(X.state.computations) > 0 {compute: "healthy"}
 						}
@@ -1870,7 +1825,7 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 							["COPY <<'DURABLERETRY' /durable-retry.yaml\n\(_durableRetry)\nDURABLERETRY"],
 							[if len(X.state.computations) > 0 {"COPY <<'COMPUTE' /compute-events.yaml\n\(_computeEvents)\nCOMPUTE"}],
 						])
-						cmd: list.Concat([["streams", "--no-api", "-r", "/cdc-trace.yaml", "/durable-retry.yaml"], [for p in X.state.pipelines {"/pipelines/\(p.name).yaml"}], [if len(X.state.computations) > 0 && X.state.duckstreamEngine == "duckdb-snapshot" {"/compute-events.yaml"}]])
+						cmd: list.Concat([["streams", "--no-api"], if X.surface.containerCapture {["-r", "/cdc-trace.yaml", "/durable-retry.yaml"]}, [for p in X.state.pipelines {"/pipelines/\(p.name).yaml"}], [if len(X.state.computations) > 0 && X.state.duckstreamEngine == "duckdb-snapshot" {"/compute-events.yaml"}]])
 					}
 					compose: {
 						restart: "on-failure"
@@ -1915,6 +1870,7 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 				// queued and do not block capture of subsequent invalidations.
 				compute: bayt.healthcheck.tcp & X._image & {
 					"process-compose": activate: "mise x --"
+					if !X.surface.containerCapture {"process-compose": after: conduit: "healthy"}
 					taskfile: {}
 					cmd: "duckdb": {
 						shell:      "nu"
@@ -1961,7 +1917,7 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 						after: {
 							X._schemaReady
 							crud:    "healthy"
-							conduit: "healthy"
+							if X.surface.containerCapture {conduit: "healthy"}
 						}
 					}
 					srcs: globs: list.Concat([[for c in X.state.computations {c.file}], [for w in _wasm {w.file}], [for f in _risingwave {f.file}], [for f in _steps {f.file}]])
@@ -2221,8 +2177,8 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 							// reader and the pipeline worker; and the airlock, for the
 							// job an interpreter enqueued.
 							WAKE_URLS: list.Concat([
-								[if X.capabilities.capture {{peer: "mesh-events", port: "http", prefix: "http://", suffix: "/v1.0/healthz/outbound"}}],
-								[if X.capabilities.capture && len(X.state.effects) > 0 {","}],
+								[if X.surface.containerCapture {{peer: "mesh-events", port: "http", prefix: "http://", suffix: "/v1.0/healthz/outbound"}}],
+								[if X.surface.containerCapture && len(X.state.effects) > 0 {","}],
 								[if len(X.state.effects) > 0 {{peer: "airlock", port: "tcp", prefix: "http://", suffix: "/healthz"}}],
 							])
 							SERVICE_JWT: "${SERVICE_JWT:-\(_devServiceJwt)}"
@@ -2522,6 +2478,7 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 					from: name: bayt.lock.images.busybox
 					cmd: ["tail", "-f", "/dev/null"]
 				}
+				if X.capabilities.capture && !X.surface.containerCapture {"process-compose": after: {transform: "started", conduit: "healthy"}}
 				"process-compose": {
 					activate: "mise x --"
 					readiness_probe: {
@@ -2541,12 +2498,12 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 							crud:     "healthy"
 							electric: "healthy"
 						}
-						if X.capabilities.capture {
+						if X.surface.containerCapture {
 							redis:         "healthy"
 							"mesh-events": "healthy"
 							conduit:       "healthy"
 						}
-						if len(X.state.pipelines)+len(X.state.computations) > 0 {
+						if len(X.state.pipelines) > 0 || X.surface.containerCapture {
 							transform: "started"
 						}
 						if len(X.state.computations) > 0 {

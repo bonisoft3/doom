@@ -33,7 +33,7 @@ import "list"
 	out: [
 		for entry in _ordered
 		let i = _in[entry.key] {
-			for k, v in i if k != "priority" {
+			for k, v in i {
 				if (k) != "cmds" {(k): v}
 				if (k) == "cmds" {
 					cmds: [for cmd in v {
@@ -77,6 +77,7 @@ import "list"
 	// failed rules. For verbs whose rules are independent tools; the cmds
 	// within one rule still stop at their first failure.
 	keep_going: bool | *false
+	jobs:       *1 | (int & >=1)
 
 	// Simple form: a single command replaces the builtin
 	do?:  string
@@ -110,11 +111,12 @@ import "list"
 
 say: {
 	self: {
-		version: *"v0.50.0" | string & =~"^v[0-9]+\\.[0-9]+\\.[0-9]+.*$"
+		version: *"v0.51.1" | string & =~"^v[0-9]+\\.[0-9]+\\.[0-9]+.*$"
 		flags?:  string
 		verbs?:  [...string]
 	}
 	generate: {
+		jobs:      *1 | (int & >=1)
 		platform?: *"repo" | string
 		flags?:    string
 		args?:     string
@@ -137,6 +139,7 @@ say: {
 		rules:    (#MapToList & {"in": rulemap & #rulemap}).out
 	}
 	lint: {
+		jobs:      *1 | (int & >=1)
 		platform?: *"repo" | string
 		flags?:    string
 		args?:     string

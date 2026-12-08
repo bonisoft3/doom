@@ -597,6 +597,7 @@ Deno.test('a bundled page resolves its imports and authorizes only its exact inl
     }).output()
     assert.deepEqual(bundled.success, true, 'bundle.ts failed')
     const html = await Deno.readTextFile(path.join(app, 'dist/browser/index.html'))
+    assert.ok(!html.includes('pronto-client-flags'), 'a standalone page has no live flag provider')
     const encoded = /<script type="application\/octet-stream" id="pronto-payload">([^<]*)<\/script>/.exec(html)![1]
     const payload = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0))))
     assert.deepEqual(JSON.parse(payload.files['shell/shell.json']).routes.map((route: { ssr: string }) => route.ssr), ['spa', 'spa'])
@@ -865,4 +866,28 @@ Deno.test('a dropped service leaves no volumes_from behind', () => {
   })
   assert.equal(result.services['snapcards-lake'], undefined)
   assert.deepEqual(result.services['snapcards-check-acceptance'].volumes_from, ['snapcards-database'])
+})
+
+Deno.test('clusterPayload swaps seeded flag SQL at a placed flags step', async () => {
+  const { clusterPayload } = await import('./cluster-payload.ts')
+  const app = await Deno.makeTempDir({ prefix: 'placed-flags-payload-' })
+  try {
+    await Deno.mkdir(path.join(app, '.pronto/database/migrations'), { recursive: true })
+    await Deno.writeTextFile(path.join(app, '001_roles.sql'), 'CREATE ROLE anon;\n')
+    await Deno.writeTextFile(path.join(app, '.pronto/database/migrations/020_flags.sql'), '-- tier: container\nALTER TABLE public.pronto_client_flags REPLICA IDENTITY FULL;\n-- tier: any\nSELECT 1;\n')
+    await Deno.writeTextFile(path.join(app, '.pronto/cluster.json'), JSON.stringify({
+      server: true,
+      drains: [],
+      steps: { graphile: '060_graphile_worker.sql', airlock: '061_airlock.sql', jobKey: '062_airlock_job_key.sql', flags: '020_flags.sql', note: 'n' },
+    }))
+    const payload = await clusterPayload(
+      app,
+      path.join(repo, 'libraries/mecha'),
+      { migrations: ['001_roles.sql', '.pronto/database/migrations/020_flags.sql'], tables: [] },
+      { clock: 'disabled', flagSql: '-- seeded flags\n' },
+    )
+    assert.equal(payload.sql[2], '-- seeded flags\n')
+  } finally {
+    await Deno.remove(app, { recursive: true })
+  }
 })

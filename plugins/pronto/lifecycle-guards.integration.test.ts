@@ -1,7 +1,7 @@
 import { assertEquals, assertStringIncludes } from "jsr:@std/assert@1.0.11";
 import { cue, paymentProgram } from "./effects-fixtures.ts";
 
-const DATABASE = "bonitao/mecha-database:0.47.0@sha256:b3f42791f415a83142f226212c2e60da826601a392b59b79a826e7437f1b20df";
+const DATABASE = "bonitao/mecha-database:0.51.0@sha256:d07c2397d48d828f73f19688ed73f7b52e08c240959e18b8733686e6f2315cd2";
 async function run(args: string[], input?: string) {
   const child = new Deno.Command("docker", { args, stdin: input === undefined ? "null" : "piped", stdout: "piped", stderr: "piped" }).spawn();
   if (input !== undefined) {
@@ -35,7 +35,7 @@ app: state: mecha: rows: PaymentRules: {
   }
 }
 `;
-  const emitted = await cue(["export", "-", "-e", '{predicates: out["services/database/migrations/009_validations.sql"].text, machines: out["services/database/migrations/010_machines.sql"].text}', "--out", "json"], program);
+  const emitted = await cue(["export", "-", "-e", '{predicates: out[".pronto/database/migrations/009_validations.sql"].text, machines: out[".pronto/database/migrations/010_machines.sql"].text}', "--out", "json"], program);
   if (!emitted.success) throw new Error(emitted.stderr);
   const { predicates, machines } = JSON.parse(emitted.stdout);
   const container = `pronto-guards-${crypto.randomUUID().slice(0, 8)}`;
@@ -128,7 +128,7 @@ app: state: mecha: rows: PaymentRules: {
   on: insert: guard: "payer"
 }
 `;
-  const emitted = await cue(["export", "-", "-e", '{predicates: out["services/database/migrations/009_validations.sql"].text, machines: out["services/database/migrations/010_machines.sql"].text}', "--out", "json"], program);
+  const emitted = await cue(["export", "-", "-e", '{predicates: out[".pronto/database/migrations/009_validations.sql"].text, machines: out[".pronto/database/migrations/010_machines.sql"].text}', "--out", "json"], program);
   if (!emitted.success) throw new Error(emitted.stderr);
   const { predicates, machines } = JSON.parse(emitted.stdout);
   const container = `pronto-origin-${crypto.randomUUID().slice(0, 8)}`;

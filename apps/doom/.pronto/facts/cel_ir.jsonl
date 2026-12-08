@@ -1,0 +1,12 @@
+{"cel":"this >= 0"}
+{"cel":"this >= 0 && this <= 200"}
+{"cel":"this >= 0 && this <= 999"}
+{"cel":"this >= 1 && this <= 100"}
+{"cel":"this in ['e1m1', 'e1m2', 'e1m3', 'e1m4', 'e1m5', 'e1m6', 'e1m7', 'e1m8', 'e1m9']"}
+{"cel":"this in ['fist', 'chainsaw', 'pistol', 'shotgun', 'chaingun', 'rocket', 'rocketlauncher', 'plasmarifle', 'bfg']"}
+{"cel":"this in ['healthy', 'scratched', 'bloody', 'critical', 'dead']"}
+{"cel":"this in ['true', 'false']"}
+{"cel":"this in ['warmup', 'active', 'over']"}
+{"cel":"this.size() <= 16"}
+{"cel":"this.size() <= 32"}
+{"cel":"this.size() <= 64"}

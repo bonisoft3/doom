@@ -1,0 +1,22 @@
+{
+  "path": "/lobby",
+  "screen": "lobby",
+  "nav": {
+    "label": "Lobby",
+    "strip": false
+  },
+  "files": {
+    "adapters": [],
+    "handlers": [
+      "shell/handlers/enter_arena.js"
+    ],
+    "shared": [],
+    "renderers": [],
+    "html": "shell/screens/lobby.html",
+    "css": "shell/screens/lobby.css"
+  },
+  "ssr": "spa",
+  "states": [
+    "ready"
+  ]
+}

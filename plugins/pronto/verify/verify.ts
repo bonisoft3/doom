@@ -14,6 +14,7 @@ import { verifyBrowser } from "./browser-sweep.ts";
 import { dispatcherSecrets, type References, requireSecrets, type SectionedDeployment, wranglerSecretNames } from "./secrets.ts";
 
 type ExpandString = (s: string, env: Record<string, string | undefined>, at?: string) => string;
+import { loadShell } from "../load-shell.ts";
 
 function parseArgs(args: string[]) {
   const flags: Record<string, string> = {};
@@ -61,47 +62,40 @@ async function loadHints(appDir: string, platform: string): Promise<EdgeHints> {
     }
   }
 
-  // Container releases (k8s, gcp, docker), static pages, and remote edge releases derive route and screen metadata from shell.json
-  const shellPath = path.join(appDir, "shell/shell.json");
-  try {
-    const text = await Deno.readTextFile(shellPath);
-    const shell = JSON.parse(text);
-    const routes: EdgeRoute[] = (shell.routes ?? []).map((r: any) => {
-      let screen = r.screen;
-      if (!screen && r.files?.html) {
-        screen = path.basename(r.files.html, ".html");
-      }
-      return {
-        path: r.path,
-        screen,
-        screens: screen ? [screen] : (r.screens ?? []),
-        paths: r.paths,
-        links: [],
-        files: r.files,
-        access: r.access,
-      };
-    });
-    const catalogues: Record<string, string> = {};
-    if (platform !== "pages" && shell.i18n?.locales) {
-      for (const loc of Object.keys(shell.i18n.locales)) {
-        catalogues[loc] = `/messages/${loc}.json`;
-      }
+  // Container releases (k8s, gcp, docker), static pages, and remote edge releases derive route and screen metadata from shell config
+  const shell = await loadShell(appDir, { inlineSeed: false }) as {
+    routes?: any[];
+    i18n?: { default: string; locales: Record<string, { path: string }> };
+    prefix?: string;
+  };
+  const routes: EdgeRoute[] = (shell.routes ?? []).map((r: any) => {
+    let screen = r.screen;
+    if (!screen && r.files?.html) {
+      screen = path.basename(r.files.html, ".html");
     }
     return {
-      routes,
-      catalogues,
-      prefix: shell.prefix,
-      readerImages,
-      i18n: shell.i18n,
+      path: r.path,
+      screen,
+      screens: screen ? [screen] : (r.screens ?? []),
+      paths: r.paths,
+      links: [],
+      files: r.files,
+      access: r.access,
     };
-  } catch (e) {
-    if (e instanceof Deno.errors.NotFound) {
-      throw new Error(
-        `Missing shell metadata: ${shellPath}. Expected Pronto app shell definition.`
-      );
+  });
+  const catalogues: Record<string, string> = {};
+  if (platform !== "pages" && shell.i18n?.locales) {
+    for (const loc of Object.keys(shell.i18n.locales)) {
+      catalogues[loc] = `/messages/${loc}.json`;
     }
-    throw e;
   }
+  return {
+    routes,
+    catalogues,
+    prefix: shell.prefix,
+    readerImages,
+    i18n: shell.i18n,
+  };
 }
 
 async function resolveTargetUrl(
@@ -206,7 +200,7 @@ export function airlockTarget(name: string, configPath: string, built: string | 
 
 /** The app's effects.json, or null where it declares no effects. */
 async function appManifest(appDir: string): Promise<string | null> {
-  return await Deno.readTextFile(path.join(appDir, "services/airlock/effects.json")).catch((e) => {
+  return await Deno.readTextFile(path.join(appDir, ".pronto/airlock/effects.json")).catch((e) => {
     if (e instanceof Deno.errors.NotFound) return null;
     throw e;
   });
@@ -244,11 +238,12 @@ export async function verifiedDeployment(appDir: string, name: string): Promise<
  * Secret Manager. */
 async function verifyEdgeSecrets(appDir: string, mecha: string, name: string | undefined, manifest: string | null, deploymentName: string | undefined) {
   if (manifest === null) return;
-  const { routedSettings } = await import(pathToFileURL(path.join(mecha, "services/airlock/ai-models.ts")).href);
+  const { providerKeyGroups, routedSettings } = await import(pathToFileURL(path.join(mecha, "services/airlock/ai-models.ts")).href);
   const { references } = await import(pathToFileURL(path.join(mecha, "services/airlock/expand.ts")).href) as { references: References };
   const deployment = await edgeDeployment(appDir, mecha, deploymentName);
   const declared = dispatcherSecrets(manifest, routedSettings(deployment.section.ai, "cloudflare"), deployment, references).required;
-  if (declared.length === 0) return;
+  const providers = providerKeyGroups(deployment.section.ai, "cloudflare");
+  if (declared.length === 0 && providers.length === 0) return;
   if (name === undefined) throw new Error("--name names the deployment's Worker, whose airlock holds the effects' secrets");
   const workerd = path.join(mecha, "packages/pglite-workerd");
   const mise = Deno.env.get("SAYT_MISE_BIN") ?? "mise";
@@ -271,8 +266,8 @@ async function verifyEdgeSecrets(appDir: string, mecha: string, name: string | u
     stderr: "inherit",
   }).output();
   if (!listed.success) throw new Error(`wrangler secret list exited ${listed.code}`);
-  requireSecrets(declared, wranglerSecretNames(new TextDecoder().decode(listed.stdout)));
-  console.log(`  - ${declared.length} declared dispatcher secrets are held`);
+  requireSecrets(declared, wranglerSecretNames(new TextDecoder().decode(listed.stdout)), providers);
+  console.log(`  - deployment dispatcher credentials are held`);
 }
 
 export async function main(argv = Deno.args) {
@@ -397,6 +392,17 @@ export async function main(argv = Deno.args) {
           `Custom verification module at ${verifyScriptPath} must export a 'journeys' or 'airlocks' array`
         );
       }
+    }
+
+    if (customJourneys?.some(journey => journey.spec?.battery)) {
+      const { batteryJourney } = await import(pathToFileURL(path.join(mechaRoot(flags), "packages/machine-test/journey.ts")).href);
+      const directory = path.join(appDir, ".pronto/development/batteries");
+      customJourneys = customJourneys.map(journey => journey.spec?.battery
+        ? batteryJourney(journey, async (report: unknown) => {
+          await Deno.mkdir(directory, { recursive: true });
+          await Deno.writeTextFile(path.join(directory, `${encodeURIComponent(journey.spec.battery.id)}.json`), JSON.stringify(report, null, 2) + "\n");
+        })
+        : journey);
     }
 
     const headlessFlag = flags.headless ?? Deno.env.get("SAY_VERIFY_ARGS_HEADLESS");

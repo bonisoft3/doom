@@ -24,13 +24,18 @@ entity rewrites no applied script and arrives in a forward migration alone.
 One named `000_extensions.sql` keeps the extensions it applied, so a generated
 column a baseline entity gains over `immutable_unaccent` carries
 `CREATE EXTENSION IF NOT EXISTS unaccent` and the wrapper (mecha's `#UnaccentSql`) in
-that forward migration instead. Entries named as the row machines'
-or the reducers' step (`010_machines.sql` and `016_mecha_actors.sql`, or where
-`state.steps` places them), or as a declared Cortex source migration, replace
-those generated scripts. Each name may be declared once; its source is copied
+that forward migration instead. Entries named as the row machines', the
+reducers', the validations' or the database functions' step
+(`010_machines.sql`, `016_mecha_actors.sql`, `009_validations.sql` and
+`009_functions.sql`, or where `state.steps` places them), or as a declared
+Cortex source migration, replace those generated scripts; one named as the
+validations', functions' or flags' step at other digits than the program places it,
+or replacing the generated flags step when `flagDefinitions` is declared, is
+refused. Each name may be declared once; its source is copied
 without regenerating it. Omitted entries keep the current generated or mecha-provided
-scripts, and a k8s or gcp release runs the re-runnable ones again when the
-initialization set changes on a database it already built: tables, policies, txid, publication, the row machines, the
+scripts, and a k8s, gcp or external-database appliance release runs the re-runnable ones again when the
+initialization set changes on a database it already built: extensions, tables, policies,
+txid, publication, database functions, validations, the row machines, the
 reducers' step and `802_signals.sql`. Carry changes to an applied baseline in a forward `state.migrations`
 pgroll migration; the ledger still refuses a changed digest. A machine added
 after `010_machines.sql` was pinned takes its guard from the same generator,
@@ -191,12 +196,24 @@ takes them in, which is pgroll's own, so an operation pgroll lacks fails
 `cue vet`. A migration's key is its name: lowercase letters, digits and `_`,
 opening with a letter or digit, never the baseline's `00_initdb`, and never
 stated again as a `name` field inside it, which the pinned pgroll refuses.
-They are not emitted as files: `#DefaultCluster` hands them to the cluster,
-whose migrate step applies each one the database's ledger lacks, before the
-readers start ([mecha's schema](../../../libraries/mecha/docs/schema.md#carrying-a-live-database-forward)).
+They are emitted as JSON under `.pronto/database/pgroll`, and `#DefaultCluster`
+hands them to the cluster, whose migrate step applies each one the database's
+ledger lacks, before the readers start ([mecha's schema](../../../libraries/mecha/docs/schema.md#carrying-a-live-database-forward)).
 pgroll keeps a ledger, so a migration runs once and running it again is a
 no-op; that is what lets these be written plainly, with no `IF NOT EXISTS` and
 no `DO` block to hide from squawk.
+
+A Mecha machine's engine is not a migration. It is the program's code, compiled
+from the rules, and the emitter writes every machine's current engine to
+`.pronto/database/pgroll/engines.sql`, which the migrate step applies after
+the set and its reconciliations on every run (`CREATE OR REPLACE`, refused over
+a schema no migration built or one built under another protocol). So the engine
+a database runs is the one the release it serves compiles to, with nothing
+carried by hand. Two things stay a migration's: what a changed protocol does to
+its instances, and any step a migration itself takes through a machine, which
+runs against the engine installed before it. The edge object installs the
+release's engine over its host import when it boots, held to the same protocol
+comment before anything is created.
 
 The two paths must not claim the same column:
 
@@ -221,7 +238,7 @@ Folding a change into initdb remains a deployment discipline
 
 ### A new entity on a live database
 
-The baseline scripts, `005_create_tables` through `010_machines`, are each
+The baseline scripts, `005_create_tables` through the machines step, are each
 emitted over every entity, so declaring one rewrites them, and a database that
 applied them refuses a changed script: the edge's ledger checks every applied
 script's digest before it applies anything. The first path above cannot help,
@@ -260,7 +277,7 @@ the migration that carries it and acknowledges the new digest. The emitter
 cannot tell that a release ran a migration it still generates: keeping the
 bytes is the release's step.
 
-A later entity cannot declare validations, which `009_validations` holds for
+A later entity cannot declare validations, which the validations step holds for
 every entity, and a change to an entity the baseline already holds still
 rewrites its script, so it is a pgroll migration as above. What a later entity
 cannot drive is below.

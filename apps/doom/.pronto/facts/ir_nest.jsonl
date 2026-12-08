@@ -1,0 +1,6 @@
+{"id":"arena-warmup","kind":"state","inside":"arena","inside_kind":"screen"}
+{"id":"arena-active","kind":"state","inside":"arena","inside_kind":"screen"}
+{"id":"arena-over","kind":"state","inside":"arena","inside_kind":"screen"}
+{"id":"arena-paths","kind":"paths","inside":"arena","inside_kind":"screen"}
+{"id":"lobby-ready","kind":"state","inside":"lobby","inside_kind":"screen"}
+{"id":"lobby-paths","kind":"paths","inside":"lobby","inside_kind":"screen"}

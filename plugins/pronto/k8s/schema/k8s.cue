@@ -21,6 +21,14 @@ import (
 	url: "\([if release.gateway.tls.enabled {"https"}, "http"][0])://\(host)"
 }
 
+// #Verbatim is a script string kept byte for byte through Kubernetes' command
+// and args expansion, which reads $(VAR) and reduces $$ to $: every $ doubles,
+// so $$(X) comes back as the literal $(X) and PL/pgSQL's DO $$ as itself.
+#Verbatim: {
+	in:  string
+	out: strings.Replace(in, "$", "$$", -1)
+}
+
 // #BuildManifests maps a ReleaseSpec and Environment into standard Kubernetes manifests.
 #BuildManifests: {
 	release: #ReleaseSpec
@@ -217,7 +225,8 @@ import (
 			apiVersion: "batch/v1"
 			kind:       "Job"
 			metadata: {
-				name:      "\(release.name)-\(component)"
+				name: "\(release.name)-\(component)"
+				if len(name) > 63 {error("Job name \(name) exceeds 63 characters: shorten the release name")}
 				namespace: release.namespace
 				labels:    appLabels & {"app.kubernetes.io/component": component}
 			}
@@ -250,14 +259,16 @@ import (
 					name: "\(strings.ToUpper(role))_PASSWORD"
 					valueFrom: secretKeyRef: {name: "\(release.name)-\(role)-db", key: "password"}
 				}]])
-				command: ["bash", "-c", """
+				command: ["bash", "-c", (#Verbatim & {in: """
 					set -euo pipefail
 					pronto_initdb_psql() { psql "$@"; }
 					\(initdb.#Functions)
 					# Applied bytes stay history; machine suffixes follow program placement.
+					# Each statement commits alone, so validations follow the machines: a
+					# legacy validation trigger drops only once the guard replacing it stands.
 					replayed=()
-					for f in /docker-entrypoint-initdb.d/005_create_tables.sql /docker-entrypoint-initdb.d/006_policies.sql /docker-entrypoint-initdb.d/007_txid.sql /docker-entrypoint-initdb.d/008_publication.sql /docker-entrypoint-initdb.d/[0-7][0-9][0-9]_machines.sql /docker-entrypoint-initdb.d/[0-7][0-9][0-9]_mecha_actors.sql /docker-entrypoint-initdb.d/802_signals.sql; do
-					  case " \(strings.Join(release.database.applied, " ")) " in *" ${f##*/} "*) continue ;; esac
+					for f in /docker-entrypoint-initdb.d/000_extensions.sql /docker-entrypoint-initdb.d/005_create_tables.sql /docker-entrypoint-initdb.d/006_policies.sql /docker-entrypoint-initdb.d/007_txid.sql /docker-entrypoint-initdb.d/008_publication.sql /docker-entrypoint-initdb.d/[0-7][0-9][0-9]_functions.sql /docker-entrypoint-initdb.d/[0-7][0-9][0-9]_machines.sql /docker-entrypoint-initdb.d/[0-7][0-9][0-9]_validations.sql /docker-entrypoint-initdb.d/[0-7][0-9][0-9]_mecha_actors.sql /docker-entrypoint-initdb.d/802_signals.sql; do
+					  case ' \(strings.Join([for a in release.database.applied if a =~ "^[0-9]{3}_[a-z_]+\\.sql$" {a}], " ")) ' in *" ${f##*/} "*) continue ;; esac
 					  if [ -f "$f" ]; then replayed+=("$f"); fi
 					done
 					marker=$(psql -XtAc "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = current_database()")
@@ -275,19 +286,6 @@ import (
 					      fi
 					    done
 					  done
-					  # A timer interpreter the database runs changes only with its
-					  # deadlines' migration (emit.cue's timer check), which replaying the
-					  # step would pass by stamping the new one over deadlines it misreads.
-					  for f in "${replayed[@]}"; do
-					    while IFS= read -r line; do
-					      fn=${line#*\\"}; fn=${fn%%\\"*}; sig=${line#*\\'}; sig=${sig%\\'*}
-					      installed=$(psql -XtAc "SELECT obj_description(to_regprocedure('\\"$fn\\"()'), 'pg_proc')")
-					      if [ -n "$installed" ] && [ "$installed" != "$sig" ]; then
-					        echo "initdb: ${f##*/} changes $fn, a timer interpreter the database runs: migrate it and its state-entry deadlines, holding the step as applied" >&2
-					        exit 1
-					      fi
-					    done < <(grep '^COMMENT ON FUNCTION "[^"]*_timer_arm"() IS ' "$f")
-					  done
 					  pronto_generated_set apply "${replayed[@]}"
 					  exit 0
 					fi
@@ -296,14 +294,8 @@ import (
 					docker_process_init_files /docker-entrypoint-initdb.d/*
 					pronto_generated_set record "${replayed[@]}"
 					psql -XqAc "COMMENT ON DATABASE \\"$POSTGRES_DB\\" IS 'pronto initdb'"
-					"""]
+					"""}).out]
 			}).out
-		},
-		// The ledger's upgrade, which compose runs between the database and
-		// migrate: a retained ledger brought up to its current column and job
-		// key, by the app's own image of it.
-		if release.type == "pronto" && release.airlock != _|_ {
-			(schemaJob & {component: "airlock-upgrade", svc: "airlock-upgrade", env: schemaEnv}).out
 		},
 		if release.type == "pronto" && release.migrate != _|_ {
 			(schemaJob & {

@@ -10,7 +10,7 @@ Every `data-*` the terminal answers, and the one rule that keeps the list from
 being the whole story. How to use them is [GUIDE.md](GUIDE.md).
 
 **A screen is interpreted, not compiled**, so the file a reviewer signs is the
-file that runs ([rejected](#rejected)). `shell/shell.yaml` carries no screen
+file that runs ([rejected](#rejected)). `.pronto/shell/` carries no screen
 semantics: every one lives in the markup where a reviewer reads it. Being
 reviewed source, screen markup is not filtered by the renderer's allowlist, so
 the platform's own primitives — `popover` (`popover="auto"` / `popovertarget`),
@@ -260,6 +260,15 @@ A file input carrying `data-upload` sends its blob to the store's object
 bucket first, and the row carries only the resulting key. Validation is the
 platform's: the native constraint attributes the compiler derived from the same
 CEL that became the SQL check, with the message as markup beside the field.
+
+A file input carrying `data-image-file` contributes a JPEG data URL to its
+named field. The form provides an image with `data-file-preview`, a button
+with `data-file-remove`, and a localized `data-file-error` element. The
+picker's `data-pending` supplies the validity message during conversion.
+A caption input can use `data-file-caption` for the value to send with an
+uncaptioned image. JPEG, PNG and WebP inputs up to 16 MiB are decoded and
+re-encoded at a maximum edge of 2048 pixels and an encoded limit of 1 MiB.
+
 
 ## Links
 

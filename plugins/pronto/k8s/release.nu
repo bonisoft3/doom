@@ -279,8 +279,9 @@ export def run-job [manifest: string, name: string, namespace: string, --timeout
 # lake role's secret, which the Job reads from it; LAKE_READER_PASSWORD has no
 # secret until a release runs a reader, and without it the reconcile leaves
 # lake_reader no password.
-export def migrate-env [compose: record]: nothing -> record {
-	$compose.services.migrate.environment? | default {} | reject -o DATABASE_URL LAKE_PASSWORD LAKE_READER_PASSWORD
+export def migrate-env [compose: record, deployment?: string]: nothing -> record {
+	let values = ($compose.services.migrate.environment? | default {} | reject -o DATABASE_URL LAKE_PASSWORD LAKE_READER_PASSWORD)
+	if "PRONTO_DEPLOYMENT" in $values and $deployment != null { $values | upsert PRONTO_DEPLOYMENT $deployment } else { $values }
 }
 
 # The deployments a release waits on. Each `meshed` one must run beside its
@@ -300,9 +301,9 @@ const runtime_supported = ["compute" "risingwave" "redis" "conduit" "mesh-events
 # The AI gateway (tsbifrost) is not among them: only the airlock's daprd calls
 # it, so an effect reaching it on k8s is refused (`airlock-services`) and an
 # app whose effects reach it elsewhere alone runs without it.
-export def runtime-services [compose: record]: nothing -> record {
-	let supported = $runtime_supported
-	let names = ($compose.services | columns | where {|s| $s in $supported })
+export def runtime-services [compose: record, facts: record = {}]: nothing -> record {
+	let supported = ($runtime_supported | where {|s| $s not-in ($facts.hostOnlyServices? | default []) })
+	let names = ($compose.services | columns | where {|s| $s in $supported and ($compose.services | get $s | get -o scale | default 1) != 0 })
 	$names | reduce -f {} {|name, acc|
 		let vars = ($compose.services | get $name | get -o environment | default {})
 		if $name == "compute" and ($vars.DUCKSTREAM_ENGINE? | default "") != "risingwave" {
@@ -403,7 +404,7 @@ export def airlock-services [compose: record, facts: record, deployment: record]
 	if $section.target == "gcp" and not $simulators and ($gateway | is-not-empty) {
 		error make {msg: $"effect ($gateway | str join ', ') reaches the AI gateway in deployment ($deployment.name), and a GKE release runs it only among a dev-tier deployment's stand-ins: give the deployment another sink for it"}
 	}
-	let own = ($runtime_supported | append [database crud electric auth caddy render migrate initdb airlock airlock-mesh airlock-upgrade vector lake] | append (if $simulators { [] } else { [tsbifrost] }))
+	let own = ($runtime_supported | append [database crud electric auth caddy render migrate initdb airlock airlock-mesh vector lake] | append (if $simulators { [] } else { [tsbifrost] }))
 	let bridges = if $simulators {
 		let called = ($reached | where {|e| "url" in $e.s } | each {|e| dialed $e.s.url }
 			| each {|u| {container: $u.host, port: ($u.port | into int), build: $u.host} } | uniq)
@@ -599,7 +600,7 @@ export def render-manifests [
 	# What the program refuses to every release reaching real sinks; a
 	# dev-tier deployment reaches the stand-ins, which accept it.
 	if $deployment == null or $deployment.section.tier != "dev" { release-refusals $facts }
-	let runtime = (runtime-services $compose)
+	let runtime = (runtime-services $compose $facts)
 	let airlock = if $deployment == null { {} } else { airlock-services $compose $facts $deployment }
 	let inputs_path = ($app_dir | path join .pronto check-inputs.json)
 	let applied = if ($inputs_path | path exists) { open $inputs_path | get -o rawMigrations | default [] | each {|r| $r.name } } else { [] }
@@ -1275,17 +1276,18 @@ export def main [
 		error make { msg: $"Only Pronto applications are supported for k8s release: ($workload_name)" }
 	}
 
-	# migrate runs where the app has ledger migrations or permissions to reconcile, as in compose.
+	# migrate runs where the app has ledger migrations, permissions to reconcile or engines, as in compose.
 	let has_migrate = ("migrate" in $compose_services)
 	# Read with no seal key in the environment, so the airlock's shows the
 	# local stack's default, the development key the release refuses.
 	let compose = (do { hide-env -i AIRLOCK_SEAL_KEY AIRLOCK_SEAL_KEY_PREVIOUS; cd $app_source_dir; docker compose --profile "*" config --format json } | from json)
-	let runtime = (runtime-services $compose)
+	let facts = (open ($app_source_dir | path join .pronto cluster.json))
+	let runtime = (runtime-services $compose $facts)
 	let config = (read-config $app_source_dir)
 	let deployment = (release-deployment $config (if $cluster_env == "gke" { "gcp" } else { "k8s" }))
-	let airlock = (airlock-services $compose (open ($app_source_dir | path join .pronto cluster.json)) $deployment)
+	let airlock = (airlock-services $compose $facts $deployment)
 	let has_airlock = ($airlock | is-not-empty)
-	let airlock_svcs = if $has_airlock { ["airlock" "airlock-mesh" "airlock-upgrade"] | append ($airlock.bridges | values | get build | uniq) } else { [] }
+	let airlock_svcs = if $has_airlock { ["airlock" "airlock-mesh"] | append ($airlock.bridges | values | get build | uniq) } else { [] }
 	let events_svcs = if "vector" in $compose.services { ["vector" "lake"] } else { [] }
 	let build_svcs = ($runtime | columns) | append ["database" "crud" "electric" "auth" "caddy"] | append (if $has_migrate { ["migrate"] } else { [] }) | append (if $has_render { ["render"] } else { [] }) | append $airlock_svcs | append $events_svcs
 	print $"Building native Pronto services \(($build_svcs | str join ', ')\) for ($workload_name)..."
@@ -1308,7 +1310,7 @@ export def main [
 	} | reduce -f {} {|it, acc| $acc | insert $it.svc $it.ref })
 	# What compose gives the migrate service beyond the database it names.
 	let migrate = if $has_migrate {
-		{migrate: {env: (migrate-env (do { cd $app_source_dir; docker compose --profile "*" config --format json } | from json))}}
+		{migrate: {env: (migrate-env (do { cd $app_source_dir; docker compose --profile "*" config --format json } | from json) $deployment.name)}}
 	} else { {} }
 	# The deployment's providers, and each one's client compose gives the auth
 	# service: compose refuses to render a provider whose client is unset.
@@ -1389,7 +1391,7 @@ export def main [
 		sleep 3sec
 	}
 
-	for job in (["initdb"] | append (if $has_airlock { ["airlock-upgrade"] } else { [] }) | append (if $has_migrate { ["migrate"] } else { [] })) {
+	for job in (["initdb"] | append (if $has_migrate { ["migrate"] } else { [] })) {
 		let job_re = ($job | str escape-regex)
 		run-job ($jobs_yaml | where {|d| $d =~ $"\(?m\)^  name: ($workload_re)-($job_re)\\s*$" } | first) $"($workload_name)-($job)" $target_ns
 	}
@@ -1504,9 +1506,7 @@ export def main [
 	let exposed = if $has_airlock { $airlock.bridges | items {|c, b| {c: $c, e: ($b.exposed? | default false)} } | where e | get c } else { [] }
 	let unexposed = if ($exposed | is-empty) { "" } else { $",app.kubernetes.io/component notin \(($exposed | str join ',')\)" }
 	kubectl-ok delete httproute -n $target_ns -l $"app.kubernetes.io/name=($workload_name),pronto.dev/bridge=true($unexposed)" --ignore-not-found
-	if not $has_airlock {
-		kubectl-ok delete job $"($workload_name)-airlock-upgrade" -n $target_ns --ignore-not-found
-	}
+	kubectl-ok delete job -n $target_ns -l $"app.kubernetes.io/name=($workload_name),app.kubernetes.io/component=airlock-upgrade" --ignore-not-found
 	let rolled = (rollouts $runtime_names $has_render ("vector" in $compose.services))
 	let components = $rolled.meshed
 	for d in ($components | append $rolled.bare | each { $"deployment/($workload_name)-($in)" }) {

@@ -1,0 +1,24 @@
+{
+  "path": "/",
+  "screen": "arena",
+  "nav": {
+    "label": "Arena",
+    "strip": false
+  },
+  "files": {
+    "adapters": [],
+    "handlers": [
+      "shell/handlers/match_control.js"
+    ],
+    "shared": [],
+    "renderers": [],
+    "html": "shell/screens/arena.html",
+    "css": "shell/screens/arena.css"
+  },
+  "ssr": "spa",
+  "states": [
+    "warmup",
+    "active",
+    "over"
+  ]
+}

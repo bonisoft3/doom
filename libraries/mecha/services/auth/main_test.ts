@@ -14,11 +14,14 @@ import {
 import { isoBase64URL, isoCBOR, isoUint8Array, toHash } from "@simplewebauthn/server/helpers";
 import {
   admittedOrigin,
+  admittedOrigins,
   androidOrigins,
   ceremonyOrigin,
   ceremonyOrigins,
   doorOrigin,
   createHandler,
+  coreFor,
+  type AuthHandlerOptions,
   handler,
   issueUserToken,
   links,
@@ -138,6 +141,78 @@ function post(path: string, body: unknown, token?: string): Request {
 }
 
 const opts = { sanitizeResources: false, sanitizeOps: false };
+
+Deno.test({
+  name: "concurrent auth starts upgrade an unversioned schema once with pgroll inference disabled",
+  ...opts,
+  fn: async () => {
+    await sql`DROP TABLE mecha_auth.schema_migrations`;
+    await sql`CREATE FUNCTION public.require_auth_pgroll_setting() RETURNS event_trigger LANGUAGE plpgsql AS
+      $$ BEGIN
+        IF current_setting('pgroll.no_inferred_migrations', true) IS DISTINCT FROM 'TRUE' THEN
+          RAISE EXCEPTION 'pgroll would infer an auth migration for %', tg_tag;
+        END IF;
+      END $$`;
+    await sql`CREATE EVENT TRIGGER require_auth_pgroll_setting ON ddl_command_start
+      WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION public.require_auth_pgroll_setting()`;
+    try {
+      await Promise.all([migrate(), migrate()]);
+      assertEquals((await sql`SELECT version FROM mecha_auth.schema_migrations`).length, 1);
+    } finally {
+      await sql`DROP EVENT TRIGGER require_auth_pgroll_setting`;
+      await sql`DROP FUNCTION public.require_auth_pgroll_setting()`;
+    }
+  },
+});
+
+async function createAirlockLedger() {
+  await sql`CREATE SCHEMA IF NOT EXISTS airlock`;
+  await sql`CREATE TABLE IF NOT EXISTS airlock.external_effect_ledger (key text primary key, effect text not null, row jsonb not null, input jsonb not null)`;
+}
+
+Deno.test({
+  name: "restarting auth on a current schema issues no DDL and serves sign-in",
+  ...opts,
+  fn: async () => {
+    await createAirlockLedger();
+    await sql`CREATE OR REPLACE TRIGGER mecha_auth_effect_requested AFTER INSERT ON airlock.external_effect_ledger
+      FOR EACH ROW WHEN (false) EXECUTE FUNCTION mecha_auth.effect_requested()`;
+    await migrate();
+    const [trigger] = await sql`SELECT tgqual IS NULL AS unconditional FROM pg_trigger
+      WHERE tgrelid = 'airlock.external_effect_ledger'::regclass AND tgname = 'mecha_auth_effect_requested'`;
+    assertEquals(trigger.unconditional, true);
+    // pgroll inspects even an ALTER TABLE ... IF NOT EXISTS that changes nothing.
+    await sql`CREATE FUNCTION public.reject_auth_boot_ddl() RETURNS event_trigger LANGUAGE plpgsql AS
+      $$ BEGIN RAISE EXCEPTION 'DDL on warm auth startup: %', tg_tag; END $$`;
+    await sql`CREATE EVENT TRIGGER reject_auth_boot_ddl ON ddl_command_start
+      EXECUTE FUNCTION public.reject_auth_boot_ddl()`;
+    try {
+      await Promise.all([migrate(), migrate()]);
+      assertEquals((await handler(post("/auth/login/start", {}))).status, 200);
+    } finally {
+      await sql`DROP EVENT TRIGGER reject_auth_boot_ddl`;
+      await sql`DROP FUNCTION public.reject_auth_boot_ddl()`;
+    }
+  },
+});
+
+Deno.test({
+  name: "warm auth startup still revokes grants on the private schema and migration ledger",
+  ...opts,
+  fn: async () => {
+    await sql`DELETE FROM mecha.rls_exempt WHERE table_name = 'mecha_auth.schema_migrations'`;
+    await sql`GRANT USAGE ON SCHEMA mecha_auth TO app_user`;
+    await sql`GRANT INSERT ON mecha_auth.schema_migrations TO app_user`;
+    await sql`GRANT EXECUTE ON FUNCTION mecha_auth.effect_requested() TO PUBLIC`;
+    await migrate();
+    assertEquals((await sql`SELECT table_name FROM mecha.rls_unprotected
+      WHERE table_name = 'mecha_auth.schema_migrations'`).length, 0);
+    const [access] = await sql`SELECT has_schema_privilege('app_user', 'mecha_auth', 'USAGE') AS usage,
+      has_table_privilege('app_user', 'mecha_auth.schema_migrations', 'INSERT') AS writable,
+      has_function_privilege('app_user', 'mecha_auth.effect_requested()', 'EXECUTE') AS executable`;
+    assertEquals({ ...access }, { usage: false, writable: false, executable: false });
+  },
+});
 
 Deno.test({
   name: "register/start is usernameless: generated identity, resident key",
@@ -851,11 +926,11 @@ Deno.test({
 // A passkey as a browser makes one: an EC2 P-256 key under a "none"
 // attestation, and client data naming the page's origin.
 type Cbor = Parameters<typeof isoCBOR.encode>[0];
-async function passkey() {
+async function passkey(rpId = "localhost") {
   const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
   const raw = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
   const id = crypto.getRandomValues(new Uint8Array(16));
-  const rpIdHash = await toHash(isoUint8Array.fromUTF8String("localhost"));
+  const rpIdHash = await toHash(isoUint8Array.fromUTF8String(rpId));
   const b64 = (bytes: Uint8Array) => isoBase64URL.fromBuffer(bytes);
   const clientData = (type: string, challenge: string, origin: string) =>
     isoUint8Array.fromUTF8String(JSON.stringify({ type, challenge, origin, crossOrigin: false }));
@@ -1334,6 +1409,66 @@ Deno.test("the dev door's origin is the forwarded Host's, a container's name inc
   assert(ceremonyOrigin("https://localhost:*", "caddy:8443") !== "https://caddy:8443");
 });
 
+// One app with two fronts behind one door, each on its own host: with the one
+// configured origin standing for both, a guest minted on the second host had
+// its adoption answered 403 "another origin".
+Deno.test("a door serving several sites by Host has each one's origin, and nothing beyond them", () => {
+  const others = admittedOrigins("app.example", "https://app.example", "https://ops.app.example, https://app.example,https://ops.app.example");
+  assertEquals(new Set(others.values()), new Set(["https://ops.app.example", "https://app.example"]));
+  assertEquals(doorOrigin("https://app.example", "ops.app.example", others), "https://ops.app.example");
+  assertEquals(doorOrigin("https://app.example", "OPS.app.example:443", others), "https://ops.app.example");
+  assertEquals(doorOrigin("https://app.example", "app.example", others), "https://app.example");
+  // Any other Host leaves the configured origin, as before.
+  assertEquals(doorOrigin("https://app.example", "evil.example", others), "https://app.example");
+  assertEquals(doorOrigin("https://app.example", "caddy:8443", others), "https://app.example");
+  assertEquals(doorOrigin("https://app.example", "ops.app.example:8443", others), "https://app.example");
+  assertEquals(doorOrigin("https://app.example", null, others), "https://app.example");
+  assertEquals(doorOrigin("https://app.example", "ops.app.example"), "https://app.example");
+  // A ceremony follows the same site, beside an Android app's origins.
+  assertEquals(ceremonyOrigin("https://app.example", "ops.app.example", others), "https://ops.app.example");
+  assertEquals(ceremonyOrigins("https://app.example", "ops.app.example", ["android:x"], others), ["https://ops.app.example", "android:x"]);
+  assertEquals(ceremonyOrigins("https://app.example", "evil.example", [], others), ["https://app.example"]);
+  // Behind the dev door a listed site is exact too, and the rest is the dev door's.
+  const local = admittedOrigins("localhost", "https://localhost:*", "https://localhost:8443");
+  assertEquals(doorOrigin("https://localhost:*", "localhost:8443", local), "https://localhost:8443");
+  assertEquals(doorOrigin("https://localhost:*", "caddy:8443", local), "https://caddy:8443");
+  // An empty list leaves only the primary origin.
+  assertEquals(new Set(admittedOrigins("app.example", "https://app.example").values()), new Set(["https://app.example"]));
+  assertEquals(new Set(admittedOrigins("app.example", "https://app.example", " , ").values()), new Set(["https://app.example"]));
+});
+
+Deno.test("a further origin is held to what WEBAUTHN_ORIGIN is, and is never a wildcard", async () => {
+  assertThrows(() => admittedOrigins("app.example", "https://app.example", "https://other.example"), Error, "is not on WEBAUTHN_RP_ID");
+  assertThrows(() => admittedOrigins("app.example", "https://app.example", "https://badapp.example"), Error, "is not on WEBAUTHN_RP_ID");
+  assertThrows(() => admittedOrigins("app.example", "https://app.example", "http://ops.app.example"), Error, "is not https");
+  assertThrows(() => admittedOrigins("app.example", "https://app.example", "https://ops.app.example/"), Error, "is not an origin");
+  assertThrows(() => admittedOrigins("localhost", "https://localhost:*", "https://localhost:*"), Error, "only WEBAUTHN_ORIGIN may name");
+  assertThrows(() => admittedOrigins("localhost", "https://localhost", "http://localhost"), Error, "Host localhost matches both");
+  assertThrows(() => admittedOrigins("localhost", "https://localhost", "http://localhost:443"), Error, "Host localhost:443 matches both");
+  assertThrows(() => admittedOrigins("localhost", "https://localhost:*", "http://localhost:8443"), Error, "conflicts with");
+  assertThrows(() => admittedOrigins("localhost", "https://app.localhost", "http://localhost,https://localhost"), Error, "matches both");
+  assertThrows(() => admittedOrigins("localhost", "https://localhost", "ftp://localhost"), Error, "is not https");
+  const { success, stderr } = await new Deno.Command(Deno.execPath(), {
+    args: ["run", "-A", "--frozen", fileURLToPath(new URL("./main.ts", import.meta.url))],
+    env: { WEBAUTHN_RP_ID: "app.example", WEBAUTHN_ORIGIN: "https://app.example", WEBAUTHN_ORIGINS: "https://other.example", PRONTO_CONFIG: "" },
+    stdout: "null",
+    stderr: "piped",
+  }).output();
+  assert(!success);
+  assertStringIncludes(new TextDecoder().decode(stderr), "WEBAUTHN_ORIGINS entry https://other.example is not on WEBAUTHN_RP_ID");
+});
+
+Deno.test("a handler validates inherited sites against its own relying party", async () => {
+  const { success, stderr } = await new Deno.Command(Deno.execPath(), {
+    args: ["eval", "--frozen", `import { coreFor } from ${JSON.stringify(new URL("./main.ts", import.meta.url).href)};
+      coreFor({ rpId: "other.example", origin: "https://other.example" });`],
+    env: { WEBAUTHN_RP_ID: "app.example", WEBAUTHN_ORIGIN: "https://app.example", WEBAUTHN_ORIGINS: "https://ops.app.example" },
+    stderr: "piped",
+  }).output();
+  assert(!success);
+  assertStringIncludes(new TextDecoder().decode(stderr), "https://ops.app.example is not on WEBAUTHN_RP_ID other.example");
+});
+
 /** A provider's sign-in, hinted at a guest or not. */
 const signInAs = (p: Profile, guest: string | null = null) => links.userFor(p, guest) as Promise<User>;
 
@@ -1400,6 +1535,7 @@ Deno.test({
   name: "legacy links require their original issuer before migration can admit sign-in",
   ...opts,
   fn: async () => {
+    await sql`DROP TABLE mecha_auth.schema_migrations`;
     // The shape its auth service made, in public, with a row signed in through the broker.
     await sql`drop view public.identity_link`;
     await sql`drop table mecha_auth.identity_link`;
@@ -1410,6 +1546,7 @@ Deno.test({
     const guest = (await (await handler(post("/auth/guest", {}))).json()).user;
     await sql`insert into identity_link (provider, sub, user_id) values ('google', 'pairwise-1', ${guest.id})`;
     await assertRejects(() => migrate(), Error, "identity_link has unassigned issuers");
+    assertEquals((await sql`SELECT to_regclass('mecha_auth.schema_migrations') AS ledger`)[0].ledger, null);
     await sql`alter table identity_link add column issuer text`;
     await sql`update identity_link set issuer = ${alice.issuer}`;
     await migrate();
@@ -1472,6 +1609,7 @@ Deno.test({
   name: "tables an earlier release made in public move with their rows and none of public's grants",
   ...opts,
   fn: async () => {
+    await sql`DROP TABLE mecha_auth.schema_migrations`;
     const owner = await signInAs({ ...alice, sub: "g-moved" });
     await sql`insert into mecha_auth.webauthn_credential (id, user_id, public_key) values ('moved', ${owner.id}, '\\x01')`;
     for (const table of ["webauthn_credential", "identity_link"]) {
@@ -1913,6 +2051,62 @@ Deno.test({
   },
 });
 
+Deno.test({
+  name: "a passkey registered on the primary site signs in on a listed site",
+  ...opts,
+  async fn() {
+    const primary = "app.example";
+    const secondary = "ops.app.example";
+    const serve = createHandler({ rpId: primary, origin: `https://${primary}`, origins: [`https://${secondary}`] });
+    const key = await passkey(primary);
+    const registration = await (await serve(atDoor("/auth/register/start", {}, primary))).json();
+    const made = await serve(atDoor("/auth/register/verify", {
+      state: registration.state,
+      response: key.register(registration.challenge, `https://${primary}`),
+    }, primary));
+    assertEquals(made.status, 200);
+    const account = await made.json();
+    const login = await (await serve(atDoor("/auth/login/start", {}, secondary))).json();
+    const signed = await serve(atDoor("/auth/login/verify", {
+      state: login.state,
+      response: await key.login(login.challenge, `https://${secondary}`),
+    }, secondary));
+    assertEquals(signed.status, 200);
+    assertEquals((await signed.json()).user.id, account.user.id);
+  },
+});
+
+Deno.test({
+  name: "a guest minted on a second site of the door is adopted there; from elsewhere it is still refused",
+  ...opts,
+  async fn() {
+    const site = "ops.app.example";
+    const mint = async (serve: (req: Request) => Promise<Response>) =>
+      (await (await serve(atDoor("/auth/guest", { cookie: false }, site, undefined, undefined, `https://${site}`))).json()).token;
+    // One origin configured: the second site is another origin, as before.
+    const single = createHandler({ rpId: "app.example", origin: "https://app.example", origins: [] });
+    const lone = await single(atDoor("/auth/session/adopt", {}, site, await mint(single), undefined, `https://${site}`));
+    assertEquals(lone.status, 403);
+    await lone.body?.cancel();
+    // Listed, the site's own page adopts it, and the cookie is that host's own.
+    const serve = createHandler({ rpId: "app.example", origin: "https://app.example", origins: `https://${site}` });
+    const token = await mint(serve);
+    const adopted = await serve(atDoor("/auth/session/adopt", {}, site, token, undefined, `https://${site}`));
+    assertEquals([adopted.status, Boolean(cookies(adopted)[SESSION_COOKIE])], [200, true]);
+    assert(adopted.headers.getSetCookie().every((c) => !/;\s*domain=/i.test(c)), "no cookie is shared with a sibling host");
+    // Another listed site's page, or a foreign one, is still another origin.
+    for (const origin of ["https://app.example", "https://evil.test"]) {
+      const refused = await serve(atDoor("/auth/session/adopt", {}, site, await mint(serve), undefined, origin));
+      assertEquals(refused.status, 403, origin);
+      await refused.body?.cancel();
+    }
+    // A Host outside the set is the configured origin's, as before.
+    const elsewhere = await serve(atDoor("/auth/session/adopt", {}, "evil.test", await mint(serve), undefined, "https://evil.test"));
+    assertEquals(elsewhere.status, 403);
+    await elsewhere.body?.cancel();
+  },
+});
+
 // Last, and it has to be: Deno runs tests in source order, and this closes the
 // pool every test above it queries through.
 Deno.test({
@@ -2117,8 +2311,7 @@ Deno.test({
   async fn() {
     // The airlock's ledger as airlock.sql makes it, which the service stamps
     // when it finds it at start.
-    await sql`CREATE SCHEMA IF NOT EXISTS airlock`;
-    await sql`CREATE TABLE IF NOT EXISTS airlock.external_effect_ledger (key text primary key, effect text not null, row jsonb not null, input jsonb not null)`;
+    await createAirlockLedger();
     await migrate();
     const effect = (claims: Record<string, unknown>) =>
       sql.begin(async (tx) => {
@@ -2490,6 +2683,91 @@ Deno.test({
       await sql`drop table admin_conv_member`;
       await sql`delete from airlock.external_effect_ledger where effect like 'conversion-%'`;
       await sql`drop table conversion`;
+    }
+  },
+});
+
+Deno.test({
+  name: "an operator's flag change survives a lost audit delivery and clearing uses the deployment default",
+  ...opts,
+  async fn() {
+    await sql`create table admin_flag_member (group_id text, user_id uuid, primary key (group_id,user_id))`;
+    await sql`create schema pronto_flags`;
+    try {
+      await sql`create table pronto_flags.definitions (key text primary key, definition jsonb, deployment_default text, override_variant text, value_overrides jsonb not null default '{}', changed_at timestamptz)`;
+      await sql`create table pronto_flags.pending_events (id uuid primary key, event jsonb)`;
+      await sql`insert into pronto_flags.definitions values ('banner', '{"defaultVariant":"a","variants":{"a":true,"b":false}}','b',null,'{}',now())`;
+      const a = await account();
+      await sql`insert into mecha_auth.identity_link (provider,issuer,sub,user_id,email)
+        values ('email','https://id.example.test',${crypto.randomUUID()},${a.user.id},'operator@example.test')`;
+      const jar = await standing(a);
+      const events: Record<string, unknown>[] = [];
+      let available = false;
+      const options: AuthHandlerOptions = {
+        admin: { emails: ["operator@example.test"], membership: { table: "admin_flag_member", ...memberColumns }, flags: true },
+        providers: adminProviders,
+        eventsUrl: "http://lake.internal:8700",
+        fetcher: async (url, init) => {
+          assertEquals(String(url), "http://lake.internal:8700/audit");
+          // A slow audit sink leaves pending receipts available to other transactions.
+          await sql`select id from pronto_flags.pending_events for update nowait`;
+          if (!available) return new Response(null, { status: 503 });
+          events.push(JSON.parse(String(init?.body)));
+          return new Response(null, { status: 200 });
+        },
+      };
+      const serve = createHandler(options);
+      const flip = (variant: string | null) => atAdmin(serve, "/flags", { key: "banner", variant }, jar);
+      assertEquals((await atAdmin(serve, "/flags", { key: "banner", variant: "a" }, {})).status, 401);
+      assertEquals((await flip("missing")).status, 400);
+      const saved = await flip("a");
+      assertEquals(saved.status, 200);
+      assertEquals((await saved.json()).rows, [{
+        key: "banner", declared: "a", deployment_default: "b", override_variant: "a", declared_values: { a: true, b: false }, value_overrides: {}, variants: ["a", "b"],
+      }]);
+      const worker = coreFor(options);
+      await assertRejects(() => worker.drainFlagEvents(), Error, "flag audit delivery returned 503");
+      assertEquals((await flip("a")).status, 200);
+      available = true;
+      await worker.drainFlagEvents();
+      assertEquals(events.length, 1);
+      const cleared = await flip(null);
+      assertEquals((await cleared.json()).rows[0].override_variant, null);
+      await worker.drainFlagEvents();
+      assertEquals(events.map(e => e.properties), [
+        { flag: "banner", from: "b", to: "a", override: "a", operator: a.user.id },
+        { flag: "banner", from: "a", to: "b", override: null, operator: a.user.id },
+      ]);
+      const edit = (value: unknown) => atAdmin(serve, "/flags", { key: "banner", variant: "a", value }, jar);
+      assertEquals((await edit("invalid")).status, 400);
+      // Saving an untouched form must let the next release change this value.
+      assertEquals((await (await edit(true)).json()).rows[0].value_overrides, {});
+      const edited = (await (await edit(false)).json()).rows[0];
+      assertEquals(edited.value_overrides, { a: false });
+      assertEquals(edited.override_variant, null);
+      assertEquals((await edit(false)).status, 200);
+      await worker.drainFlagEvents();
+      assertEquals((await (await edit(null)).json()).rows[0].value_overrides, {});
+      await worker.drainFlagEvents();
+      assertEquals(events.slice(2).map(e => e.properties), [
+        { flag: "banner", variant: "a", from: true, to: false, cleared: false, operator: a.user.id },
+        { flag: "banner", variant: "a", from: false, to: true, cleared: true, operator: a.user.id },
+      ]);
+      const large = "é".repeat(3_000_000);
+      const largeJson = JSON.stringify(large);
+      const bytes = new TextEncoder().encode(largeJson);
+      const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+      const digest = { sha256: Array.from(hash, b => b.toString(16).padStart(2, "0")).join(""), bytes: bytes.length };
+      await sql`update pronto_flags.definitions set definition = jsonb_set(definition, '{variants}', '{"a":"release","b":"other"}')`;
+      assertEquals((await edit(large)).status, 200);
+      await worker.drainFlagEvents();
+      assertEquals(events.at(-1)!.properties, { flag: "banner", variant: "a", from: "release", to_digest: digest, cleared: false, operator: a.user.id });
+      assertEquals((await edit(null)).status, 200);
+      await worker.drainFlagEvents();
+      assertEquals(events.at(-1)!.properties, { flag: "banner", variant: "a", from_digest: digest, to: "release", cleared: true, operator: a.user.id });
+    } finally {
+      await sql`drop schema pronto_flags cascade`;
+      await sql`drop table admin_flag_member`;
     }
   },
 });

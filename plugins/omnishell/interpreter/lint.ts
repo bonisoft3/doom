@@ -992,6 +992,8 @@ export function unwitnessedControls(html: string, selectedHostDom: Set<string> =
   // and the submit still fires on that form — the dialog and sticky-footer
   // shape. The named form may come later in the screen, so the judgement waits.
   const actionForms = new Set<string>();
+  const imageForms = new Set<Cover>();
+  const removeButtons: { form: Cover; why: string }[] = [];
   const deferred: { names: string[]; cover: Cover; own: Own; why: string; attached?: string }[] = [];
   const stack: { tag: string; cover: Cover; names: string[] }[] = [];
   for (const m of strip(html).matchAll(ANY_TAG)) {
@@ -1038,6 +1040,8 @@ export function unwitnessedControls(html: string, selectedHostDom: Set<string> =
     // A control that opens a surface or drives terminal auth is wired by naming
     // it: `commandfor`, `popovertarget`, `data-auth-action`, or `data-auth-provider`.
     const invoker = has("popovertarget") || attr("commandfor") !== undefined || has("data-auth-action") || has("data-auth-provider");
+    const form = stack.findLast(el => el.tag === "form")?.cover;
+    if (form?.form && tag === "input" && type === "file" && has("data-image-file")) imageForms.add(form);
     const control = tag === "button" || (tag === "input" && type !== undefined && CONTROL_INPUT.has(type));
     const hostDom = attr("data-host-dom");
     if (has("data-host-dom") && (!control || !hostDom || !selectedHostDom.has(hostDom))) {
@@ -1052,13 +1056,16 @@ export function unwitnessedControls(html: string, selectedHostDom: Set<string> =
       const why = `${label(tag, attr)} is wired to nothing: no data-on-* inside a [data-live] region, ` +
         `no form[data-action] it can submit, and no enclosing region whose machine answers its click`;
       const attached = attr("form");
-      if (names.length > 0 || attached !== undefined) {
+      if (form?.form && tag === "button" && type === "button" && has("data-file-remove")) {
+        removeButtons.push({ form, why });
+      } else if (names.length > 0 || attached !== undefined) {
         deferred.push({ names, cover, own, why, attached });
       } else if (!reached(cover, own)) out.push(why);
     }
     if (VOID.has(tag) || /\/\s*$/.test(attrText)) continue;
     stack.push({ tag, cover, names });
   }
+  for (const { form, why } of removeButtons) if (!imageForms.has(form)) out.push(why);
   for (const { names, cover, own, why, attached } of deferred) {
     if (attached !== undefined && own.submits && actionForms.has(attached)) continue;
     if (!reached(names.reduce((c, n) => merge(c, stampers.get(n) ?? NONE), cover), own)) out.push(why);
@@ -1127,7 +1134,7 @@ export function hatchLint(sites: HatchSite[], units: Record<string, UnitPorts>):
   for (const s of sites) {
     const unit = units[s.unit];
     if (unit === undefined) {
-      out.push(`data-hatch="${s.unit}" names no unit in shell.yaml`);
+      out.push(`data-hatch="${s.unit}" names no unit in shell.json`);
       continue;
     }
     if (s.table !== undefined && !unit.ports.reads.includes(s.table)) {
@@ -1227,6 +1234,30 @@ const ANY_ATTR = /\s([a-zA-Z_:][-a-zA-Z0-9_:.]*)=(?:"([^"]*)"|'([^']*)')/g;
 const COMPARISON = /\{\s*([\w.]+)\s*(?:===?|!==?|<=?|>=?)\s*['"]?([^{}'"]*?)['"]?\s*\}/;
 // JSON declarations, whose braces are objects rather than bindings.
 const DECLARATIONS = new Set(["data-machine", "data-project", "data-empty-row", "data-order"]);
+
+export function flagBindings(html: string): string[] {
+  const fields = new Set<string>();
+  walkTags<{ tag: string; table?: string }>(html, (tag, attrText, stack) => {
+    const { attr } = attrsOf(attrText);
+    const table = attr("data-live") ?? stack.findLast((frame) => frame.table !== undefined)?.table;
+    if (table === "flags") {
+      if (attr("data-live") === "flags") {
+        for (const col of (attr("data-select") ?? "").split(",").map(c => c.trim())) if (col && col !== "*") fields.add(col);
+        for (const col of new URLSearchParams(decode(attr("data-filter") ?? "")).keys()) {
+          if (col !== "limit" && col !== "offset") fields.add(col);
+        }
+      }
+      for (const [, name, dq, sq] of ` ${attrText}`.matchAll(ANY_ATTR)) {
+        if (DECLARATIONS.has(name)) continue;
+        for (const [, expr] of decode(dq ?? sq).matchAll(PLACEHOLDERS)) {
+          if (!expr.startsWith("param.") && !expr.startsWith("msg.")) fields.add(expr);
+        }
+      }
+    }
+    return { tag, table };
+  });
+  return [...fields].sort();
+}
 
 /** Every attribute that wraps a comparison in braces, as a refusal naming the
  * spelling that answers it: a binding interpolates a column and never
@@ -1718,7 +1749,7 @@ const holesOf = (pattern: string, { required = false } = {}): string[] =>
  * Only the FIRST segment of a pattern is translated, so the authored pattern
  * answers for the holes in every locale and this rule needs no catalogue.
  */
-export function linkLint(html: string, routes: LinkRoute[]): string[] {
+export function linkLint(html: string, routes: LinkRoute[], serverRoutes: ReadonlySet<string> = new Set()): string[] {
   const out: string[] = [];
   const byScreen = new Map(routes.map((r) => [r.screen, r]));
   const stripped = strip(html);
@@ -1729,7 +1760,8 @@ export function linkLint(html: string, routes: LinkRoute[]): string[] {
     const href = attr("href");
     // One leading slash is a path of this origin; two are an authority, so
     // "//cdn.example.test/x" is somebody else's site written without a scheme.
-    if (href !== undefined && ((href.startsWith("/") && !href.startsWith("//")) || href.startsWith("#/"))) {
+    if (href !== undefined && ((href.startsWith("/") && !href.startsWith("//")) || href.startsWith("#/")) &&
+      (!serverRoutes.has(href) || routes.some((r) => r.path === href))) {
       out.push(
         `<${tag.toLowerCase()} href="${href}"> writes an internal path by hand: a route has one address per ` +
           `locale, so name it with data-route and let the binder compose the href`,
@@ -1743,7 +1775,7 @@ export function linkLint(html: string, routes: LinkRoute[]): string[] {
     if (PLACEHOLDER.test(screen)) continue;
     const route = byScreen.get(screen);
     if (route === undefined) {
-      out.push(`data-route="${screen}" names no route in shell.yaml`);
+      out.push(`data-route="${screen}" names no route in shell.json`);
       continue;
     }
     const holes = holesOf(route.path, { required: true });

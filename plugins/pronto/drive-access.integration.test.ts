@@ -4,7 +4,7 @@ import { driveEntities, driveProgram } from "./drive-access-fixture.ts";
 
 // Drive's roles and groups as the emitter writes them, on mecha's database.
 // Each request enters as PostgREST enters it.
-const DATABASE = "bonitao/mecha-database:0.47.0@sha256:b3f42791f415a83142f226212c2e60da826601a392b59b79a826e7437f1b20df";
+const DATABASE = "bonitao/mecha-database:0.51.0@sha256:d07c2397d48d828f73f19688ed73f7b52e08c240959e18b8733686e6f2315cd2";
 
 async function docker(args: string[], input?: string) {
   const child = new Deno.Command("docker", { args, stdin: input === undefined ? "null" : "piped", stdout: "piped", stderr: "piped" }).spawn();
@@ -38,7 +38,7 @@ app: state: mecha: rows: GrantRules: {
 }
 `;
   const files = await emitFiles(driveProgram() + rules);
-  const migrations = Object.entries(files).filter(([name]) => name.startsWith("services/database/migrations/")).sort(([a], [b]) => a < b ? -1 : 1);
+  const migrations = Object.entries(files).filter(([name]) => name.startsWith(".pronto/database/migrations/")).sort(([a], [b]) => a < b ? -1 : 1);
   const container = `pronto-drive-${crypto.randomUUID().slice(0, 8)}`;
   const started = await docker(["run", "-d", "--rm", "--name", container, "-e", "POSTGRES_PASSWORD=pw", DATABASE]);
   if (!started.ok) throw new Error(started.err);

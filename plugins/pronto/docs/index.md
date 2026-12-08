@@ -15,6 +15,7 @@ Writing an app needs these entries; the rest of this index is for when a gate or
 
 # Reference
 
+* [[feature-flags|Feature flags]] — authoring, deployment defaults, evaluated values and operator overrides.
 * [[admin|Admin]] — operator enrollment, authorization and analytics queried in the app's DuckDB Worker on Cloudflare.
 
 Open one when a gate or a lint names it; the idioms already show what each describes.
@@ -43,6 +44,8 @@ How pronto works inside, what it decided and what it superseded.
 * [[automatic-verification|Automatic application verification]] — oracle classes, obligation inventory and execution layers.
 
 * [[cortex|Cortex machines]] — the app's screens over its Mecha machines, each a fold that reaches its machine through surface rows or plays it in place.
+
+* [[cli|The CLI tier]] — command-line utilities as machines in CUE with pure Rust rules, interpreted under a thin native host, checked against XState and covered arrow by arrow.
 
 * [The compiler and its review ladder](compiler.md) - concept: How a brief becomes an app — two model hops above deterministic rungs, what `cue export` emits and where it lands, what the bijection holds a person to sign, and how pronto reaches the parts it configures.
 * [Component contracts](component-contracts.md) - concept: What each part of a pronto program — the app, the terminal, the cluster, the loop and the build graph — declares as its state, its capabilities and its surface, how data flows between them as one graph, and the dual-plane kinetic contract for universal time travel.
@@ -106,7 +109,7 @@ How pronto works inside, what it decided and what it superseded.
 * [Jessie in the database](decisions/2026-11-05-database-jessie.md) - decision, partially built: Where app Jessie runs inside a transaction — validations, Mecha reducer steps and `state.functions`, pure fuel-bounded transformations a commit needs on plv8 and `pgl_step` — and the validation trigger's guarantees; asynchronous derivations stay computations.
 * [The deno target](decisions/2026-11-26-deno-target.md) - decision, accepted, partially built: The browser tier outside the browser — the page's cluster under Deno behind a real port, HTTP/2 given a certificate, as a layered image, so a program stands in for a service in another stack's dev environment and tests; `deno compile` rejected for cache granularity; boot memory, persistence, rewrites and `verify@deno` open.
 * [Session replay](session-replay-investigation.md) - investigation, open: How a reader's session reaches the backend, and how one link boots an app at its version and replays it, from a manager outside the app that every app gets by default.
-* [Feature flags](decisions/2026-11-28-feature-flags.md) - decision, proposed: An app's flags are Flipt v2 YAML embedded into the program, where CUE unification checks only what pronto relies on (each flag's default, and every reference naming a declared flag), evaluated through OpenFeature by the runtimes, so an app that declares no flag server runs on defaults and a declared Flipt server is infrastructure an app adds for live changes, failing loudly when it cannot be reached.
+* [[archive/2026-11-28-feature-flags|Feature flags decision]] — built. Evaluator placement, store selection and rejected alternatives.
 
 ## Archive
 

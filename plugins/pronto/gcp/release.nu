@@ -445,7 +445,7 @@ def deploy [app_info: record, preview: string, dry_run: bool, snapshot: bool, fr
 
 	let gcp_meta = (^cue export --expression '{name: GCP.name, oidc: GCP.auth.oidc, authSecrets: [for k, _ in GCP.auth.secrets {k}], sidecars: {for n, c in GCP.sidecars {(n): [for k, _ in c.env {k}]}}}' --out json $app_info.cue_path | from json)
 	let name = ($gcp_meta.name | str trim)
-	# The cluster's migrate step runs where the app has ledger migrations or permissions to reconcile, as in compose.
+	# The cluster's migrate step runs where the app has ledger migrations, permissions to reconcile or engines, as in compose.
 	let has_migrate = ("migrate" in $services)
 	let has_render = ("render" in $services)
 	let has_airlock = ("airlock" in $services)
@@ -508,7 +508,7 @@ def deploy [app_info: record, preview: string, dry_run: bool, snapshot: bool, fr
 	}
 	let number = if $snapshot { "000000000000" } else { (gc projects describe $plan0.project --format "value(projectNumber)" | str trim) }
 	let data_file = (mktemp -t gcp.XXXXXX.json | str trim)
-	let migrate = if $has_migrate { {migrate: {env: (migrate-env $compose)}} } else { {} }
+	let migrate = if $has_migrate { {migrate: {env: (migrate-env $compose $deployment.name)}} } else { {} }
 	let render_cfg = if $has_render { {render: {enabled: true}} } else { {} }
 	# compose's airlock holds the seal key where an effect reads a secret field.
 	let has_seal = $has_airlock and ("AIRLOCK_SEAL_KEY" in ($compose.services.airlock.environment? | default {}))

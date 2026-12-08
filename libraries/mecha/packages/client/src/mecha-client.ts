@@ -126,6 +126,7 @@ export interface MechaClientConfig {
   /** Bearer token supplier for authed clusters; omit for pre-auth stacks. */
   token?: () => string | null
   /** Injected fetch for tests. */
+  onShapeConnection?: (table: string, online: boolean) => void
   fetcher?: typeof fetch
   /** Drop queued transactions older than this many ms (default 7 days). */
   maxTransactionAgeMs?: number
@@ -155,6 +156,7 @@ export interface MechaClientConfig {
   deviceStorage?: Pick<Storage, "getItem" | "setItem">
   /** True while the current subject is a locally minted offline-first-boot provisional UUID awaiting `/auth/guest`. */
   provisional?: () => boolean
+  allowProvisionalAdoption?: boolean
 }
 
 // A shape token is re-minted before it dies, not after. Electric holds a live
@@ -592,7 +594,17 @@ export function createMechaClient(config: MechaClientConfig): MechaClient {
     const getKey = (item: any) => item[t.key]
     const onDemand = t.sync === "on-demand"
     const scheduleShape = subsetScheduler(1)
-    const fetchShape = (input: RequestInfo | URL, init: RequestInit | undefined, signal: AbortSignal) => subsetFetch(input, init, signal)
+    const fetchShape = (input: RequestInfo | URL, init: RequestInit | undefined, signal: AbortSignal) => {
+      const response = subsetFetch(input, init, signal)
+      if (!config.onShapeConnection) return response
+      return response.then(res => {
+        config.onShapeConnection!(t.table, res.ok)
+        return res
+      }, error => {
+        if (!signal.aborted && !init?.signal?.aborted) config.onShapeConnection!(t.table, false)
+        throw error
+      })
+    }
     const shapeId = t.id
     const shapeOptions = {
         url: `${electricUrl}/v1/shape`,
@@ -1058,7 +1070,7 @@ export function createMechaClient(config: MechaClientConfig): MechaClient {
       return txs.filter((tx) => {
         if (tx.createdAt.getTime() <= cutoff) return false
         if (tx.metadata?.subject === subject) return true
-        if (subject !== null && !config.provisional?.() && tx.metadata?.provisional === true) {
+        if (config.allowProvisionalAdoption !== false && subject !== null && !config.provisional?.() && tx.metadata?.provisional === true) {
           tx.metadata = {
             ...tx.metadata,
             adoptedFrom: tx.metadata.subject ?? null,
@@ -1147,6 +1159,7 @@ export function createMechaClient(config: MechaClientConfig): MechaClient {
   }
 
   async function adoptProvisionalSubject(fromSubjectOrNext: string | null, maybeToSubject?: string): Promise<number> {
+    if (config.allowProvisionalAdoption === false) return 0
     const fromSubject = maybeToSubject === undefined ? null : fromSubjectOrNext
     const toSubject = maybeToSubject === undefined ? (fromSubjectOrNext ?? "") : maybeToSubject
     if (!toSubject) throw new Error("adoptProvisionalSubject requires a non-empty target subject")

@@ -1,0 +1,21 @@
+{"entity":"Match","col":"id","cel":"this.size() <= 64"}
+{"entity":"Match","col":"map","cel":"this in ['e1m1', 'e1m2', 'e1m3', 'e1m4', 'e1m5', 'e1m6', 'e1m7', 'e1m8', 'e1m9']"}
+{"entity":"Match","col":"status","cel":"this in ['warmup', 'active', 'over']"}
+{"entity":"Match","col":"frag_limit","cel":"this >= 1 && this <= 100"}
+{"entity":"Match","col":"frags_us","cel":"this >= 0"}
+{"entity":"Match","col":"frags_them","cel":"this >= 0"}
+{"entity":"Match","col":"winner","cel":"this.size() <= 32"}
+{"entity":"Player","col":"id","cel":"this.size() <= 64"}
+{"entity":"Player","col":"handle","cel":"this.size() <= 16"}
+{"entity":"Player","col":"health","cel":"this >= 0 && this <= 200"}
+{"entity":"Player","col":"armor","cel":"this >= 0 && this <= 200"}
+{"entity":"Player","col":"ammo","cel":"this >= 0 && this <= 999"}
+{"entity":"Player","col":"weapon","cel":"this in ['fist', 'chainsaw', 'pistol', 'shotgun', 'chaingun', 'rocket', 'rocketlauncher', 'plasmarifle', 'bfg']"}
+{"entity":"Player","col":"in_pain","cel":"this in ['true', 'false']"}
+{"entity":"Player","col":"is_god","cel":"this in ['true', 'false']"}
+{"entity":"Player","col":"health_tier","cel":"this in ['healthy', 'scratched', 'bloody', 'critical', 'dead']"}
+{"entity":"Frag","col":"id","cel":"this.size() <= 64"}
+{"entity":"Frag","col":"killer","cel":"this.size() <= 32"}
+{"entity":"Frag","col":"victim","cel":"this.size() <= 32"}
+{"entity":"Frag","col":"weapon","cel":"this.size() <= 32"}
+{"entity":"Frag","col":"tick","cel":"this >= 0"}

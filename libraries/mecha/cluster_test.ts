@@ -13,19 +13,18 @@ type Effect = { name: string; origin?: string; bridge?: string; ai?: "text" | "i
 type Bridge = { name: string; container: string; port?: number; action?: string; targets?: string[]; instance_type?: string; simulator?: boolean | Record<string, unknown>; appliance?: Record<string, unknown> };
 type State = {
   migrations: string[];
-  pipelines: { name: string; file: string }[];
+  pipelines: { name: string; file: string; group?: string }[];
   schedules: string[];
   computations: { name: string; file: string; to: string[]; wasm: string[]; onComplete?: string; risingwave?: string }[];
   duckstreamEngine?: "duckdb-snapshot" | "risingwave";
   effects?: Effect[];
-  effectInterpreters?: string;
   pgroll?: Record<string, { operations: unknown[] }>;
   pgrollDir?: string;
   bridges?: Bridge[];
 };
 
 const cluster = (state: Partial<State>, capabilities: Record<string, unknown>, meta: Record<string, unknown> = {}) => {
-  const given: State = { migrations: [], pipelines: [], schedules: [], computations: [], ...(state.effects?.length ? { effectInterpreters: "SELECT 1;" } : {}), ...state };
+  const given: State = { migrations: [], pipelines: [], schedules: [], computations: [], ...state };
   // Effects name their sinks in a consumer's config.json.
   const config = state.effects?.length ? { config: "config.json" } : {};
   return `#Cluster & {meta: {app: "t", images: [string]: name: "img", bounds: {authStatementMs: 5000, tickerCallMs: 35000}} & ${JSON.stringify({ ...config, ...meta })}, state: ${JSON.stringify(given)}, capabilities: ${JSON.stringify(capabilities)}}`;
@@ -201,21 +200,22 @@ Deno.test("a cluster given neither a pipeline nor a schedule runs no change feed
   assert.deepEqual(await feed({}), { run: [], waited: [] });
 });
 
-Deno.test("a pipeline starts its worker, while a schedule only needs the feed", async () => {
-  const all = { run: FEED, waited: FEED };
-  assert.deepEqual(await feed({ pipelines: [{ name: "p", file: "p.yaml" }] }), all);
-  const withoutWorker = { run: FEED.filter((n) => n !== "transform"), waited: FEED.filter((n) => n !== "transform") };
-  assert.deepEqual(await feed({ schedules: ["tick"] }), withoutWorker);
-  assert.deepEqual(await feed({}, { capture: true }), withoutWorker, "stated on, it runs without either");
-});
-
-Deno.test("a cluster given a pipeline refuses the change feed off", async () => {
-  const got = await exported({ pipelines: [{ name: "p", file: "p.yaml" }] }, "capabilities", { capture: false });
+Deno.test("a ticker needs a change feed only when a stream consumes its ticks", async () => {
+  const schedules = ["tick"];
+  assert.deepEqual(await feed({ schedules }), { run: [], waited: [] });
+  assert.deepEqual(await feed({ schedules, pipelines: [{ name: "p", file: "p.yaml", group: "p" }] }), { run: FEED, waited: FEED });
+  const got = await exported({ schedules }, "capabilities", { capture: true });
   assert.equal(got.ok, false);
   assert.match(got.stderr, /capabilities\.capture: conflicting values/);
 });
 
-const AIRLOCK = ["airlock", "airlock-mesh", "airlock-upgrade"];
+Deno.test("a cluster given a pipeline refuses the change feed off", async () => {
+  const got = await exported({ pipelines: [{ name: "p", file: "p.yaml", group: "p" }] }, "capabilities", { capture: false });
+  assert.equal(got.ok, false);
+  assert.match(got.stderr, /capabilities\.capture: conflicting values/);
+});
+
+const AIRLOCK = ["airlock", "airlock-mesh"];
 const PROBE: Effect = { name: "probe", origin: "https://sink.example.test" };
 
 type Targets = Record<string, {
@@ -234,7 +234,7 @@ async function targets(state: Partial<State>, meta: Record<string, unknown> = {}
 // a worker listening for jobs nobody enqueues, and the steps a database that
 // never claims a ledger runs for nothing.
 Deno.test("a cluster with no effect places no airlock, no steps of its own and no networks", async () => {
-  for (const state of [{}, { schedules: ["tick"] }, { pipelines: [{ name: "p", file: "p.yaml" }] }]) {
+  for (const state of [{}, { schedules: ["tick"] }, { pipelines: [{ name: "p", file: "p.yaml", group: "p" }] }]) {
     const t = await targets(state);
     assert.deepEqual(AIRLOCK.filter((n) => n in t), [], JSON.stringify(state));
     assert.deepEqual(Object.keys(t.launch.compose.depends_on ?? {}).filter((n) => n.startsWith("airlock")), []);
@@ -250,11 +250,9 @@ Deno.test("an effect places the airlock and its daprd, and the ticker and clock 
   assert.deepEqual(t.launch.compose.depends_on?.airlock, { condition: "service_healthy" });
   assert.deepEqual(t.launch.compose.depends_on?.clock, { condition: "service_started" });
   assert.equal("airlock-clock" in t, false, "the worker hears an enqueue at its commit; the platform's ticker wakes a cluster asleep");
-  // The wake reaches what a tick needs up: the airlock alone here, no change
-  // feed being on; mesh-events alone for a schedule; both for both.
   assert.equal(t.ticker.compose.environment?.WAKE_URLS, "http://airlock:9997/healthz");
-  assert.equal((await targets({ schedules: ["tick"] })).ticker.compose.environment?.WAKE_URLS, "http://mesh-events:3500/v1.0/healthz/outbound");
-  assert.equal((await targets({ schedules: ["tick"], effects: [PROBE] })).ticker.compose.environment?.WAKE_URLS, "http://mesh-events:3500/v1.0/healthz/outbound,http://airlock:9997/healthz");
+  assert.equal((await targets({ schedules: ["tick"] })).ticker.compose.environment?.WAKE_URLS, "");
+  assert.equal((await targets({ schedules: ["tick"], effects: [PROBE] })).ticker.compose.environment?.WAKE_URLS, "http://airlock:9997/healthz");
   assert.deepEqual(Object.keys(t.airlock.compose.environment ?? {}).sort(), ["AIRLOCK_DIR", "DATABASE_URL", "MESH_URL", "ORIGIN", "PRONTO_DEPLOYMENT"]);
   assert.deepEqual(t.airlock.dockerfile.cmd, [
     "run", "--frozen", "--unstable-worker-options", "--allow-net=database:5432,airlock-mesh:3500,0.0.0.0:9997",
@@ -289,31 +287,6 @@ Deno.test("an effect places the airlock and its daprd, and the ticker and clock 
   assert.deepEqual(networks.value, { airlock: { internal: true }, "airlock-out": { internal: true }, "airlock-wake": { internal: true }, "airlock-egress": {} });
 });
 
-Deno.test("ledger upgrades require current interpreters and finish before schema readers start", async () => {
-  for (const effectInterpreters of [undefined, ""]) {
-    const refused = await evaluated(cluster({ effects: [PROBE], effectInterpreters }, {}));
-    assert.equal(refused.ok, false);
-    assert.match(refused.stderr, /effectInterpreters|airlock-upgrade/);
-  }
-  for (const pgroll of [{}, { "01_a": { operations: [] } }] as NonNullable<State["pgroll"]>[]) {
-    const got = await exported({ effects: [PROBE], pgroll }, "surface.targets", { auth: true, capture: true });
-    assert.equal(got.ok, true, got.stderr);
-    const t = got.value;
-    const upgrade = t["airlock-upgrade"];
-    assert.deepEqual(upgrade.dockerfile.entrypoint, ["psql"]);
-    assert.ok(upgrade.dockerfile.cmd.includes("--single-transaction"));
-    assert.ok(upgrade.dockerfile.cmd.includes("--set=ON_ERROR_STOP=1"));
-    assert.deepEqual(upgrade.compose.depends_on.database, { condition: "service_healthy" });
-    assert.equal(upgrade.compose.depends_on.migrate, undefined);
-    if (Object.keys(pgroll).length) {
-      assert.deepEqual(t.migrate.compose.depends_on["airlock-upgrade"], { condition: "service_completed_successfully" });
-    }
-    for (const reader of ["crud", "electric", "auth", "conduit", "airlock"]) {
-      assert.deepEqual(t[reader].compose.depends_on["airlock-upgrade"], { condition: "service_completed_successfully" }, reader);
-    }
-  }
-});
-
 // Every other service stands on the default network, so none of the airlock's
 // may: one there could call the daprd's bindings API, which performs an effect
 // with no claim and no ledger row.
@@ -335,7 +308,7 @@ Deno.test("the airlock reaches the world only through its daprd, which goes out 
   assert.deepEqual(on("database"), { default: { aliases: ["database"] }, airlock: { aliases: ["database"] } });
   for (const n of ["crud", "caddy", "electric", "launch"]) assert.deepEqual(on(n), { default: { aliases: [n] } }, n);
   assert.deepEqual(joined("airlock-egress"), ["airlock-mesh"]);
-  assert.deepEqual(joined("default").filter((n) => n.startsWith("airlock")), ["airlock-upgrade"]);
+  assert.deepEqual(joined("default").filter((n) => n.startsWith("airlock")), []);
 });
 
 Deno.test("a step taking the airlock's digits is refused only where an effect is declared", async () => {
@@ -963,7 +936,9 @@ Deno.test("RisingWave deployment selects its pinned internal service and ships t
       assert.equal(risingwave.compose.ports, undefined);
       assert.equal(compute.compose.depends_on.risingwave.condition, "service_healthy");
       assert.equal(compute.compose.environment.RISINGWAVE_URL, "http://risingwave:4566");
-      assert.deepEqual(transform.dockerfile.cmd, ["streams", "--no-api", "-r", "/cdc-trace.yaml", "/durable-retry.yaml"]);
+      assert.deepEqual(transform.dockerfile.cmd, ["streams", "--no-api"]);
+      assert.equal(transform.compose.manual, true);
+      assert.equal(got.value.conduit.compose.manual, true);
       assert.equal(transform.compose.environment.COMPUTE_GROUP, undefined);
     } else {
       assert.equal(risingwave, undefined);
@@ -977,7 +952,7 @@ Deno.test("RisingWave deployment selects its pinned internal service and ships t
 
 Deno.test("an AI effect or capability turns on the tsbifrost gateway on airlock-out", async () => {
   const got = await exported(
-    { effects: [{ name: "draft", ai: "text", tier: "cheap" }], effectInterpreters: "SELECT 1;" },
+    { effects: [{ name: "draft", ai: "text", tier: "cheap" }] },
     "surface.targets",
     { ai: { text: ["device", "cheap", "heavy"], image: ["device", "cheap", "heavy"] } },
   );
@@ -997,7 +972,7 @@ Deno.test("an AI effect or capability turns on the tsbifrost gateway on airlock-
   // Codex: a dev model naming its environment reached a gateway never handed
   // the variable, which called the default whatever the launch set.
   const named = await exported(
-    { effects: [{ name: "draft", ai: "text", tier: "cheap" }], effectInterpreters: "SELECT 1;" },
+    { effects: [{ name: "draft", ai: "text", tier: "cheap" }] },
     "surface.targets.tsbifrost.compose.environment",
     { ai: { text: ["cheap"] } },
     { config: "config.json", aiEnv: ["TEXT_MODEL", "PRONTO_DEPLOYMENT"] },
@@ -1066,7 +1041,7 @@ Deno.test("bus budgets cap PostgreSQL slots, configure Redis noeviction, and rec
   const args = await evaluated("#PostgresArgs");
   assert.equal(args.ok, true, args.stderr);
   assert.ok(args.value.includes("max_slot_wal_keep_size=1GB"), JSON.stringify(args.value));
-  const got = await exported({ pipelines: [{ name: "p", file: "p.yaml" }] }, "surface.targets");
+  const got = await exported({ pipelines: [{ name: "p", file: "p.yaml", group: "p" }] }, "surface.targets");
   assert.equal(got.ok, true, got.stderr);
   const t = got.value;
   assert.match(t.redis.entrypoint.do, /--maxmemory .* --maxmemory-policy noeviction/);
@@ -1145,7 +1120,7 @@ Deno.test("caddy host entrypoint writes etags under comma and bracketed HTTP roo
 // ls over *.yaml failed with no_matches_found on an empty subscriptions
 // directory and misparsed wax metacharacters in the directory path.
 Deno.test("mesh-events host entrypoint accepts empty and bracketed subscription directories", async () => {
-  const got = await exported({}, "surface.targets[\"mesh-events\"].entrypoint.do", { capture: true });
+  const got = await exported({ pipelines: [{ name: "p", file: "p.yaml", group: "p" }] }, "surface.targets[\"mesh-events\"].entrypoint.do");
   assert.equal(got.ok, true, got.stderr);
   const work = await Deno.makeTempDir({ prefix: "mecha-mesh-nu-" });
   const bin = `${work}/bin`;

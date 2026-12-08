@@ -1,0 +1,73 @@
+{
+  "durability": "tab",
+  "fields": [
+    {
+      "bounds": {
+        "sizeMax": 64
+      },
+      "name": "id",
+      "pk": true,
+      "type": "string",
+      "required": true
+    },
+    {
+      "enum": [
+        "e1m1",
+        "e1m2",
+        "e1m3",
+        "e1m4",
+        "e1m5",
+        "e1m6",
+        "e1m7",
+        "e1m8",
+        "e1m9"
+      ],
+      "name": "map",
+      "type": "string",
+      "required": true
+    },
+    {
+      "enum": [
+        "warmup",
+        "active",
+        "over"
+      ],
+      "name": "status",
+      "type": "string",
+      "required": true
+    },
+    {
+      "bounds": {
+        "intMin": 1,
+        "intMax": 100
+      },
+      "name": "frag_limit",
+      "type": "int32",
+      "required": true
+    },
+    {
+      "bounds": {
+        "intMin": 0
+      },
+      "name": "frags_us",
+      "type": "int32",
+      "required": true
+    },
+    {
+      "bounds": {
+        "intMin": 0
+      },
+      "name": "frags_them",
+      "type": "int32",
+      "required": true
+    },
+    {
+      "bounds": {
+        "sizeMax": 32
+      },
+      "name": "winner",
+      "type": "string",
+      "required": false
+    }
+  ]
+}

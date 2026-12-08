@@ -574,7 +574,7 @@
           "dir": ".",
           "outs": {
             "globs": [
-              "shell/shell.yaml",
+              ".pronto/shell/**",
               "shell/screens/arena.html",
               "shell/screens/arena.css",
               "shell/screens/lobby.html",
@@ -589,7 +589,7 @@
           "dir": ".",
           "outs": {
             "globs": [
-              "docker/Caddyfile"
+              ".pronto/docker/Caddyfile"
             ],
             "exclude": []
           }
@@ -604,8 +604,14 @@
               "shell/shell.css",
               "shell/boot.js",
               "offline-first-sw.js",
-              "shell/shell.yaml",
-              "shell/shell.json",
+              ".pronto/shell/index.json",
+              ".pronto/shell/schema/frag.json",
+              ".pronto/shell/schema/match.json",
+              ".pronto/shell/schema/player.json",
+              ".pronto/shell/routes/arena.json",
+              ".pronto/shell/routes/lobby.json",
+              ".pronto/shell/seed/match.jsonl",
+              ".pronto/shell/seed/player.jsonl",
               "shell/design.css",
               "shell/screens/arena.html",
               "shell/screens/arena.css",
@@ -1527,12 +1533,14 @@
               "brief.html",
               "journal.html",
               "ir.html",
-              "ir/card.css",
+              ".pronto/ir/card.css",
+              ".pronto/ir/cards.js",
+              ".pronto/ir/cards.json",
               "acceptance.md",
               "DESIGN.md",
-              "ir/neighbourhood-app.svg",
-              "ir/neighbourhood-arena.svg",
-              "ir/neighbourhood-lobby.svg",
+              ".pronto/ir/neighbourhood-app.svg",
+              ".pronto/ir/neighbourhood-arena.svg",
+              ".pronto/ir/neighbourhood-lobby.svg",
               "journal/2026-10-28-cloudflare-arena.png",
               "robots.txt",
               "sitemap.xml"
@@ -1696,7 +1704,7 @@
       "dir": ".",
       "outs": {
         "globs": [
-          "shell/shell.yaml",
+          ".pronto/shell/**",
           "shell/screens/arena.html",
           "shell/screens/arena.css",
           "shell/screens/lobby.html",
@@ -1711,7 +1719,7 @@
       "dir": ".",
       "outs": {
         "globs": [
-          "docker/Caddyfile"
+          ".pronto/docker/Caddyfile"
         ],
         "exclude": []
       }
@@ -1726,8 +1734,14 @@
           "shell/shell.css",
           "shell/boot.js",
           "offline-first-sw.js",
-          "shell/shell.yaml",
-          "shell/shell.json",
+          ".pronto/shell/index.json",
+          ".pronto/shell/schema/frag.json",
+          ".pronto/shell/schema/match.json",
+          ".pronto/shell/schema/player.json",
+          ".pronto/shell/routes/arena.json",
+          ".pronto/shell/routes/lobby.json",
+          ".pronto/shell/seed/match.jsonl",
+          ".pronto/shell/seed/player.jsonl",
           "shell/design.css",
           "shell/screens/arena.html",
           "shell/screens/arena.css",
@@ -2649,12 +2663,14 @@
           "brief.html",
           "journal.html",
           "ir.html",
-          "ir/card.css",
+          ".pronto/ir/card.css",
+          ".pronto/ir/cards.js",
+          ".pronto/ir/cards.json",
           "acceptance.md",
           "DESIGN.md",
-          "ir/neighbourhood-app.svg",
-          "ir/neighbourhood-arena.svg",
-          "ir/neighbourhood-lobby.svg",
+          ".pronto/ir/neighbourhood-app.svg",
+          ".pronto/ir/neighbourhood-arena.svg",
+          ".pronto/ir/neighbourhood-lobby.svg",
           "journal/2026-10-28-cloudflare-arena.png",
           "robots.txt",
           "sitemap.xml"

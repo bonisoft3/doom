@@ -38,7 +38,7 @@ Deno.test("identity and SQL checks read generation without permission to evaluat
   try {
     await Deno.mkdir(`${app}/.pronto`);
     const row = { name: "Row", table: "row", id: "0xc75ee275aaa2d971", fields: [{ name: "id", type: "text", ordinal: 1 }] };
-    await Deno.writeTextFile(`${app}/.pronto/identity.json`, JSON.stringify(identitiesOf([row])));
+    await Deno.writeTextFile(`${app}/identity.json`, JSON.stringify(identitiesOf([row])));
     await Deno.writeTextFile(`${app}/.pronto/check-inputs.json`, JSON.stringify({
       ...inputs,
       entities: { Row: row },
@@ -125,5 +125,41 @@ app: state: cortex: root: {
     const invalid = await cue(["export", "-", "-e", "app"], source);
     assert.equal(invalid.success, false, required);
     assert.match(invalid.stderr, new RegExp(required));
+  }
+});
+
+Deno.test("collectFlagFindings exempts only the declared generated flag bootstrap step", async () => {
+  const { collectFlagFindings, generatedFlagMigrationPath } = await import("./check-sql.ts");
+  const app = await Deno.makeTempDir();
+  try {
+    await Deno.mkdir(`${app}/.pronto/database/migrations`, { recursive: true });
+    assert.equal(await generatedFlagMigrationPath(app, undefined), null);
+    assert.equal(await generatedFlagMigrationPath(app, ["banner"]), ".pronto/database/migrations/009_flags.sql");
+    const m009 = ".pronto/database/migrations/009_flags.sql";
+    const m020 = ".pronto/database/migrations/020_flags.sql";
+    const m025 = ".pronto/database/migrations/025_flags.sql";
+    for (const rel of [m009, m020, m025]) {
+      await Deno.writeTextFile(`${app}/${rel}`, "SELECT pronto_flags.value('undeclared');\n");
+    }
+    // Without flagDefinitions (flags === undefined), even 009_flags.sql and 025_flags.sql are checked.
+    assert.deepEqual(
+      (await collectFlagFindings(app, [m009, m025], undefined)).map((f) => f.path),
+      [m009, m025],
+    );
+    // With default placement (009_flags.sql), only 009_flags.sql is exempted; 025_flags.sql is still checked.
+    assert.deepEqual(
+      (await collectFlagFindings(app, [m009, m025], ["banner"])).map((f) => f.path),
+      [m025],
+    );
+    // With placed flags (020_flags.sql), only 020_flags.sql is exempted; 009_flags.sql and 025_flags.sql are checked.
+    await Deno.writeTextFile(`${app}/.pronto/cluster.json`, JSON.stringify({ steps: { flags: "020_flags.sql" } }));
+    assert.equal(await generatedFlagMigrationPath(app, undefined), null);
+    assert.equal(await generatedFlagMigrationPath(app, ["banner"]), m020);
+    assert.deepEqual(
+      (await collectFlagFindings(app, [m009, m020, m025], ["banner"])).map((f) => f.path),
+      [m009, m025],
+    );
+  } finally {
+    await Deno.remove(app, { recursive: true });
   }
 });

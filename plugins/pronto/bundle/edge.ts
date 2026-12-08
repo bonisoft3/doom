@@ -39,6 +39,7 @@ import { databaseScript, writeEdgeSsr } from './edge-ssr.ts'
 import { realmDocumentsOf, subdomainRealmsOf } from './edge-templates.ts'
 import { type Reducers, renderMachines } from './edge-machines.ts'
 import { type MechaReducerMachine, timed } from '../mecha-reducer.ts'
+import { loadShell } from '../load-shell.ts'
 import { computationPackages } from './compute.ts'
 import { writeEdgeCompute } from './edge-compute.ts'
 import { writeEdgeReader } from './edge-reader.ts'
@@ -123,7 +124,8 @@ async function run(cmd: string, args: string[], cwd?: string, env?: Record<strin
   if (!r.success) fail(`${cmd} ${args.join(' ')} exited ${r.code}`)
 }
 
-const shell = JSON.parse(await Deno.readTextFile(path.join(app, 'shell/shell.json'))) as {
+const shell = await loadShell(app, { inlineSeed: false }) as {
+  auth?: { guests?: boolean }
   app?: string
   native?: string[]
   ai?: Record<string, unknown>
@@ -179,7 +181,7 @@ const drains = clustered ? await clusterDrains(path.join(app, '.pronto/cluster.j
 // Asked before anything is cleared: a refused release leaves the last one's output standing.
 const seedOut = await new Deno.Command('cue', { args: ['export', '.', '-e', EDGE_CAPABILITIES_CUE, '--out', 'json'], cwd: app, stdout: 'piped', stderr: 'inherit' }).output()
 if (!seedOut.success) fail('cue export of code.capabilities failed')
-const { assets, seedBlobs, blobs, images, signIn, admin, recovery, events } = JSON.parse(new TextDecoder().decode(seedOut.stdout)) as { assets: { manifest: string; origin: string } | null; seedBlobs: { dir: string } | null; blobs: boolean; images: { sourceBucket?: string; plan: 'free' | 'paid' } | null; signIn: Record<string, { client?: string; issuer?: string; scope?: string; params?: string; credential?: true }>; admin: {emails: string[]; membership: {table: string; group: string; user: string}; conversions?: boolean} | null; recovery: { delaySeconds: number; codes?: boolean } | null; events: boolean }
+const { assets, seedBlobs, blobs, images, signIn, admin, recovery, events } = JSON.parse(new TextDecoder().decode(seedOut.stdout)) as { assets: { manifest: string; origin: string } | null; seedBlobs: { dir: string } | null; blobs: boolean; images: { sourceBucket?: string; plan: 'free' | 'paid' } | null; signIn: Record<string, { client?: string; issuer?: string; scope?: string; params?: string; credential?: true }>; admin: {emails: string[]; membership: {table: string; group: string; user: string}; conversions?: boolean; flags?: boolean} | null; recovery: { delaySeconds: number; codes?: boolean } | null; events: boolean }
 const routeScreens: Record<string, string> = {}
 for (const { files } of shell.routes ?? []) routeScreens[files.html] = await Deno.readTextFile(path.join(app, files.html))
 const imagePlan = imagePlanRefusal(routeScreens, images)
@@ -212,6 +214,12 @@ out = await Deno.realPath(out)
 // The object reads its deployment's section of the config.json it is built
 // with: its providers and broker, and which effects it reaches.
 await Deno.copyFile(path.join(app, 'config.json'), path.join(out, 'src/config.json'))
+if (clustered) await Deno.copyFile(path.join(app, '.pronto/flags-release'), path.join(out, 'flags-release'))
+const hasFlags = deployment.section.flags !== undefined
+if (hasFlags) {
+  await Deno.writeTextFile(path.join(out, "src/flags-store.json"), JSON.stringify(await Deno.readTextFile(new URL("../flags/store.sql", import.meta.url))))
+  await Deno.copyFile(path.join(app, "flags.flagd.json"), path.join(out, "src/flags.flagd.json"))
+}
 if (eventsOf) await Deno.writeTextFile(path.join(out, 'src/events.json'), JSON.stringify(eventsOf))
 // The app's DuckDB query Worker, for its computations and its Admin.
 const { compute, queries } = clustered
@@ -304,7 +312,7 @@ async function assetlinksApkKeyHashes(publicDir: string): Promise<string> {
   return [...hashes].join(',')
 }
 
-if (admin) await writeEdgeAdmin(publicDir)
+if (admin) await writeEdgeAdmin(publicDir, admin.flags)
 
 const androidApkKeyHashes = Deno.env.get('ANDROID_APK_KEY_HASHES') ?? await assetlinksApkKeyHashes(publicDir)
 const nativeSchemes = Deno.env.get('NATIVE_SCHEMES') ?? ((shell.native || androidApkKeyHashes !== '') && shell.app ? shell.app : '')
@@ -403,14 +411,14 @@ const cluster = path.join(mecha, 'packages/mecha-browser')
 // The cluster uses its Deno pins, independently of the surrounding npm workspace.
 await run(Deno.execPath(), [
   'run', '-A', '--no-config', '--import-map', path.join(cluster, 'cluster.deno.json'), '--lock', path.join(cluster, 'deno.lock'), '--frozen',
-  path.join(here, 'pgdata.ts'), app, '--mecha', mecha, '--out', path.join(out, 'pgdata'), '--pgroll', pgroll,
+  path.join(here, 'pgdata.ts'), app, '--mecha', mecha, '--out', path.join(out, 'pgdata'), '--pgroll', pgroll, '--pglite', pglite, '--deployment', deployment.name,
   ...(flags['--derived'] ? ['--derived', path.resolve(flags['--derived'])] : []),
   ...(flags['--from'] ? ['--from', path.resolve(flags['--from'])] : []),
 ], undefined, { DENO_NO_PACKAGE_JSON: '1' })
 
 // What a publish hands a directory the object kept: the scripts a directory
 // is built from (edge-scripts.ts), in the order it applies them.
-const release = await releaseScripts(app, mecha, shell.migrations, JSON.parse(new TextDecoder().decode(pgrollOut.stdout)), await clusterSteps(path.join(app, '.pronto/cluster.json')))
+const release = await releaseScripts(app, mecha, shell.migrations, JSON.parse(new TextDecoder().decode(pgrollOut.stdout)), await clusterSteps(path.join(app, '.pronto/cluster.json')), hasFlags)
 await Deno.writeTextFile(path.join(out, 'migrations.json'), JSON.stringify(release.scripts))
 
 // The app's machines and functions: the migration declared each over an engine
@@ -473,7 +481,7 @@ if (recovery) await Deno.writeTextFile(path.join(out, 'src/recovery.json'), JSON
 const eventsCode = eventsRelease(eventsOf, entrySpecifier(out, path.join(here, 'edge-events.ts')), entrySpecifier(out, path.join(mecha, 'services/lake/event.ts')))
 await Deno.writeTextFile(path.join(out, 'src/index.ts'), clusterEntry({
   out, name, mecha, omnishell, app, blobs, eventsCode, admin: admin ?? undefined, recovery: recovery ?? undefined, compute, reader, hatches, containerHatches, raster, clock, shell, drains, realmDocuments, subdomainArgs, iceServers,
-  machines: Object.keys(reducers).length > 0, functions: Object.keys(functions).length > 0, effects: withEffects,
+  flags: hasFlags, machines: Object.keys(reducers).length > 0, functions: Object.keys(functions).length > 0, effects: withEffects,
 }))
 await Deno.writeTextFile(path.join(out, 'wrangler.jsonc'), JSON.stringify({
   name,

@@ -34,10 +34,11 @@ import {
   strictQuery,
   subsetParams,
 } from "./where.ts";
+import { authorizeStoredDocument } from "./blob-read.ts";
 import { type Provider } from "./oidc.ts";
 import { liveHandler } from "./live.ts";
 import { deploymentProviders } from "./deployment.ts";
-import { AUTH_TABLES, EVOLVE_AUTH_TABLES, prepareAuthTables, LINK_PER_PROVIDER, sealAuthTables, STAMP_EFFECTS } from "./schema.ts";
+import { AUTH_TABLES, EVOLVE_AUTH_TABLES, prepareAuthTables, LINK_PER_PROVIDER, sealAuthTables, ENSURE_EFFECT_TRIGGER, EFFECT_STAMP_FUNCTION } from "./schema.ts";
 export { androidOrigins, nativeSchemesFrom, REFRESH_TOKEN_TTL_S, shapeWhere };
 
 function required(name: string): string {
@@ -62,32 +63,60 @@ const DEV_DOOR = "https://localhost:*";
  * ceremony with a 401; so is one no ceremony's origin can equal. DEV_DOOR
  * stands for localhost.
  */
-export function admittedOrigin(rpId: string, origin: string): string {
+export function admittedOrigin(rpId: string, origin: string, name = "WEBAUTHN_ORIGIN"): string {
   if (origin === DEV_DOOR) {
     if (rpId === "localhost") return origin;
     throw new Error(
-      `WEBAUTHN_ORIGIN is the dev door ${DEV_DOOR}, which serves only WEBAUTHN_RP_ID=localhost; ` +
-        `set WEBAUTHN_ORIGIN to the origin ${rpId}'s pages are served from`,
+      `${name} is the dev door ${DEV_DOOR}, which serves only WEBAUTHN_RP_ID=localhost; ` +
+        `set ${name} to the origin ${rpId}'s pages are served from`,
     );
   }
   // A ceremony's origin is bare, scheme://host[:port], and WebAuthn runs only
   // in a secure context: https, or http on localhost.
   const url = new URL(origin);
   if (url.origin !== origin) {
-    throw new Error(`WEBAUTHN_ORIGIN ${origin} is not an origin, which no ceremony's equals; set it to ${url.origin}`);
+    throw new Error(`${name} ${origin} is not an origin, which no ceremony's equals; set it to ${url.origin}`);
   }
-  if (url.protocol !== "https:" && url.hostname !== "localhost") {
-    throw new Error(`WEBAUTHN_ORIGIN ${origin} is not https, where no browser makes a ceremony`);
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && url.hostname === "localhost")) {
+    throw new Error(`${name} ${origin} is not https, where no browser makes a ceremony`);
   }
   if (url.hostname === rpId || url.hostname.endsWith(`.${rpId}`)) return origin;
   throw new Error(
-    `WEBAUTHN_ORIGIN ${origin} is not on WEBAUTHN_RP_ID ${rpId}, so no ceremony made there verifies; ` +
+    `${name} ${origin} is not on WEBAUTHN_RP_ID ${rpId}, so no ceremony made there verifies; ` +
       `set WEBAUTHN_RP_ID to the domain its pages are served under`,
   );
 }
 
+export function admittedOrigins(rpId: string, primary: string, raw?: string | readonly string[]): ReadonlyMap<string, string> {
+  const sites = new Map<string, string>();
+  const register = (origin: string) => {
+    const url = new URL(origin);
+    if (primary === DEV_DOOR && url.hostname === "localhost" && url.protocol !== "https:") {
+      throw new Error(`${origin} conflicts with ${DEV_DOOR}`);
+    }
+    const hosts = [url.host];
+    if (!url.port) hosts.push(`${url.hostname}:${url.protocol === "https:" ? 443 : 80}`);
+    for (const host of hosts) {
+      const previous = sites.get(host);
+      if (previous && previous !== origin) throw new Error(`Host ${host} matches both ${previous} and ${origin}`);
+      sites.set(host, origin);
+    }
+  };
+  if (admittedOrigin(rpId, primary) !== DEV_DOOR) register(primary);
+  const entries = typeof raw === "string" ? raw.split(",") : raw ?? [];
+  for (const entry of entries) {
+    const origin = entry.trim();
+    if (!origin) continue;
+    if (origin === DEV_DOOR) throw new Error(`only WEBAUTHN_ORIGIN may name ${DEV_DOOR}`);
+    register(admittedOrigin(rpId, origin, "WEBAUTHN_ORIGINS entry"));
+  }
+  return sites;
+}
+
 const RP_ID = required("WEBAUTHN_RP_ID");
-const ORIGIN = admittedOrigin(RP_ID, required("WEBAUTHN_ORIGIN"));
+const ORIGIN = required("WEBAUTHN_ORIGIN");
+const ORIGINS = Deno.env.get("WEBAUTHN_ORIGINS");
+const SITES = admittedOrigins(RP_ID, ORIGIN, ORIGINS);
 const ANDROID_ORIGINS = androidOrigins(Deno.env.get("ANDROID_APK_KEY_HASHES"));
 const NATIVE_SCHEMES = nativeSchemesFrom(Deno.env.get("NATIVE_SCHEMES"));
 const PROVIDERS = await deploymentProviders(Deno.env.toObject());
@@ -106,19 +135,26 @@ const ENV_RECOVERY = resolveRecoveryConfig({
  * it forwards; a Host other than localhost leaves DEV_DOOR itself, which no
  * page's origin equals.
  */
-export function ceremonyOrigin(configured: string, host: string | null): string {
+export function ceremonyOrigin(configured: string, host: string | null, sites?: ReadonlyMap<string, string>): string {
+  const site = host === null ? undefined : sites?.get(host.toLowerCase());
+  if (site !== undefined) return site;
   if (configured !== DEV_DOOR) return configured;
   return host !== null && /^localhost(:\d+)?$/.test(host) ? `https://${host}` : configured;
 }
 
 /**
  * The origin a page the door served has, which its cookies and same-origin
- * checks are for. A configured origin is exact. Behind the dev door the Host
- * forwarded names it: localhost, or a container network's one-label name such
- * as `caddy`, where a stack's own browser reaches the door, though no passkey
- * on localhost verifies there. A dotted Host leaves DEV_DOOR itself.
+ * checks are for. A further origin (WEBAUTHN_ORIGINS) is the one
+ * whose host the request's Host names exactly, for a door serving several
+ * sites by Host; any other Host leaves the configured origin. A configured
+ * origin is exact. Behind the dev door the Host forwarded names it: localhost,
+ * or a container network's one-label name such as `caddy`, where a stack's own
+ * browser reaches the door, though no passkey on localhost verifies there. A
+ * dotted Host leaves DEV_DOOR itself.
  */
-export function doorOrigin(configured: string, host: string | null): string {
+export function doorOrigin(configured: string, host: string | null, sites?: ReadonlyMap<string, string>): string {
+  const site = host === null ? undefined : sites?.get(host.toLowerCase());
+  if (site !== undefined) return site;
   if (configured !== DEV_DOOR) return configured;
   return host !== null && /^[a-z0-9-]+(:\d+)?$/.test(host) ? `https://${host}` : configured;
 }
@@ -128,8 +164,9 @@ export function ceremonyOrigins(
   configured: string,
   host: string | null,
   android: readonly string[] = ANDROID_ORIGINS,
+  sites?: ReadonlyMap<string, string>,
 ): string[] {
-  return [ceremonyOrigin(configured, host), ...android];
+  return [ceremonyOrigin(configured, host, sites), ...android];
 }
 
 // A shape token outlives one long-poll cycle and little else: Electric holds a
@@ -142,29 +179,45 @@ const SHAPE_TOKEN_TTL_S = 900;
 // unhandled rejection that ends the process. An array is read as JSON instead.
 export const sql = postgres(DATABASE_URL, { fetch_types: false, connection: { statement_timeout: STATEMENT_TIMEOUT_MS } });
 
+const AUTH_SCHEMA_VERSION = 1;
+
+async function upgradeAuthSchema(tx: postgres.TransactionSql): Promise<void> {
+  await tx.unsafe(prepareAuthTables(AUTH_TABLES));
+  await tx.unsafe(EVOLVE_AUTH_TABLES);
+  await tx`ALTER TABLE mecha_auth.identity_link ADD COLUMN IF NOT EXISTS issuer text`;
+  // A legacy provider label may have named any issuer. Its owner must supply
+  // that issuer before these accounts can safely accept another sign-in.
+  const [legacy] = await tx`SELECT EXISTS (SELECT 1 FROM mecha_auth.identity_link WHERE issuer IS NULL) AS unassigned`;
+  if (legacy.unassigned) throw new Error("identity_link has unassigned issuers: add and populate its issuer column from the original identity provider before starting auth");
+  await tx`ALTER TABLE mecha_auth.identity_link ALTER COLUMN issuer SET NOT NULL`;
+  await tx`DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint c
+      JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+      WHERE c.conrelid = 'mecha_auth.identity_link'::regclass AND c.contype = 'p' AND a.attname = 'issuer') THEN
+      ALTER TABLE mecha_auth.identity_link DROP CONSTRAINT identity_link_pkey;
+      ALTER TABLE mecha_auth.identity_link ADD PRIMARY KEY (provider, issuer, sub);
+    END IF;
+  END $$`;
+  await tx.unsafe(LINK_PER_PROVIDER);
+  await tx.unsafe(EFFECT_STAMP_FUNCTION);
+}
+
 export async function migrate(): Promise<void> {
-  // One instance at a time: replicas starting together (a rollout) would race
-  // each step below. Where the tables live and why: schema.ts.
   await sql.begin(async (tx) => {
     await tx`SELECT pg_advisory_xact_lock(hashtext('mecha auth: migrate'))`;
-    await tx.unsafe(prepareAuthTables(AUTH_TABLES));
-    await tx.unsafe(EVOLVE_AUTH_TABLES);
-    await tx`ALTER TABLE mecha_auth.identity_link ADD COLUMN IF NOT EXISTS issuer text`;
-    // A legacy provider label may have named any issuer. Its owner must supply
-    // that issuer before these accounts can safely accept another sign-in.
-    const [legacy] = await tx`SELECT EXISTS (SELECT 1 FROM mecha_auth.identity_link WHERE issuer IS NULL) AS unassigned`;
-    if (legacy.unassigned) throw new Error("identity_link has unassigned issuers: add and populate its issuer column from the original identity provider before starting auth");
-    await tx`ALTER TABLE mecha_auth.identity_link ALTER COLUMN issuer SET NOT NULL`;
-    await tx`DO $$ BEGIN
-      IF NOT EXISTS (SELECT 1 FROM pg_constraint c
-        JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
-        WHERE c.conrelid = 'mecha_auth.identity_link'::regclass AND c.contype = 'p' AND a.attname = 'issuer') THEN
-        ALTER TABLE mecha_auth.identity_link DROP CONSTRAINT identity_link_pkey;
-        ALTER TABLE mecha_auth.identity_link ADD PRIMARY KEY (provider, issuer, sub);
-      END IF;
-    END $$`;
-    await tx.unsafe(LINK_PER_PROVIDER);
-    await tx.unsafe(STAMP_EFFECTS);
+    await tx`SET LOCAL pgroll.no_inferred_migrations = 'TRUE'`;
+    const [ledger] = await tx`SELECT to_regclass('mecha_auth.schema_migrations') IS NOT NULL AS present`;
+    const version = ledger.present
+      ? (await tx`SELECT coalesce(max(version), 0) AS version FROM mecha_auth.schema_migrations`)[0].version
+      : 0;
+    if (version < AUTH_SCHEMA_VERSION) {
+      await upgradeAuthSchema(tx);
+      if (!ledger.present) await tx`CREATE TABLE mecha_auth.schema_migrations (version integer PRIMARY KEY)`;
+      await tx`INSERT INTO mecha_auth.schema_migrations VALUES (${AUTH_SCHEMA_VERSION})`;
+    }
+    await tx`INSERT INTO mecha.rls_exempt VALUES ('mecha_auth.schema_migrations', 'the private auth migration ledger')
+      ON CONFLICT DO NOTHING`;
+    await tx.unsafe(ENSURE_EFFECT_TRIGGER);
     await tx.unsafe(sealAuthTables(AUTH_TABLES));
   });
 }
@@ -254,6 +307,21 @@ async function subjectOf(req: Request): Promise<Subject> {
   return { claims };
 }
 
+// A program with row permissions narrower than scope_id can name the one
+// equality its reader's stream may carry. Missing and denied are different:
+// only a schema without the hook uses the ordinary tenancy floor.
+export function rowWhere(column: string, value: string): string {
+  return `${column} = '${value.replaceAll("'", "''")}'`;
+}
+
+async function restrictedShape(table: string, claims: unknown): Promise<string | null | undefined> {
+  const [hook] = await sql`SELECT to_regprocedure('public.app_shape_key(text,jsonb)') IS NOT NULL AS installed`;
+  if (!hook.installed) return undefined;
+  const [result] = await sql`SELECT public.app_shape_key(${table}, ${JSON.stringify(claims ?? {})}::text::jsonb) AS key`;
+  const key = result.key;
+  return key && validTable(key.column) && typeof key.value === "string" ? rowWhere(key.column, key.value) : null;
+}
+
 // Mints one token per shape, so a token names the table it was issued for and
 // carries no reach beyond it.
 async function shapeToken(req: Request): Promise<Response> {
@@ -272,7 +340,9 @@ async function shapeToken(req: Request): Promise<Response> {
   // A shape carries the floor and nothing above it, unless the table states
   // its reach. Both need a session: it is the permissive layer above the
   // floor that keeps anon out of a table on the CRUD path.
-  let where = await reachWhere(sub, body.table);
+  const restricted = await restrictedShape(body.table, subject.claims);
+  if (restricted === null) return jsonError(403, "table not authorized");
+  let where = restricted ?? await reachWhere(sub, body.table);
   if (where === null) {
     const [scope, scopes] = await Promise.all([tableScope(body.table), subjectScopes(sub)]);
     if (!scope.floored) {
@@ -291,7 +361,10 @@ async function shapeToken(req: Request): Promise<Response> {
     table: body.table,
     where,
     sub,
-    exp: Math.floor(Date.now() / 1000) + SHAPE_TOKEN_TTL_S,
+    ...(restricted !== undefined ? { authority: {
+      iss: subject.claims.iss, sub, role: subject.claims.role, acr: subject.claims.acr, amr: subject.claims.amr,
+    } } : {}),
+    exp: Math.min(Number(subject.claims.exp), Math.floor(Date.now() / 1000) + SHAPE_TOKEN_TTL_S),
   });
   // `where` goes back so the client sends exactly what was authorized: the
   // check below is equality, and a client that rebuilds the string differently
@@ -402,6 +475,12 @@ async function judgeShape(method: string | null, forwarded: string | null, authH
   const get = (key: string) => params.get(key)?.[0] ?? null;
   // A missing parameter is not a matching one. `??` would let an absent `where`
   // read as authorized against a claim that named a predicate.
+  const target = get("table");
+  if (!validTable(target)) return jsonError(403, "table not authorized");
+  const restricted = await restrictedShape(target, claims?.authority);
+  if (restricted !== undefined && (!restricted || claims?.typ !== "shape" || restricted !== claims.where)) {
+    return jsonError(403, "table not authorized");
+  }
   if (!authHeader) {
     const table = get("table");
     if (!validTable(table) || get("where") !== PUBLIC_WHERE || !(await isAnonPublicTable(table))) {
@@ -471,9 +550,11 @@ const live = ELECTRIC_URL
   : null;
 
 export type AuthHandlerOptions = {
+  eventsUrl?: string;
   admin?: AdminPolicy;
   rpId?: string;
   origin?: string;
+  origins?: string | readonly string[];
   androidApkKeyHashes?: string | readonly string[];
   nativeSchemes?: string | readonly string[];
   providers?: Record<string, Provider>;
@@ -481,9 +562,12 @@ export type AuthHandlerOptions = {
   recovery?: RecoveryConfig;
 };
 
-function coreFor(opts: AuthHandlerOptions) {
+export function coreFor(opts: AuthHandlerOptions) {
   const rpId = opts.rpId ?? RP_ID;
-  const configured = opts.origin !== undefined ? admittedOrigin(rpId, opts.origin) : ORIGIN;
+  const configured = opts.origin ?? ORIGIN;
+  const sites = rpId === RP_ID && configured === ORIGIN && opts.origins === undefined
+    ? SITES
+    : admittedOrigins(rpId, configured, opts.origins ?? ORIGINS);
   const android = opts.androidApkKeyHashes !== undefined ? androidOrigins(opts.androidApkKeyHashes) : ANDROID_ORIGINS;
   const recovery = opts.recovery
     ? resolveRecoveryConfig({
@@ -498,11 +582,18 @@ function coreFor(opts: AuthHandlerOptions) {
     : ENV_RECOVERY;
   return authCore({
     db: authDb,
+    publishFlagEvent: async (event) => {
+      const response = await (opts.fetcher ?? fetch)(new URL("/audit", opts.eventsUrl ?? required("AUTH_EVENTS_URL")), {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(event),
+      });
+      if (!response.ok) throw new Error(`flag audit delivery returned ${response.status}`);
+      await response.body?.cancel();
+    },
     admin: opts.admin ?? (Deno.env.get("ADMIN_POLICY") ? JSON.parse(Deno.env.get("ADMIN_POLICY")!) : undefined),
     secret: JWT_SECRET,
     rpId: () => rpId,
-    origin: (req) => doorOrigin(configured, req.headers.get("host")),
-    ceremonyOrigins: (req) => ceremonyOrigins(configured, req.headers.get("host"), android),
+    origin: (req) => doorOrigin(configured, req.headers.get("host"), sites),
+    ceremonyOrigins: (req) => ceremonyOrigins(configured, req.headers.get("host"), android, sites),
     providers: opts.providers ?? PROVIDERS,
     nativeSchemes: opts.nativeSchemes !== undefined ? nativeSchemesFrom(opts.nativeSchemes) : NATIVE_SCHEMES,
     fetcher: opts.fetcher,
@@ -522,6 +613,24 @@ export function createHandler(opts: AuthHandlerOptions = {}): (req: Request) => 
       const answered = auth.route(req);
       if (answered !== null) return await answered;
       if (req.method === "POST" && path === "/auth/shape") return await shapeToken(req);
+      if (req.method === "GET" && path === "/auth/blob/verify") {
+        const path = req.headers.get("x-forwarded-uri") ?? "";
+        const status = await authorizeStoredDocument(req, path, request => auth.route(request)!, async (authorization, objectPath) => {
+          if (!authorization.startsWith("Bearer ")) return false;
+          const claims = await verifyJwt(authorization.slice("Bearer ".length));
+          if (!isSession(claims) || claims.iss !== STACK_ISSUER || claims.guest === true || claims.acr === "0") return false;
+          return await sql.begin(async tx => {
+            const [policy] = await tx`SELECT to_regprocedure('public.blob_read_allowed(text)') IS NOT NULL AS present`;
+            if (!policy.present) return false;
+            await tx`SELECT set_config('request.jwt.claims', ${JSON.stringify(claims)}, true),
+              set_config('app.scopes', array_to_string(public.subject_scopes(${claims.sub}), ','), true)`;
+            await tx`SET LOCAL ROLE app_user`;
+            const [result] = await tx`SELECT public.blob_read_allowed(${objectPath}) AS allowed`;
+            return result.allowed === true;
+          });
+        });
+        return new Response(null, { status, headers: { "cache-control": "private, no-store" } });
+      }
       if (req.method === "GET" && path === "/auth/shape/verify") return await shapeVerify(req);
       if (req.method === "POST" && path === "/auth/shape/live" && live !== null) return await live(req);
       return jsonError(404, "not found");
@@ -536,5 +645,13 @@ export const handler = createHandler();
 
 if (import.meta.main) {
   await migrate();
+  if (core.hasFlagAudit) {
+    const deliver = async () => {
+      try { await core.drainFlagEvents(); }
+      catch (error) { console.error("flag audit delivery will retry", error); }
+      setTimeout(deliver, 30_000);
+    };
+    void deliver();
+  }
   Deno.serve({ hostname: Deno.env.get("SAYT_PLATFORM") === "host" ? "127.0.0.1" : "0.0.0.0", port: Number(Deno.env.get("PORT") || 9999) }, handler);
 }

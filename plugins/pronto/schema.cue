@@ -38,8 +38,7 @@ import (
 #Jessie: string & =~"^([a-z0-9_-]+/)*[a-z0-9_-]+\\.js$"
 
 // A framework step's digits an app may place it at: after the schema's own
-// steps through validations (000-009), below the framework's 800s and the
-// seed at 900.
+// steps (000-009), below the framework's 800s and the seed at 900.
 #StepDigits: string & =~"^(0[1-9][0-9]|[1-7][0-9]{2})$"
 
 // The framework's steps an app's program runs, by name: the defaults unless
@@ -50,15 +49,21 @@ import (
 	code:    _
 	_placed: [if S.code.state.steps != _|_ {S.code.state.steps}, {}][0]
 	_digits: {
-		machines: [if _placed.machines != _|_ {_placed.machines}, "010"][0]
-		actors:   [if _placed.actors != _|_ {_placed.actors}, "016"][0]
-		graphile: [if _placed.graphile != _|_ {_placed.graphile}, "011"][0]
-		airlock:  [if _placed.airlock != _|_ {_placed.airlock}, "012"][0]
-		jobKey:   [if _placed.jobKey != _|_ {_placed.jobKey}, "013"][0]
+		machines:    [if _placed.machines != _|_ {_placed.machines}, "010"][0]
+		flags:       [if _placed.flags != _|_ {_placed.flags}, "009"][0]
+		validations: [if _placed.validations != _|_ {_placed.validations}, "009"][0]
+		functions:   [if _placed.functions != _|_ {_placed.functions}, "009"][0]
+		actors:      [if _placed.actors != _|_ {_placed.actors}, "016"][0]
+		graphile:    [if _placed.graphile != _|_ {_placed.graphile}, "011"][0]
+		airlock:     [if _placed.airlock != _|_ {_placed.airlock}, "012"][0]
+		jobKey:      [if _placed.jobKey != _|_ {_placed.jobKey}, "013"][0]
 	}
 	_ledgerFirst:  true & (_digits.graphile < _digits.airlock)
 	_airlockFirst: true & (_digits.airlock < _digits.jobKey)
 	machines:      "\(_digits.machines)_machines.sql"
+	flags:         "\(_digits.flags)_flags.sql"
+	validations:   "\(_digits.validations)_validations.sql"
+	functions:     "\(_digits.functions)_functions.sql"
 	actors:        "\(_digits.actors)_mecha_actors.sql"
 	graphile:      "\(_digits.graphile)_graphile_worker.sql"
 	airlock:       "\(_digits.airlock)_airlock.sql"
@@ -2237,6 +2242,17 @@ import (
 
 #App: {
 	let A = self
+	flagsRetired?: true
+	flagDefinitions?: {
+		flags: [string]: {
+			state: "ENABLED" | "DISABLED"
+			variants: [string]: _
+			defaultVariant: or([for k, _ in variants {k}])
+			metadata?: {flagSetId?: "client", ...}
+			...
+		}
+		...
+	}
 	_entityFieldNames: {for en, e in A.state.entities {(en): {for f in e.fields {(f.name): true}}}}
 	_targetSet:        {for t in A.meta.targets {(t): true}}
 	_clockSet:         {for c in A.meta.clocks {(c): true}}
@@ -2246,17 +2262,22 @@ import (
 		// children (a `ref` REFERENCES needs its target table emitted first).
 		// Unset = entity declaration order, which must itself be parents-first.
 		entityOrder?: [...string]
-		// Hand-authored SQL beyond the schema vocabulary, as assembly files; the
-		// writer copies each src into services/database/migrations/<name>, and
-		// the name's numeric prefix orders it among the emitted migrations.
+		// Hand-authored SQL beyond the schema vocabulary, as assembly files; each
+		// src sits at a path whose basename equals name, and the name's numeric
+		// prefix orders it among the emitted migrations without copying it into
+		// .pronto/database/migrations/.
 		// Three digits no other startup file holds, then `_`: mecha's cluster
 		// refuses any other name. The app owns 000-799 and its seed at 900;
 		// 800-899 are the framework's steps (mecha's cluster.cue), but for
 		// 802_signals.sql, which a live database applied as the app's signals
 		// and their machines' states stood.
 		// A named baseline keeps its applied bytes; later changes go in state.migrations.
-		rawMigrations?: [...{name: (string & !~"^8") | "802_signals.sql", src: string}]
-		// What a live database's baseline scripts (005-010) were applied with.
+		rawMigrations?: [...{
+			name: (string & !~"^8") | "802_signals.sql"
+			src:  string
+			_sameBase: true & (src == name || strings.HasSuffix(src, "/\(name)"))
+		}]
+		// What a live database's baseline scripts (005 through the machines step) were applied with.
 		// Set once a database outlives a release: those scripts then hold
 		// `entities` alone, since an applied script may never change, and each
 		// later server entity arrives in a pgroll migration of its own,
@@ -2297,15 +2318,23 @@ import (
 		// hold their default digits (#steps). The program writes each step's
 		// three digits; its name keeps the step's suffix, so a release finds it
 		// by name. `note` states why the app's steps sorting below a placed
-		// machines or airlock step write no row it governs: a row written
-		// before its machine's trigger exists is never judged or claimed.
+		// machines, airlock, validations or flags step write no row it governs
+		// or read no flag before its store stands: a row written before its
+		// machine's trigger exists is never judged or claimed, and one before
+		// its predicates is refused. Flags, database functions and validations
+		// all open at 009, so an app declaring two places one (or two when
+		// declaring all three), and the one its live database applied first
+		// keeps 009.
 		steps?: {
-			machines?: #StepDigits
-			actors?:   #StepDigits
-			graphile?: #StepDigits
-			airlock?:  #StepDigits
-			jobKey?:   #StepDigits
-			note!:     string & !=""
+			machines?:    #StepDigits
+			flags?:       #StepDigits
+			validations?: #StepDigits
+			functions?:   #StepDigits
+			actors?:      #StepDigits
+			graphile?:    #StepDigits
+			airlock?:     #StepDigits
+			jobKey?:      #StepDigits
+			note!:        string & !=""
 		}
 		cortex?: [string]: #CortexMachine
 		// A Mecha machine as XState writes it, its Jessie rules, and the
@@ -2518,6 +2547,14 @@ import (
 		// byline. Omitted by an app that has no page for a person — and then
 		// the one identity always on screen leads nowhere.
 		auth?: {
+			guests?: bool
+			entry?: {
+				rpc:      string & =~"^[a-z][a-z0-9_]*$"
+				admit:    string
+				redirect: string & =~"^/[a-zA-Z0-9_./-]+$" & !~"^//"
+			}
+			if entry != _|_ {required: true}
+			if guests != _|_ if !guests {required: true}
 			required: bool
 			service:  string
 			mode:     *"passkey" | string
@@ -2639,8 +2676,9 @@ import (
 				secrets:          *[] | [...(string & =~"^[A-Z][A-Z0-9_]*$")]
 				publicAttributes: *{} | {[string & =~"^data-[a-z][a-z0-9-]*$"]: string}
 				if E.kind == "worker" {
-					src!:   string & =~"^[A-Za-z0-9_-]+(/[A-Za-z0-9_.-]+)*\\.js$"
-					email?: {name: string & =~"^[A-Z][A-Z0-9_]*$", recipients: [string & =~"^[^@ ]+@[^@ ]+\\.[^@ ]+$", ...string]}
+					src!:     string & =~"^[A-Za-z0-9_-]+(/[A-Za-z0-9_.-]+)*\\.js$"
+					bridges?: [...string]
+					email?:   {name: string & =~"^[A-Z][A-Z0-9_]*$", recipients: [string & =~"^[^@ ]+@[^@ ]+\\.[^@ ]+$", ...string]}
 				}
 				if E.kind == "container" {
 					port!:        int & >0 & <65536
@@ -2794,13 +2832,16 @@ import (
 				]
 				_topRestricted: [
 					for read in S.reads if read.kind == "live" && !read.nested
+					if A._entityByTable[read.table] != _|_
 					let en = A._entityByTable[read.table]
 					let e = A.state.entities[en] if e.server if e.access != _|_ if !(#readByAnyone & {a: e.access}).out {
 						"\(en) (\(e.access.scope))"
 					},
 				]
 				_publicServerReads: [
+					if A.flagDefinitions != _|_ for read in S.reads if read.kind == "live" && read.table == "flags" {"flags"},
 					for read in S.reads if read.kind == "live"
+					if A._entityByTable[read.table] != _|_
 					let en = A._entityByTable[read.table]
 					let e = A.state.entities[en] if e.server if e.access != _|_ if (#readByAnyone & {a: e.access}).out {
 						en
@@ -3358,7 +3399,8 @@ import (
 	// for capabilities.auth and for any server or accessed entity, whose
 	// readers hold a guest session (emit.cue _authOn).
 	_authPlane: [if (A.capabilities & null) == _|_ if A.capabilities.auth != _|_ {true}, false][0] ||
-		len([for _, e in A.state.entities if e.server || e.access != _|_ {e}]) > 0
+		len([for _, e in A.state.entities if e.server || e.access != _|_ {e}]) > 0 ||
+		len([if A.flagDefinitions != _|_ for t in A.meta.targets if t != "pages" {t}]) > 0
 	_appUsers: [if _authPlane for _, e in A.state.entities if e.table == "app_user" {e}]
 	_authUserViolations: list.Concat([
 		[if _authPlane if len(_appUsers) == 0 {
@@ -3997,6 +4039,12 @@ import (
 
 	_declaredBridges: [if A.state.bridges != _|_ {A.state.bridges}, {}][0]
 	_bridgeViolations: list.Concat([
+		[for n, b in _declaredBridges if b.instances != _|_ if b.isolate != _|_ || b.targets != ["cloudflare"] {
+			"keyed bridge \(n) requires a Cloudflare container target"
+		}],
+		[for hn, h in A.capabilities.hatches if h.edge != _|_ if h.edge.bridges != _|_ for n in h.edge.bridges if _declaredBridges[n].instances == _|_ {
+			"hatch \(hn) names no keyed bridge \(n)"
+		}],
 		[for n, b in _declaredBridges if b.isolate == _|_ if A.capabilities.hatches[b.container] == _|_ {
 			"bridge \(n) names undeclared container hatch: \(b.container)"
 		}],
@@ -4082,6 +4130,7 @@ import (
 	_deployments: #Deployments & {
 		meta:        A.meta
 		effects:     _effects
+		if A.flagDefinitions != _|_ {flags: A.flagDefinitions.flags}
 		bridges:     _declaredBridges
 		providers:   [if A.capabilities.auth != _|_ if A.capabilities.auth.providers != _|_ for p in A.capabilities.auth.providers {p}]
 		ai:          A.capabilities.ai != _|_

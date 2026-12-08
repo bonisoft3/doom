@@ -4,12 +4,12 @@
 // Consumers import bonisoft.org/plugins/pronto/builders:<name>.
 //
 // The build graph reaches bayt the way .say.yaml reaches sayt: the
-// program's `build:` seat is authored here as #Build, `cue export` lands
-// the resolved value directly as concrete bayt.json, and `bayt generate`
-// reads that sibling bayt.json directly and validates it through bayt.#render.
-// The emitted bayt.cue stub declares `_baytJson: true` and redeclares only
+// program's `build:` seat is authored here as #Build, `write.ts` emits
+// `.pronto/bayt/project.json` + `.pronto/bayt/targets/*.json`, and `bayt generate`
+// reads that split directory and validates it through bayt.#render.
+// The emitted bayt.cue stub declares `_baytProject: ".pronto/bayt"` and redeclares only
 // the escape-hatch seams (`cluster`, `terminal`, `loop`). Ownership: both
-// bayt.json and bayt.cue are do-not-edit artifacts authored from program.cue.
+// `.pronto/bayt/` and `bayt.cue` are do-not-edit artifacts authored from `program.cue`.
 package bayt
 
 import (
@@ -49,7 +49,7 @@ import (
 
 #Toolchain: {
 	...
-	tools:     {"github:bonisoft3/bayt": "0.77.0", ...}
+	tools:     {"github:bonisoft3/bayt": "0.79.0", ...}
 	hostTools: {"github:F1bonacc1/process-compose": "v1.124.0", ...}
 	say: say: {
 		...
@@ -65,6 +65,34 @@ import (
 #CompilerSources: {
 	paths:   ["cue.mod", "plugins/pronto", "plugins/omnishell", "plugins/bayt", "plugins/sayt", "libraries/mecha"]
 	exclude: ["**/docs/**", "**/testdata/**", "**/*_test.*", "**/*.test.*", "**/.bayt/**", "**/.task/**", "**/node_modules/**"]
+}
+
+// One switch decides what is the monorepo's: MONOREPO_COMPOSE_MODE, which
+// mise.local.toml sets and a mirror never has. Its value is the context
+// scheme itself, so a context it switches reads the monorepo's service, or
+// else the pinned image. The app's images take the monorepo's layout under
+// it (project.imageDir), so whatever a view brings lands where the
+// checkout keeps it, and mise.local.toml's relative paths hold inside.
+#Switch: {
+	let S = self
+	service: string
+	pin:     string
+	out:     "${MONOREPO_COMPOSE_MODE:-docker-image://\(S.pin)}${MONOREPO_COMPOSE_MODE:+:\(S.service)}"
+}
+
+// The runtime's toolchain, which mise.local.toml names: brought in after the
+// pinned install, so an edit to the tree leaves that layer cached, and
+// resolved by a second install, which fetches nothing for a `path:` tool. In
+// a mirror nothing is copied and the second install has nothing to do.
+#ToolchainViews: ["workspaceroot-pronto-sources_srcs"]
+_toolchainTrees: {
+	// Not a source: a source lands ahead of the pinned install, which would
+	// then resolve the trees before they are copied.
+	dockerfile: epilogue: list.Concat([
+		[for v in #ToolchainViews {"COPY --from=\(v) /monorep[o] /monorepo/"}],
+		[{srcs: ["[m]ise.local.toml"]}, "RUN mise install"],
+	])
+	compose: build: additional_contexts: {for v in #ToolchainViews {(v): (#Switch & {service: v, pin: core.lock.images.busybox}).out}}
 }
 
 // The canonical pronto build graph for one app, authored as the program's
@@ -96,6 +124,8 @@ import (
 		// The declared deployments released at a platform of their own
 		// (#DeploymentRules), each to its target, whose gates it takes.
 		deploymentTargets: *{} | {[string]: string}
+		// Declared raw migration step names held as already-applied history.
+		appliedMigrations: *[] | [...string]
 		// What a launch or integrate on the host sets where its environment
 		// does not, as compose's defaults do in containers: the local stack's
 		// fixtures, which process-compose's file, the appliance's too, never holds.
@@ -104,6 +134,10 @@ import (
 	// The runtime, as the cluster states it: one bayt target per service,
 	// with bare names, lowered into this project by mecha's own #Runtime.
 	cluster!: _
+
+	// A declared host battery may own several checks' fixtures in one service lifetime.
+	// The isolated profile retains the complete generated roster for comparison.
+	hostIntegration: *null | {suites: [string, ...string]}
 
 	// A stage that runs cue over the app: it starts from the image the program
 	// evaluates in and reads the app's whole tree, since its subpackages, embeds
@@ -167,10 +201,13 @@ import (
 		priority?: int
 		// Playwright's base, with its browsers; without, setup's image.
 		browser: *false | true
+		// Disable only when the check owns its servers and needs no app peers.
+		application: *true | false
 		// The cluster's database and the secret its sessions are signed under,
 		// for a check that grades or seeds what the app stores. Only a cluster
 		// with a database publishes them.
 		database: *false | true
+		if C.database {application: true}
 		// The cluster's lake (meta.events), as a reader attaches it: the
 		// catalog as the database's own role at LAKE_CATALOG, the writer's
 		// data, read-only, at LAKE_DATA, where the catalog names its files,
@@ -221,8 +258,9 @@ import (
 		[for _, name in B._checkOrder {"check-\(name)"}],
 		["visual"],
 	]) {"'\(s)'"}], " ")
+	_sharedSuites: strings.Join([if B.hostIntegration != null for s in B.hostIntegration.suites {"'\(s)'"}], " ")
 	_prepareHostWork: """
-		let subs = (if ("shell/shell.json" | path exists) { open shell/shell.json | get -o units | default {} | values | get -o subdomain | where ($it != null and $it != "") | uniq | each {|s| [$"($s).localhost" $"($s).caddy"] } | flatten } else { [] })
+		let subs = (if (".pronto/shell/index.json" | path exists) { open .pronto/shell/index.json | get -o units | default {} | values | get -o subdomain | where ($it != null and $it != "") | uniq | each {|s| [$"($s).localhost" $"($s).caddy"] } | flatten } else { [] })
 		let dns_hosts = (["localhost" "caddy"] | append $subs)
 		let san = (if (".certs/localhost.pem" | path exists) { try { ^openssl x509 -in .certs/localhost.pem -noout -ext subjectAltName } catch { "" } } else { "" })
 		if (not (".certs/localhost.pem" | path exists)) or (not (".certs/localhost-key.pem" | path exists)) or ($dns_hosts | any {|h| not ($san | str contains $"DNS:($h)") }) {
@@ -470,19 +508,42 @@ import (
 		  DENO_CERT: $cert_p
 		}
 		let pc_bin = (^mise which process-compose | str trim)
+		let profile = ($env.PRONTO_HOST_PROFILE? | default "default")
+		if $profile not-in ["default" "isolated"] { error make {msg: $"Unknown PRONTO_HOST_PROFILE: ($profile)"} }
+		let original_suites = [\(B._localSuites)]
+		let shared_suites = [\(B._sharedSuites)]
+		let shared = ($profile == "default" and ($shared_suites | is-not-empty))
+		if ($shared_suites | uniq | length) != ($shared_suites | length) or ($shared_suites | any {|s| $s not-in $original_suites }) {
+		  error make {msg: "Host integration must name distinct generated suites"}
+		}
+		let chain = (if $shared {
+		  $shared_suites | enumerate | skip 1 | each {|s| {($s.item): {depends_on: {($shared_suites | get ($s.index - 1)): {condition: "process_completed_successfully"}}}} } | reduce -f {} {|item, acc| $acc | merge $item }
+		} else { {} })
+		let group = (if $shared { {"host-cycle": {entrypoint: ["nu" "-c" "exit"], depends_on: {($shared_suites | last): {condition: "process_completed_successfully"}}, availability: {exit_on_skipped: true}}} } else { {} })
+		let suites = (if $shared { ["host-cycle"] } else { $original_suites })
+		# Host integration polls promptly without shortening the startup failure window.
+		let probes = (open .bayt/process-compose.yaml | get processes | transpose name spec
+		  | where {|p| (($p.spec.readiness_probe?.period_seconds? | default 1) > 1) and ($p.spec.readiness_probe?.failure_threshold? != null) }
+		  | each {|p| {($p.name): {readiness_probe: ($p.spec.readiness_probe | merge {
+		      period_seconds: 1
+		      failure_threshold: ($p.spec.readiness_probe.failure_threshold * $p.spec.readiness_probe.period_seconds)
+		    })}} }
+		  | reduce -f {} {|item, acc| $acc | merge $item })
 		let pvars = (open --raw .bayt/process-compose.yaml | lines | parse -r '(?<var>[A-Z0-9_]+_PORT):-(?<def>[0-9]+)' | where (($it.def | into int) >= 10000) | get var | uniq | sort)
 		mut next_p = (15000 + (((($nu.pid * 2654435761) + (random int 0..999999)) mod 85) * 200))
 		let ok = (try {
-		  for suite in [\(B._localSuites)] {
+		  for suite in $suites {
 		    let sdir = ($work | path join $"suite-($suite)")
 		    mkdir $sdir
 		    let alloc = (^mise x -- deno eval --no-config 'const vars = JSON.parse(Deno.args[0]); let p = Number(Deno.args[1]); const out = {}; for (const k of vars) { while (true) { try { const l = Deno.listen({ hostname: "127.0.0.1", port: p }); l.close(); break; } catch { p++; } } out[k] = String(p++); } out._next = String(p); console.log(JSON.stringify(out));' ($pvars | to json -r) ($next_p | into string) | from json)
 		    $next_p = ($alloc._next | into int)
 		    load-env ($alloc | reject _next | merge { BAYT_LOCAL_WORK_DIR: $sdir })
 		    let sdir_fwd = ($sdir | str replace -a (char -u 5c) '/')
-		    $"log_location: ($sdir_fwd)/proc.log\n" | save -f ($sdir | path join "pc-logs.yaml")
+		    # One merged file: process-compose drops the environment of a process a
+		    # second config file touches, and the probes touch every service.
+		    (open .bayt/process-compose.yaml | merge deep {log_location: $"($sdir_fwd)/proc.log", processes: ($probes | merge deep $chain | merge deep $group)}) | to yaml | save -f ($sdir | path join "pc.yaml")
 		    let suite_err = (try {
-		      ^$pc_bin --no-server -L ($sdir | path join "pc.log") -f .bayt/process-compose.yaml -f ($sdir | path join "pc-logs.yaml") run $suite
+		      ^$pc_bin --no-server -L ($sdir | path join "pc.log") -f ($sdir | path join "pc.yaml") run $suite
 		      null
 		    } catch {|err|
 		      $err
@@ -516,18 +577,7 @@ import (
 		if (not $ok) { exit 1 }
 		"""
 
-	// One switch decides what is the monorepo's: MONOREPO_COMPOSE_MODE, which
-	// mise.local.toml sets and a mirror never has. Its value is the context
-	// scheme itself, so a context it switches reads the monorepo's service, or
-	// else the pinned image. The app's images take the monorepo's layout under
-	// it (project.imageDir), so whatever a view brings lands where the
-	// checkout keeps it, and mise.local.toml's relative paths hold inside.
-	_switch: {
-		let S = self
-		service: string
-		pin:     string
-		out:     "${MONOREPO_COMPOSE_MODE:-docker-image://\(S.pin)}${MONOREPO_COMPOSE_MODE:+:\(S.service)}"
-	}
+	_switch: #Switch
 	// mecha's images, named by #DefaultCluster.
 	_mechaContexts: {
 		for s, pin in mecha.published if mecha.#PackageImages[s] == _|_ {
@@ -559,20 +609,8 @@ import (
 		}}
 		compose: build: additional_contexts: {for v in V.#views {(v): (_switch & {service: v, pin: core.lock.images.busybox}).out}}
 	}
-	// The runtime's toolchain, which mise.local.toml names: brought in after
-	// the pinned install, so an edit to the tree leaves that layer cached, and
-	// resolved by a second install, which fetches nothing for a `path:` tool.
-	// In a mirror nothing is copied and the second install has nothing to do.
-	_toolchainViews: ["workspaceroot-pronto-sources_srcs"]
-	_toolchain: {
-		// Not a source: a source lands ahead of the pinned install, which would
-		// then resolve the trees before they are copied.
-		dockerfile: epilogue: list.Concat([
-			[for v in _toolchainViews {"COPY --from=\(v) /monorep[o] /monorepo/"}],
-			[{srcs: ["[m]ise.local.toml"]}, "RUN mise install"],
-		])
-		compose: build: additional_contexts: {for v in _toolchainViews {(v): (_switch & {service: v, pin: core.lock.images.busybox}).out}}
-	}
+	_toolchainViews: #ToolchainViews
+	_toolchain:      _toolchainTrees
 	// What a stack builds its images from beyond the app: mecha's and
 	// omnishell's targets, with the compose files that declare them.
 	_imageViews: list.Concat([
@@ -598,6 +636,9 @@ import (
 	_runner: (_views & {#views: list.Concat([_toolchainViews, _imageViews])}) & {
 		dockerfile: {
 			preamble: [
+				if B.accountsOnly {
+					"ENV WEBAUTHN_RP_ID=caddy WEBAUTHN_ORIGIN=https://caddy:8443"
+				},
 				"ARG MONOREPO_COMPOSE_MODE",
 				"ENV MONOREPO_COMPOSE_MODE=$MONOREPO_COMPOSE_MODE",
 				"ARG BAYT_RUNTIME",
@@ -632,6 +673,7 @@ import (
 	// caddy without them would serve no interpreter.
 	terminalStatics: [_, ...{file: string, target: string, ...}]
 	screenSources:   [...string]
+	accountsOnly:    *false | bool
 	_runtimeStatics: [for s in B.terminalStatics if strings.HasPrefix(s.target, "/omnishell/") {s}]
 
 	_presentation: {
@@ -836,7 +878,7 @@ import (
 				cache: full: false
 				dockerfile: from: ref: ":generate"
 				srcs: {
-					globs:          [".bayt/checks.yaml", ".pronto/facts.json"]
+					globs:          [".bayt/checks.yaml", ".pronto/facts/*.jsonl"]
 					defaultExclude: {"pronto-tests": null, "pronto-bayt": null, "pronto-history": null}
 				}
 				cmd: builtin: {do: B._actions.lint, shell: "nu", dockerfile: do: "cue vet -c ./..."}
@@ -857,11 +899,11 @@ import (
 				// outside this project's source view.
 				taskfile: incremental: false
 				srcs: B._program.srcs & {
-					globs:          [".bayt/checks.yaml", ".pronto/facts.json"]
+					globs:          [".bayt/checks.yaml", ".pronto/facts/*.jsonl"]
 					defaultExclude: {"pronto-tests": null, "pronto-bayt": null}
 				}
 				cmd: builtin: {do: B._actions.test, shell: "nu", dockerfile: do: B.meta.testCmd}
-				dockerfile: from: ref: ":build"
+				dockerfile: from: ref: *":build" | string
 			}
 			for verb in ["launch", "integrate"] {
 				"\(verb)-action": {
@@ -907,7 +949,7 @@ import (
 				// Image-only runtime dependencies keep its toolchain out of the visual checker.
 				deps: [":launch:outs"]
 				taskfile: incremental: false
-				srcs: globs:           list.Concat([["shell/shell.yaml"], B.screenSources])
+				srcs: globs:           list.Concat([[".pronto/shell/**"], [if B.accountsOnly {"tests/visual-session.ts"}], B.screenSources])
 				activate: ""
 				dockerfile: {
 					from: name: core.lock.images.playwright
@@ -992,13 +1034,12 @@ import (
 						[B._base, ":\(schema.target)"],
 						[if schema.pgroll != _|_ {":\(schema.pgroll.target)"}],
 					])
-					srcs: globs: [
+					srcs: globs: list.Concat([[
 						".bayt/process-compose.yaml",
 						".pronto/cluster.json",
-						"services/database/migrations/**",
 						"tests/[r]eplay.json",
 						"tests/[r]eplay/**",
-					]
+					], B.cluster.state.migrations])
 					dockerfile: {
 						from: ref: ":\(schema.target)"
 						add: B._processComposeAdd
@@ -1071,9 +1112,11 @@ import (
 						let lakeData = [if c.lake {"$env.LAKE_DATA = (($env.BAYT_LOCAL_WORK_DIR? | default $nu.temp-dir) | path join 'lake-data'); $env.LAKE_EXTENSIONS = (($env.BAYT_LOCAL_WORK_DIR? | default $nu.temp-dir) | path join 'lake-extensions'); "}, ""][0]
 						do: lakeData + strings.Replace(strings.Join(c.cmds, "; "), "--unsafely-ignore-certificate-errors=caddy", "--unsafely-ignore-certificate-errors=caddy,localhost,127.0.0.1", -1)
 						env: {
-							APP_URL: {peer: "caddy", port: "door", host: "localhost", prefix: "https://"}
-							DOOR:    {peer: "caddy", port: "http", prefix: "http://"}
-							ORIGIN:  ["${ORIGIN:-\(B.cluster.meta.door.scheme)://", {peer: "caddy", port: "door", host: "localhost"}, "}"]
+							if c.application {
+								APP_URL: {peer: "caddy", port: "door", host: "localhost", prefix: "https://"}
+								DOOR:    {peer: "caddy", port: "http", prefix: "http://"}
+								ORIGIN:  ["${ORIGIN:-\(B.cluster.meta.door.scheme)://", {peer: "caddy", port: "door", host: "localhost"}, "}"]
+							}
 							if c.browser {
 								let door = resilience.resilience.timeouts.door
 								SETTLE_TIMEOUT_MS: "\((door.auth+door.crud)*1000)"
@@ -1086,9 +1129,7 @@ import (
 								LAKE_CATALOG: ["postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@", {peer: "database", port: "pg"}, "/lake"]
 							}
 						}
-						after: {
-							launch: "healthy"
-						}
+						if c.application {after: launch: "healthy"}
 					}
 					dockerfile: {
 						from: ref: base
@@ -1101,11 +1142,11 @@ import (
 						build: additional_contexts: (B._omnishell): B._omnishellContext
 						environment: {
 							// The TLS door, whose certificate Caddy's own CA signs.
-							APP_URL: "https://caddy:8443"
+							if c.application {APP_URL: "https://caddy:8443"}
 							// The plain listener, where a check reaches the door under any Host.
-							DOOR: "http://caddy:8080"
+							if c.application {DOOR: "http://caddy:8080"}
 							// What the app's absolute addresses are spelled against.
-							ORIGIN: B.cluster.surface.origin
+							if c.application {ORIGIN: B.cluster.surface.origin}
 							// A browser check waits on screens as visual lint does.
 							if c.browser {
 								let door = resilience.resilience.timeouts.door
@@ -1124,7 +1165,7 @@ import (
 							}
 						}
 						if c.lake {volumes_from: ["\(B.meta.app)-lake:ro"]}
-						depends_on: "\(B.meta.app)-launch": condition: "service_healthy"
+						if c.application {depends_on: "\(project.name)-launch": condition: "service_healthy"}
 						// `$$` so compose leaves a variable to the container's shell.
 						command: ["mise", "x", "--", "nu", "-c", strings.Join([for x in c.cmds {strings.Replace(x, "$", "$$", -1)}], "; ")]
 					}
@@ -1174,12 +1215,11 @@ import (
 				// the bus on daprd and Redis, and Redpanda Connect running the
 				// pipelines and the drains' streams. These are process-compose's own
 				// processes (.bayt/process-compose.yaml), given the images' binaries.
-				let _capture = B.cluster.capabilities.capture
+				let _capture = B.cluster.surface.containerCapture
 				let _compute = len(B.cluster.state.computations) > 0
 				let _risingwave = _compute && B.cluster.state.duckstreamEngine == "risingwave"
-				// External initdb's step for the owner, as whom the change feed
-				// reads the WAL.
-				let _ownerReplication = [if _capture {"\n" + """
+				// Both Conduit and RisingWave open replication connections as the owner.
+				let _ownerReplication = [if _capture || _risingwave {"\n" + """
 					  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = current_user AND (rolsuper OR rolreplication)) THEN
 					    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rds_replication') THEN
 					      EXECUTE format('ALTER ROLE %I REPLICATION', current_user);
@@ -1287,10 +1327,6 @@ import (
 							}
 						}
 						if _effects {
-							"airlock-upgrade": {
-								command: (_command & {args: ["sh", "-c", "exec psql \"$${PRONTO_ADMIN_DB_URL:?appliance-entrypoint.sh sets it}\" -X --set=ON_ERROR_STOP=1 --single-transaction --file=/airlock-upgrade.sql"]}).out
-								depends_on: database: condition: "process_healthy"
-							}
 							for c, a in _containers {
 								(c): {
 									command:         (_command & {args: a.command, literal: true}).out
@@ -1320,8 +1356,8 @@ import (
 								// process-compose appends this list to the base's.
 								environment: ["DATABASE_URL=${PRONTO_ADMIN_DB_URL}", "MESH_URL=http://airlock-mesh:\(mecha.#AppliancePort.meshHttp)", "AIRLOCK_DIR=/airlock", "DENO_DIR=/airlock-deno-dir", "PORT=\(mecha.#AppliancePort.airlock)", "AIRLOCK_RELEASE=docker", "AIRLOCK_SEAL_DEV="]
 								depends_on: {
-									"airlock-upgrade": condition: "process_completed_successfully"
-									"airlock-mesh": condition:    "process_healthy"
+									database: condition: "process_healthy"
+									"airlock-mesh": condition: "process_healthy"
 								}
 								readiness_probe: _ready & {exec: command: "portcheck --port \(mecha.#AppliancePort.airlock)"}
 								availability:    {restart: "on_failure", exit_on_end: true}
@@ -1374,6 +1410,7 @@ import (
 							}
 						}
 						if _streams {
+							if !_capture {transform: command: (_command & {args: ["redpanda-connect", "streams", "--no-api", for p in B.cluster.state.pipelines {p.file}]}).out}
 							transform: environment: list.Concat([
 								["CDC_GROUPS=\(B.cluster.surface.targets.transform.entrypoint.env.CDC_GROUPS)"],
 								[if len(_replays) > 0 {"CDC_REPLAY_PORT=\(_replayPort)"}],
@@ -1441,6 +1478,7 @@ import (
 				// no port a bridge's process of it listens on.
 				let _portCheck = strings.Join([for c, a in _containers {"'if [ \"$PORT\" = \(a.port) ]; then echo \"appliance: PORT \(a.port) is where the bridge process \(c) listens; set another\" >&2; exit 1; fi' "}], "")
 				let _hosts = strings.Join(list.Concat([["crud", "database", "auth"], if _effects {["airlock-mesh", "airlock"]}, if _wakes {["ticker"]}, if _events {["lake", "vector"]}, if _risingwave {["risingwave"]}, [for c, _ in _containers {c}]]), " ")
+				let _applied = B.meta.appliedMigrations
 				"release-docker": {
 					activate: ""
 					deps: list.Concat([
@@ -1451,7 +1489,7 @@ import (
 						if B.cluster.meta.served != _|_ {[":served-release:outs"]},
 						if _renders {[":render:outs"]},
 						if B.cluster.capabilities.auth {[":auth:outs"]},
-						if _effects {[":airlock:outs", ":airlock-mesh:outs", ":airlock-upgrade:outs"]},
+						if _effects {[":airlock:outs", ":airlock-mesh:outs"]},
 						if _capture {[":mesh-events:outs", ":conduit:outs"]},
 						if _streams {[":transform:outs"]},
 						if _wakes {[":ticker:outs"]},
@@ -1461,7 +1499,7 @@ import (
 						if _risingwave {[":risingwave:outs"]},
 						[for c, _ in _containers {":\(c)-appliance:outs"}],
 					])
-					srcs: globs: list.Concat([[".bayt/process-compose.yaml"], if _capture {["docker/*.yaml"]}, _computed])
+					srcs: globs: list.Concat([[".bayt/process-compose.yaml"], if _capture || _streams {[".pronto/docker/*.yaml"]}, _computed])
 					compose: {
 						manual: true
 						// mecha's extensions image, which the runtime's targets are not.
@@ -1526,10 +1564,7 @@ import (
 								{from: {ref: ":\(_pgroll.target)"}, srcs: ["/pgroll-history.sql"], dst: "/pgroll-history.sql"},
 								{from: {ref: ":\(_pgroll.target)"}, srcs: ["/usr/local/bin/pgroll"], dst: "/usr/local/bin/pgroll"},
 							]},
-							// The airlock's own Deno and cache, apart from auth's, the
-							// handlers and manifest, the compute core its handler cage
-							// imports, its daprd with the effects' bindings, and the
-							// ledger's upgrade.
+							// The airlock and auth carry separate Deno runtimes and caches.
 							if _effects {[
 								{from: {ref: ":airlock"}, srcs: ["/usr/bin/deno"], dst: "/usr/local/bin/airlock-deno"},
 								{from: {ref: ":airlock"}, srcs: ["/deno-dir"], dst: "/airlock-deno-dir"},
@@ -1538,7 +1573,6 @@ import (
 								{from: {ref: ":airlock"}, srcs: ["/packages"], dst: "/packages"},
 								{from: {ref: ":airlock-mesh"}, srcs: ["/daprd"], dst: "/daprd"},
 								{from: {ref: ":airlock-mesh"}, srcs: ["/dapr"], dst: "/dapr"},
-								{from: {ref: ":airlock-upgrade"}, srcs: ["/airlock-upgrade.sql"], dst: "/airlock-upgrade.sql"},
 							]},
 							// The change feed's binaries and mecha's files, where the processes'
 							// overrides name them, and the app's pipeline files beside its tree.
@@ -1548,8 +1582,9 @@ import (
 								{from: {ref: ":mesh-events"}, srcs: ["/dapr/components/"], dst: "/mesh-events/dapr/components/"},
 								{from: {ref: ":conduit"}, srcs: ["/app/conduit"], dst: "/usr/local/bin/conduit"},
 								{from: {ref: ":conduit"}, srcs: ["/app/connectors/"], dst: "/usr/local/bin/"},
-								// The door uses the packaged config at /etc/caddy/Caddyfile.
-								{srcs: ["docker/*.yaml"], dst: "docker/"},
+							]},
+							if _capture || _streams {[
+								{srcs: [".pronto/docker/*.yaml"], dst: ".pronto/docker/"},
 							]},
 							if _streams {[
 								{from: {ref: ":transform"}, srcs: ["/redpanda-connect"], dst: "/usr/local/bin/redpanda-connect"},
@@ -1721,7 +1756,8 @@ import (
 								pronto_replay_generated() (
 								  mode=$1
 								  set --
-								  for f in /docker-entrypoint-initdb.d/005_create_tables.sql /docker-entrypoint-initdb.d/006_policies.sql /docker-entrypoint-initdb.d/007_txid.sql /docker-entrypoint-initdb.d/008_publication.sql /docker-entrypoint-initdb.d/[0-7][0-9][0-9]_mecha_actors.sql; do
+								  for f in /docker-entrypoint-initdb.d/000_extensions.sql /docker-entrypoint-initdb.d/005_create_tables.sql /docker-entrypoint-initdb.d/006_policies.sql /docker-entrypoint-initdb.d/007_txid.sql /docker-entrypoint-initdb.d/008_publication.sql /docker-entrypoint-initdb.d/[0-7][0-9][0-9]_functions.sql /docker-entrypoint-initdb.d/[0-7][0-9][0-9]_machines.sql /docker-entrypoint-initdb.d/[0-7][0-9][0-9]_validations.sql /docker-entrypoint-initdb.d/[0-7][0-9][0-9]_mecha_actors.sql /docker-entrypoint-initdb.d/802_signals.sql; do
+								    case ' \#(strings.Join([for a in _applied if a =~ "^[0-9]{3}_[a-z_]+\\.sql$" {a}], " ")) ' in *" ${f##*/} "*) continue ;; esac
 								    if [ -f "$f" ]; then
 								      set -- "$@" "$f"
 								    fi
@@ -1731,28 +1767,32 @@ import (
 								marker=$(psql "$PRONTO_ADMIN_DB_URL" -v ON_ERROR_STOP=1 -XtAc "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = current_database()")
 								if [ "$marker" = "pronto initdb" ]; then
 								  echo "initdb: already built"
-								  pronto_replay_generated apply
 								  has_ledger=$(psql "$PRONTO_ADMIN_DB_URL" -v ON_ERROR_STOP=1 -XtAc "SELECT to_regclass('public._pronto_migrations') IS NOT NULL")
 								  if [ "$has_ledger" = "t" ]; then
 								    for f in /docker-entrypoint-initdb.d/*.sql; do
 								      [ -f "$f" ] || continue
-								      base=$(basename "$f")
-								      case "$base" in *seed*|005_create_tables.sql|006_policies.sql|007_txid.sql|008_publication.sql|[0-7][0-9][0-9]_mecha_actors.sql) continue;; esac
+								      base=${f##*/}
+								      case "$base" in *seed*) continue ;; esac
+								      case ' \#(strings.Join([for a in _applied if a =~ "^[0-9]{3}_[a-z_]+\\.sql$" {a}], " ")) ' in
+								        *" $base "*) ;;
+								        *) case "$base" in 000_extensions.sql|005_create_tables.sql|006_policies.sql|007_txid.sql|008_publication.sql|[0-7][0-9][0-9]_functions.sql|[0-7][0-9][0-9]_machines.sql|[0-7][0-9][0-9]_validations.sql|[0-7][0-9][0-9]_mecha_actors.sql|802_signals.sql) continue ;; esac ;;
+								      esac
 								      applied=$(psql "$PRONTO_ADMIN_DB_URL" -v ON_ERROR_STOP=1 -XtA -v name="$base" <<'SQL'
-								SELECT count(*) FROM _pronto_migrations WHERE name = :'name';
+								SELECT count(*) FROM public._pronto_migrations WHERE name = :'name';
 								SQL
 								)
 								      if [ "$applied" = "0" ]; then
 								        echo "Applying pending migration $f..."
 								        psql "$PRONTO_ADMIN_DB_URL" -v ON_ERROR_STOP=1 -X -f "$f"
 								        psql "$PRONTO_ADMIN_DB_URL" -v ON_ERROR_STOP=1 -X -v name="$base" <<'SQL'
-								INSERT INTO _pronto_migrations (name) VALUES (:'name') ON CONFLICT DO NOTHING;
+								INSERT INTO public._pronto_migrations (name) VALUES (:'name') ON CONFLICT DO NOTHING;
 								SQL
 								      fi
 								    done
 								  fi
+								  pronto_replay_generated apply
 								else
-								  psql "$PRONTO_ADMIN_DB_URL" -v ON_ERROR_STOP=1 -X -c "CREATE TABLE IF NOT EXISTS _pronto_migrations (name text primary key, applied_at timestamptz default now())"
+								  psql "$PRONTO_ADMIN_DB_URL" -v ON_ERROR_STOP=1 -X -c "CREATE TABLE IF NOT EXISTS public._pronto_migrations (name text primary key, applied_at timestamptz default now())"
 								  docker_process_sql() { psql "$PRONTO_ADMIN_DB_URL" -v ON_ERROR_STOP=1 -X "$@"; }
 								  for f in /docker-entrypoint-initdb.d/*; do
 								    [ -f "$f" ] || continue
@@ -1762,7 +1802,7 @@ import (
 								        psql "$PRONTO_ADMIN_DB_URL" -v ON_ERROR_STOP=1 -X -f "$f"
 								        base=$(basename "$f")
 								        psql "$PRONTO_ADMIN_DB_URL" -v ON_ERROR_STOP=1 -X -v name="$base" <<'SQL'
-								INSERT INTO _pronto_migrations (name) VALUES (:'name') ON CONFLICT DO NOTHING;
+								INSERT INTO public._pronto_migrations (name) VALUES (:'name') ON CONFLICT DO NOTHING;
 								SQL
 								        ;;
 								      *.sh)
@@ -1813,9 +1853,6 @@ import (
 								  exit 1
 								fi
 								/usr/local/bin/appliance-external-initdb.sh
-								if [ -f /airlock-upgrade.sql ]; then
-								  psql "$PRONTO_ADMIN_DB_URL" -X --set=ON_ERROR_STOP=1 --single-transaction --file=/airlock-upgrade.sql
-								fi
 								if [ -f /migrate.sh ]; then
 								  DATABASE_URL="$PRONTO_ADMIN_DB_URL" REQUIRED_TABLES="${REQUIRED_TABLES:-\#(_requiredTables)}" bash /migrate.sh \#([if _pgroll != _|_ {_pgroll.dir}, "/pgroll"][0]) 00_initdb
 								fi
@@ -1838,14 +1875,14 @@ import (
 							// The extensions came with compute's image: it installs none at start.
 							if _compute {"RUN --network=none deno check --cached-only --frozen --config /compute-app/deno.json /compute-app/main.ts /compute-app/cage.ts /compute-app/step-worker.ts && touch /compute-app/extensions/\(mecha.#DuckdbExtensionsMarker)"},
 							if _risingwave {
-								#"RUN nu -c 'let f = "/.bayt/process-compose.yaml"; open $f | upsert processes.compute.depends_on.risingwave {condition: "process_healthy"} | upsert processes.compute.availability.exit_on_end true | if ("transform" in $in.processes) { update processes.transform.entrypoint {|p| $p.processes.transform.entrypoint | each {|a| $a | str replace " ($$cdir | path join '\''events.yaml'\'')" "" } } } else { $in } | to yaml | save -f $f'"#
+								#"RUN nu -c 'let f = "/.bayt/process-compose.yaml"; open $f | upsert processes.compute.depends_on.risingwave {condition: "process_healthy"} | \#([if !_capture {"reject -o processes.compute.depends_on.conduit processes.transform.depends_on.redis | "}, ""][0])upsert processes.compute.availability.exit_on_end true | if ("transform" in $in.processes) { update processes.transform.entrypoint {|p| $p.processes.transform.entrypoint | each {|a| $a | str replace " ($$cdir | path join '\''events.yaml'\'')" "" } } } else { $in } | to yaml | save -f $f'"#
 							},
 							// Point base processes at PRONTO_* DB variables so external PGHOST
 							// rewires them without merging across process-compose -f files, and drop
 							// base airlock-mesh dependencies so process-compose's map-merge across
 							// -f files leaves only the overlay's docker-targeted bridge containers
 							// (never dev-only simulators such as providers).
-							#"RUN nu -c 'let f = "/.bayt/process-compose.yaml"; let doc = (open $f); let procs = ($doc.processes | items {|k, v| let e = ($v | get -o environment); let next = (if $e == null { $v } else if $k in ["auth" "migrate" "conduit" "compute" "airlock" "rclone-s3"] { $v | upsert environment ($e | where {|x| not ($x | str starts-with "DATABASE_URL=") } | append "DATABASE_URL=${PRONTO_ADMIN_DB_URL}") } else if $k == "electric" { $v | upsert environment ($e | where {|x| not (($x | str starts-with "ADMIN_DATABASE_URL=") or ($x | str starts-with "DATABASE_URL=")) } | append ["ADMIN_DATABASE_URL=${PRONTO_ADMIN_DB_URL}" "DATABASE_URL=${PRONTO_ELECTRIC_DB_URL}"]) } else if $k == "crud" { $v | upsert environment ($e | where {|x| not ($x | str starts-with "PGRST_DB_URI=") } | append "PGRST_DB_URI=${PRONTO_CRUD_DB_URI}") } else if $k in ["timer-check" "airlock-upgrade"] { $v | upsert environment ($e | where {|x| not (($x | str starts-with "PGHOST=") or ($x | str starts-with "PGPORT=") or ($x | str starts-with "PGDATABASE=") or ($x | str starts-with "PGUSER=") or ($x | str starts-with "PGPASSWORD=")) } | append ["PGHOST=${PRONTO_PGHOST}" "PGPORT=${PRONTO_PGPORT}" "PGDATABASE=${POSTGRES_DB}" "PGUSER=${POSTGRES_USER}" "PGPASSWORD=${POSTGRES_PASSWORD}"]) } else { $v }); {key: $k, val: $next} } | reduce -f {} {|it, acc| $acc | insert $it.key $it.val }); $doc | upsert processes $procs | reject -o processes.airlock-mesh.depends_on | to yaml | save -f $f'"#,
+							#"RUN nu -c 'let f = "/.bayt/process-compose.yaml"; let doc = (open $f); let procs = ($doc.processes | items {|k, v| let e = ($v | get -o environment); let next = (if $e == null { $v } else if $k in ["auth" "migrate" "conduit" "compute" "airlock" "rclone-s3"] { $v | upsert environment ($e | where {|x| not ($x | str starts-with "DATABASE_URL=") } | append "DATABASE_URL=${PRONTO_ADMIN_DB_URL}") } else if $k == "electric" { $v | upsert environment ($e | where {|x| not (($x | str starts-with "ADMIN_DATABASE_URL=") or ($x | str starts-with "DATABASE_URL=")) } | append ["ADMIN_DATABASE_URL=${PRONTO_ADMIN_DB_URL}" "DATABASE_URL=${PRONTO_ELECTRIC_DB_URL}"]) } else if $k == "crud" { $v | upsert environment ($e | where {|x| not ($x | str starts-with "PGRST_DB_URI=") } | append "PGRST_DB_URI=${PRONTO_CRUD_DB_URI}") } else if $k == "timer-check" { $v | upsert environment ($e | where {|x| not (($x | str starts-with "PGHOST=") or ($x | str starts-with "PGPORT=") or ($x | str starts-with "PGDATABASE=") or ($x | str starts-with "PGUSER=") or ($x | str starts-with "PGPASSWORD=")) } | append ["PGHOST=${PRONTO_PGHOST}" "PGPORT=${PRONTO_PGPORT}" "PGDATABASE=${POSTGRES_DB}" "PGUSER=${POSTGRES_USER}" "PGPASSWORD=${POSTGRES_PASSWORD}"]) } else { $v }); {key: $k, val: $next} } | reduce -f {} {|it, acc| $acc | insert $it.key $it.val }); $doc | upsert processes $procs | reject -o processes.airlock-mesh.depends_on | to yaml | save -f $f'"#,
 							// A bridge's port is no port an appliance process takes, the ones bayt
 							// assigns the app included, and no other bridge's.
 							if len(_bridges) > 0 {
@@ -1926,6 +1963,170 @@ import (
 						])
 					}
 				}
+			}
+		}
+	}
+}
+
+// The build graph of a CLI program (#CliApp, cli-tier.cue): the pinned toolchain
+// with, in the monorepo, the runtime's trees, then generate, lint, build, test
+// and integrate, each running the program's checks (.bayt/checks.yaml) as a
+// host leaf and its own command as the image's RUN, as #Build's stages do.
+// Integrate is the release build for the image's platform, run as a user runs
+// it; a bake runs it, and the host rule is what pull-request CI runs.
+#CliBuild: {
+	let B = self
+	meta: {
+		app: string
+		dir: *"apps/\(app)" | string
+		// Image RUNs: what the stage proves inside its container.
+		generateCmd:  string
+		buildCmd:     string
+		testCmd:      string
+		integrateCmd: string
+	}
+	_sayt: "(^mise where github:bonisoft3/sayt | str trim)"
+	_leaf: {for verb in ["generate", "build", "lint", "test"] {
+		(verb): "^nu -I \(B._sayt) -c 'use task-leaf.nu; task-leaf \(verb)'"
+	}}
+	_program: {
+		deps: *[":setup"] | [...string]
+		dockerfile: from: ref: *":setup" | string
+		srcs: {
+			defaultGlobs: "pronto-tree": {glob: "**"}
+			defaultExclude: {
+				"pronto-bayt":       *{glob: ".bayt/**"} | null
+				"pronto-task":       {glob: ".task/**"}
+				"cli-target":        {glob: "target/**"}
+				"cli-guest-target":  {glob: "guest/target/**"}
+				"cli-dist":          {glob: "dist/**"}
+				"pronto-local-lock": {glob: "mise.local.lock"}
+			}
+		}
+	}
+
+	project: core.#project & sayt.gate & {
+		dir:      "."
+		name:     B.meta.app
+		imageDir: "${MONOREPO_COMPOSE_MODE:+\(B.meta.dir)}"
+		// The switch's file (cli-tier.cue writes both): in the monorepo, the service
+		// pronto's trees are copied from.
+		compose: includes: ["monorepo/${MONOREPO_COMPOSE_MODE:-docker-image}.yaml"]
+		// Integrate runs its command, not the checks leaf, as #Build's stack
+		// does: baked as the stage's RUN by default, on the host at `@host`.
+		files: "say.yaml": say: {
+			launch: {
+				rulemap: {
+					builtin: {stop: true, cmds: [{use: "./bayt-task.nu", do: "bayt-task launch-action --generate"}]}
+					host: {
+						platform: "host"
+						stop:     true
+						cmds: [{use: "./bayt-task.nu", do: "bayt-task launch --generate"}]
+					}
+				}
+			}
+			integrate: {
+				args: "--bake --no-up"
+				rulemap: {
+					builtin: {stop: true, cmds: [{use: "./integrate.nu", do: "integrate"}]}
+					host: {
+						platform: "host"
+						stop:     true
+						cmds: [{use: "./bayt-task.nu", do: "bayt-task integrate --generate"}]
+					}
+				}
+			}
+		}
+		targets: {
+			"setup": sayt.setup & mise.install & _toolchainTrees & {
+				dockerfile: core.nubox
+			}
+			"generate": sayt.generate & mise.exec & B._program & {
+				cmd: builtin: {do: B._leaf.generate, shell: "nu", dockerfile: do: B.meta.generateCmd}
+			}
+			"lint": sayt.lint & mise.exec & B._program & {
+				deps: [":generate"]
+				cache: full: false
+				dockerfile: from: ref: ":generate"
+				srcs: {globs: [".bayt/checks.yaml"], defaultExclude: "pronto-bayt": null}
+				cmd: builtin: {do: B._leaf.lint, shell: "nu", dockerfile: do: "cue vet -c ./..."}
+			}
+			"build": sayt.build & mise.exec & B._program & {
+				deps: [":generate"]
+				dockerfile: from: ref: ":generate"
+				srcs: {globs: [".bayt/checks.yaml"], defaultExclude: "pronto-bayt": null}
+				cmd: builtin: {do: B._leaf.build, shell: "nu", dockerfile: do: B.meta.buildCmd}
+			}
+			"test": sayt.test & mise.exec & {
+				srcs: B._program.srcs & {globs: [".bayt/checks.yaml"], defaultExclude: "pronto-bayt": null}
+				cmd: builtin: {do: B._leaf.test, shell: "nu", dockerfile: do: B.meta.testCmd}
+				dockerfile: from: ref: ":build"
+			}
+			"launch-action": {
+				taskfile: {incremental: false, run: "always"}
+				cmd: builtin: {do: "^nu -I \(B._sayt) -c 'use task-leaf.nu; task-leaf launch'", shell: "nu"}
+			}
+			"launch": sayt.launch & {
+				deps:     [":build"]
+				activate: ""
+				taskfile: incremental: false
+				dockerfile: {
+					from: ref: ":build"
+					// Keep applet symlinks out of /usr/local/bin so Debian's /bin/sleep and
+					// /usr/bin/test aren't shadowed by confined utilities; expose only the
+					// multi-call binary there and the full applet dir at /opt/<app>/bin.
+					epilogue: [
+						"RUN mkdir -p /opt/\(B.meta.app)/bin /work && cp -a dist/linux-*/* /opt/\(B.meta.app)/bin/ && ln -sf /opt/\(B.meta.app)/bin/\(B.meta.app) /usr/local/bin/\(B.meta.app)",
+						"WORKDIR /work",
+					]
+					cmd: ["/bin/sleep", "infinity"]
+					healthcheck: {
+						test:         ["CMD", "/usr/bin/test", "-x", "/usr/local/bin/\(B.meta.app)"]
+						interval:     "1s"
+						timeout:      "5s"
+						retries:      5
+						start_period: "0s"
+					}
+				}
+				compose: healthcheck: {
+					test:         ["CMD", "/usr/bin/test", "-x", "/usr/local/bin/\(B.meta.app)"]
+					interval:     "1s"
+					timeout:      "5s"
+					retries:      5
+					start_period: "0s"
+				}
+				cmd: "launch": {
+					shell:      "nu"
+					dockerfile: null
+					do: """
+						let args = (if (($env.SAYT_TASK_ARGS? | default "") != "") { $env.SAYT_TASK_ARGS | from json } else { [] })
+						if "--down" in $args { exit 0 }
+						let os = (match $nu.os-info.name { "macos" => "macos", "windows" => "windows", _ => $nu.os-info.name })
+						let arch = (match $nu.os-info.arch { "aarch64" => "arm64", "x86_64" => "x64", _ => $nu.os-info.arch })
+						let dir = (pwd | path join "dist" $"($os)-($arch)")
+						let bin_name = (if $os == "windows" { "\(B.meta.app).exe" } else { "\(B.meta.app)" })
+						let bin = ($dir | path join $bin_name)
+						if not ($bin | path exists) { error make {msg: $"launch@host: ($bin) not found"} }
+						if ($args | is-not-empty) {
+						  ^$bin ...$args
+						} else if $os == "windows" {
+						  print $"launch@host: ($bin)"
+						  print $"launch@host: $env:PATH = \"($dir);$env:PATH\""
+						  print "launch@host: run a utility: ./saytw launch@host <utility> [args...]"
+						} else {
+						  print $"launch@host: ($bin)"
+						  print $"launch@host: export PATH=\\"($dir):$PATH\\""
+						  print "launch@host: run a utility: ./saytw launch@host <utility> [args...]"
+						}
+						"""
+				}
+			}
+			"integrate": sayt.integrate & mise.exec & {
+				deps: [":build"]
+				taskfile: incremental: false
+				srcs: B._program.srcs & {globs: [".bayt/checks.yaml"], defaultExclude: "pronto-bayt": null}
+				cmd: builtin: {do: B.meta.integrateCmd, shell: "nu"}
+				dockerfile: from: ref: ":build"
 			}
 		}
 	}

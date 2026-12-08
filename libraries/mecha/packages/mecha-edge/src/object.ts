@@ -1,3 +1,4 @@
+import { flagHost } from "../../flagd/host.ts"
 // mecha's edge tier: the cluster in one Durable Object over PGlite (pglite-workerd).
 // The object boots on the first request that needs the database, over the data
 // directory a release loaded through /import/* (pglite-workerd's load.ts), and
@@ -26,7 +27,7 @@ import type { Drain } from '../../mecha-browser/drains.ts'
 import { type EdgeFunctions, type EdgeMachines, installEngines, installHostStep } from './machines.ts'
 import { createEdgeAirlock, die, type EdgeAirlock, type EdgeEffectDeclarations } from './airlock.ts'
 import { SealedValues } from './sealed.ts'
-import type { ClaimedRun, DispatchedRun, RunAnswer } from './dispatch.ts'
+import { keyedEffectRoutes, type EdgeBridges, type ClaimedRun, type DispatchedRun, type RunAnswer } from './dispatch.ts'
 import { edgeDeployment } from './deployment.ts'
 import { type Config, identityOf } from '../../../services/airlock/config.ts'
 import { hatchAt, type EdgeHatch } from './hatches.ts'
@@ -50,6 +51,7 @@ export interface EdgeEnv {
   CLOUDFLARE_ACCOUNT_ID?: string
   IMPORT_TOKEN?: string
   CF_VERSION_METADATA: { id: string }
+  EVENTS?: { send(records: unknown[]): Promise<void> }
   ASSETS?: Fetcher
   COMPUTE_READER?: DurableObjectNamespace<InstanceType<ReturnType<typeof computeReader>>>
   COMPUTE_COORDINATOR?: DurableObjectNamespace<import('./compute-coordinator.ts').ComputeCoordinator>
@@ -71,6 +73,7 @@ export interface EdgeEnv {
 }
 
 export interface EdgeOptions {
+  accountsOnly?: boolean
   admin?: EdgeClusterConfig['admin']
   recovery?: EdgeClusterConfig['recovery']
   assets: Assets
@@ -82,7 +85,12 @@ export interface EdgeOptions {
   machines?: EdgeMachines
   /** The app's database functions by name, each the module its migration declares. */
   functions?: EdgeFunctions
+  flags?: {
+    store: string
+    declaration: { flags: Record<string, unknown> }
+  }
   /** The app's external effects by name: each declaration, the handlers being the dispatcher Worker's. */
+  bridges?: EdgeBridges
   effects?: EdgeEffectDeclarations
   /** The config.json the release was built with, whose section the object's
    * PRONTO_DEPLOYMENT names: the providers and broker its sign-in turns on,
@@ -118,10 +126,10 @@ const earliest = (...times: (number | null)[]): number | null => {
   return min
 }
 
-export function edgeObject({ assets, tables, schema, admin, recovery, storageFormat, machines = {}, functions = {}, effects = {}, config, clock: clockMode = 'ticker', drains = [], hatches = [], compute }: EdgeOptions) {
+export function edgeObject({ assets, tables, schema, accountsOnly, admin, recovery, storageFormat, machines = {}, functions = {}, flags, effects = {}, bridges = {}, config, clock: clockMode = 'ticker', drains = [], hatches = [], compute }: EdgeOptions) {
   if (compute?.physicalSnapshots && !compute.reader) throw new Error('physical snapshots require an immutable reader owner')
   // pgl_step reaches the step through the isolate: one set of machines per Worker.
-  installHostStep(machines, functions)
+  installHostStep(machines, functions, flagHost())
   const hasAirlock = Object.keys(effects).length > 0
   // The tables whose writes carry a secret field (pronto's #Field.secret), by
   // the fields and the key a sealed value is bound by.
@@ -143,11 +151,20 @@ export function edgeObject({ assets, tables, schema, admin, recovery, storageFor
     readonly #readers = new ComputeReaderOwners(this.ctx.storage.sql)
     #resetting = false
     readonly #snapshotAdmission = snapshotAdmission()
+    #flagEdits = 0
+    #flagAuditAt: number | null = null
+    #flagTableReady = !flags
     #cluster: Promise<{ db: PGlite; cluster: EdgeCluster; clock: Clock; airlock: EdgeAirlock; ticks: boolean }> | null = null
 
     // One instance per hatch for this object's life, so what it remembers between
     // requests, such as a rate limit, holds. One that fails to create is not kept.
     readonly #hatches = new Map<EdgeHatch, ReturnType<EdgeHatch['create']>>()
+
+    async #seedFlags(db: PGlite, flagRelease: string | null) {
+      if (!flagRelease) throw new Error('flag seeding requires the generated release digest')
+      const deployment = edgeDeployment(config, this.env as unknown as Record<string, unknown>)
+      await db.query('SELECT pronto_flags.seed($1, $2, $3)', [flagRelease, flags?.declaration ?? { flags: {} }, flags ? deployment.section.flags : {}])
+    }
 
     #boot() {
       if (this.#resetting || !this.#dir.storageReady) throw new DataDirectoryLoading()
@@ -165,7 +182,12 @@ export function edgeObject({ assets, tables, schema, admin, recovery, storageFor
         // role: between requests the session holds the service's claims, as
         // the drains state theirs.
         await db.exec(`SELECT set_config('request.jwt.claims', '{"role":"service"}', false)`)
-        await installEngines(db, machines, Object.keys(functions))
+        const hasStore = flags && (await db.query<{ present: boolean }>("SELECT to_regnamespace('pronto_flags') IS NOT NULL AS present")).rows[0].present
+        this.#flagTableReady = !flags || !!hasStore
+        if (admin?.flags && hasStore && (await db.query<{ pending: boolean }>('SELECT EXISTS(SELECT FROM pronto_flags.pending_events) AS pending')).rows[0].pending) {
+          this.#flagAuditAt = Date.now() + 30_000
+        }
+        await installEngines(db, machines, Object.keys(functions), !!hasStore)
         const ticks = clockMode === 'ticker' && await hasSchedules(db)
         const env = (name: string) => {
           const v = (this.env as unknown as Record<string, unknown>)[name]
@@ -187,7 +209,19 @@ export function edgeObject({ assets, tables, schema, admin, recovery, storageFor
           override: recovery,
         })
         const cluster = await createEdgeCluster({
-          db, tables, schema, admin, secret: this.env.JWT_SECRET, log: console.error, drains, providers,
+          armFlagAudit: async () => {
+            this.#flagEdits++
+            const at = this.#flagAuditAt ??= Date.now() + 30_000
+            await this.ctx.storage.transaction(async txn => {
+              const standing = await txn.getAlarm()
+              if (standing === null || at < standing) await txn.setAlarm(at)
+            })
+          },
+          publishFlagEvent: async event => {
+            if (!this.env.EVENTS) throw new Error('flag audit needs the events stream')
+            await this.env.EVENTS.send([{ ...event, received_at: new Date().toISOString() }])
+          },
+          db, tables, schema, accountsOnly, admin, secret: this.env.JWT_SECRET, log: console.error, drains, providers,
           recovery: resolvedRecovery,
           androidApkKeyHashes: env('ANDROID_APK_KEY_HASHES'),
           nativeSchemes: env('NATIVE_SCHEMES'),
@@ -225,7 +259,7 @@ export function edgeObject({ assets, tables, schema, admin, recovery, storageFor
         // A frozen archive's stands at the retry alone.
         const clock = createClock({
           db, read: (fn) => cluster.read(fn), crud: serviceCrud(cluster.service), ticks,
-          also: () => earliest(cluster.installed()?.retryAt() ?? null, airlock.retryAt()),
+          also: () => earliest(cluster.installed()?.retryAt() ?? null, airlock.retryAt(), this.#flagAuditAt),
           timer: {
             get: () => this.ctx.storage.getAlarm(),
             set: (at) => this.ctx.storage.setAlarm(at),
@@ -238,14 +272,14 @@ export function edgeObject({ assets, tables, schema, admin, recovery, storageFor
         if (secretTables.size > 0) {
           const published = JSON.parse(this.env.AIRLOCK_SEAL_PUBLIC ?? die('an effect reads a secret field, and AIRLOCK_SEAL_PUBLIC, its seal key\'s public half, is not set')) as { kid: string; key: JsonWebKey }
           if (await sealKid(published.key) !== published.kid) die('AIRLOCK_SEAL_PUBLIC names a key its id is not')
-          await cluster.serialize(() => db.transaction(async (tx) => {
+          await cluster.read(() => db.transaction(async (tx) => {
             await tx.exec(SEAL_TABLES_SQL)
             await tx.query(PUBLISH_SEAL_SQL, [published.kid, JSON.stringify(published.key)])
           }))
         }
         if (hasAirlock) await db.listen('"jobs:insert"', () => this.ctx.waitUntil(airlock.drain()))
         await clock.arm()
-        this.#signalCompute()
+        if (this.#flagTableReady) this.#signalCompute()
         return { db, cluster, clock, airlock, ticks }
       })().catch((e) => {
         // A boot that failed leaves nothing to answer with; the next request
@@ -446,7 +480,8 @@ export function edgeObject({ assets, tables, schema, admin, recovery, storageFor
             return cluster.serialize(() => db.transaction(fn))
           },
         }
-        served = hatch.create({ database, env: this.env as unknown as Record<string, unknown> })
+        const env = Object.fromEntries(Object.entries(this.env).filter(([name, value]) => typeof value === 'string' || !name.startsWith('BRIDGE_') || hatch.bridgeBindings?.includes(name)))
+        served = hatch.create({ database, env })
         this.#hatches.set(hatch, served)
       }
       return served
@@ -485,7 +520,14 @@ export function edgeObject({ assets, tables, schema, admin, recovery, storageFor
     /** The dispatcher's claim on a run it was handed (dispatch.ts). While a
      * directory loads no run is the ledger's: the run is skipped, and the
      * loaded directory's own lease dispatches what it still owes. */
-    async effectClaim(key: string, token: string, claimant: string): Promise<ClaimedRun | null> {
+    async effectFlags(): Promise<Record<string, unknown>> {
+      const { db, cluster } = await this.#boot()
+      const result = await cluster.serialize(() => db.query<{ flags: Record<string, unknown> }>('SELECT pronto_flags.server_values() AS flags'))
+      return result.rows[0].flags
+    }
+
+    async effectClaim(key: string, token: string, claimant: string, dispatcherRoutes?: string): Promise<ClaimedRun | null> {
+      if (dispatcherRoutes !== keyedEffectRoutes(edgeDeployment(config, this.env as unknown as Record<string, unknown>), bridges)) return null
       if (this.#resetting || !this.#dir.complete || !this.#dir.storageReady) return null
       const run = await this.#effects((airlock) => airlock.claim(key, token, claimant))
       const d = run && effects[run.effect]?.declaration
@@ -635,21 +677,36 @@ export function edgeObject({ assets, tables, schema, admin, recovery, storageFor
       if (!this.#dir.complete || !this.#dir.storageReady) return
       // A frozen archive with no drains or effects owes nothing an alarm could
       // stand at: one left standing is cleared without booting.
-      if (clockMode === 'disabled' && drains.length === 0 && !hasAirlock) {
+      if (clockMode === 'disabled' && drains.length === 0 && !hasAirlock && !admin?.flags) {
         return this.ctx.storage.deleteAlarm()
       }
       const { cluster, clock, airlock, ticks } = await this.#boot()
-      // A failed drain's retry is called within the alarm, not on a timer an
-      // eviction would drop.
-      await (await cluster.drains()).retryDue()
-      if (hasAirlock) await airlock.drain()
-      if (!ticks) {
-        await clock.arm()
+      if (!this.#flagTableReady) return
+      const runJobs = async () => {
+        await (await cluster.drains()).retryDue()
+        if (hasAirlock) await airlock.drain()
+        if (ticks) {
+          const { report, failed } = await clock.sweep('alarm')
+          if (failed) console.error(`edge sweep failed: ${JSON.stringify(report.schedules.filter((s) => s.error !== undefined))}`)
+          if (hasAirlock) await airlock.drain()
+        }
+      }
+      if (this.#flagAuditAt === null) {
+        await runJobs()
+        if (!ticks) await clock.arm()
         return
       }
-      const { report, failed } = await clock.sweep('alarm')
-      if (failed) console.error(`edge sweep failed: ${JSON.stringify(report.schedules.filter((s) => s.error !== undefined))}`)
-      if (hasAirlock) await airlock.drain()
+      this.#flagAuditAt = Date.now() + 30_000
+      const edits = this.#flagEdits
+      const deliverAudit = async () => {
+        await cluster.drainFlagEvents()
+        if (edits === this.#flagEdits) this.#flagAuditAt = null
+      }
+      const results = await Promise.allSettled([runJobs(), deliverAudit()])
+      await clock.arm()
+      const errors = results.flatMap(result => result.status === 'rejected' ? [result.reason] : [])
+      if (errors.length === 1) throw errors[0]
+      if (errors.length) throw new AggregateError(errors, 'edge jobs and flag audit failed')
     }
 
     /** The database once booted, and the alarm re-read from it, for a
@@ -664,6 +721,7 @@ export function edgeObject({ assets, tables, schema, admin, recovery, storageFor
       if (!this.#dir.complete) throw new DataDirectoryLoading()
       return await this.#snapshotAdmission(priority, async () => {
         const { cluster } = await this.#boot()
+        if (!this.#flagTableReady) throw new DataDirectoryLoading()
         return await cluster.publicSnapshot(this.#dir.generation, use, priority)
       })
     }
@@ -736,8 +794,24 @@ export function edgeObject({ assets, tables, schema, admin, recovery, storageFor
         const applied = await cluster.read(async (): Promise<string[] | Response> => {
           if (this.#resetting) return json({ error: 'the data directory is loading' }, 503)
           try {
-            const names = await applyScripts(db, scripts, console.error)
-            if (names.length) await db.exec('CHECKPOINT')
+            const hasStore = (await db.query<{ present: boolean }>("SELECT to_regprocedure('pronto_flags.seed(text,jsonb,jsonb)') IS NOT NULL AS present")).rows[0].present
+            const names = await applyScripts(db, scripts, console.error, async () => {
+              if (!flags && !hasStore) return
+              await db.exec('BEGIN')
+              try {
+                if (flags) {
+                  await db.exec(flags.store)
+                  await installEngines(db, {}, [], true)
+                }
+                await this.#seedFlags(db, req.headers.get('x-pronto-flag-release'))
+                await db.exec('COMMIT')
+                this.#flagTableReady = true
+              } catch (error) {
+                await db.exec('ROLLBACK')
+                throw error
+              }
+            })
+            if (names.length || flags || hasStore) await db.exec('CHECKPOINT')
             return names
           } catch (error) {
             if (error instanceof NoLedger || error instanceof ChangedScript || error instanceof OutOfOrderScript || error instanceof UnrunnableScript) return json({ error: error.message }, 409)
@@ -770,6 +844,13 @@ export function edgeObject({ assets, tables, schema, admin, recovery, storageFor
           req = new Request(req, { headers, body: req.body.pipeThrough(new DecompressionStream('gzip')) })
         }
         return this.#dir.importing(path.slice('/import/'.length), req)
+      }
+      if (flags && !this.#flagTableReady && this.#dir.complete && this.#dir.storageReady) {
+        await this.#boot()
+        if (!this.#flagTableReady) {
+          await req.body?.pipeTo(new WritableStream())
+          return json({ error: 'deployment flags are being seeded' }, 503)
+        }
       }
       const hatch = hatchAt(hatches, path)
       if (hatch) {

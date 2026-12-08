@@ -334,12 +334,18 @@ def test_schema_jobs [] {
 	assert ($yaml | str contains "docker_process_init_files /docker-entrypoint-initdb.d/*")
 	# A built database without the queue's or the airlock's schema, which the
 	# program's first effect needs, is refused rather than half upgraded.
-	let rerun = ($yaml | from yaml | where kind == Job and metadata.name == sample-initdb | first | get spec.template.spec.containers.0.command.2)
+	let raw = ($yaml | from yaml | where kind == Job and metadata.name == sample-initdb | first | get spec.template.spec.containers.0.command.2)
+	# Kubernetes reads $(VAR) in a command and reduces $$ to $, so psql got
+	# `DO $` for apply.sql's `DO $$` and the Job never completed: every $ is
+	# doubled, and the container sees the script byte for byte.
+	assert (not (($raw | str replace --all '$$' '') | str contains '$')) "a single $ is expanded by Kubernetes"
+	let rerun = ($raw | str replace --all '$$' '$')
+	assert ($rerun | str contains "DO $$") "apply.sql keeps its PL/pgSQL dollar quotes"
 	assert ($rerun | str contains "for step in graphile_worker airlock; do") $rerun
 	assert ($rerun | str contains "SELECT 1 FROM pg_namespace WHERE nspname = '${step}'") $rerun
 	# A script the program holds as applied bytes is history: its CREATE
 	# SCHEMA, run again on a built database, failed the second release.
-	assert ($rerun | str contains 'case " 016_mecha_actors.sql " in *" ${f##*/} "*) continue ;; esac') $rerun
+	assert ($rerun | str contains r#'case ' 016_mecha_actors.sql ' in *" ${f##*/} "*) continue ;; esac'#) $rerun
 	assert ($yaml | str contains "name: sample-migrate")
 	assert ($yaml | str contains "image: localhost:5001/sample-migrate:latest")
 	assert ($yaml | str contains "value: schedule")
@@ -718,7 +724,10 @@ def test_cloud_release_refused [] {
 def test_native_runtime [] {
 	print "test native CDC services persist state and never deploy compose credentials..."
 	let app = (resolve-app ($fixtures_dir | path join native))
-	let runtime = (runtime-services (open ($app.dir | path join compose.yaml)))
+	let compose = (open ($app.dir | path join compose.yaml))
+	let runtime = (runtime-services $compose)
+	let native_only = (runtime-services ($compose | upsert services.conduit.scale 1) {hostOnlyServices: [conduit mesh-events redis transform]})
+	assert equal ($native_only | columns | sort) [compute risingwave]
 	assert equal $runtime.compute.databaseEnvironment [DATABASE_URL]
 	assert equal $runtime.risingwave.databaseEnvironment []
 	assert not (($runtime | to json) | str contains "dev-password")
@@ -975,10 +984,8 @@ def test_airlock_manifests [] {
 	# A release's airlock, which refuses the development key by its id
 	# however the release spells it, where the byte check above sees bytes.
 	assert equal (do $value AIRLOCK_RELEASE) k8s
-	# The ledger's upgrade runs as a Job on its own image, after initdb.
 	let jobs = ($docs | where kind == Job | get metadata.name)
-	assert equal $jobs [effects-initdb effects-airlock-upgrade]
-	assert equal ($docs | where kind == Job and metadata.name == effects-airlock-upgrade | first | get spec.template.spec.containers.0.image) "localhost:5001/effects-airlock-upgrade:latest"
+	assert equal $jobs [effects-initdb]
 	# A bridge on k8s runs its container's image, a container bridge and an
 	# isolate alike, under the container's name; the docker-only one does not.
 	for b in [{c: echo, build: echo-appliance} {c: transport, build: transport-appliance}] {

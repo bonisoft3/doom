@@ -4,7 +4,7 @@
 //   identity.ts mint  <appDir>   stamp what has no identity, grow the snapshot
 //   identity.ts check <appDir>   findings as JSON; an error exits 1
 //
-// The snapshot (.pronto/identity.json) is history, not a derivation: only `mint`
+// The snapshot (identity.json) is history, not a derivation: only `mint`
 // writes it and only by growing it, so a program that lost an identity cannot
 // launder the loss by regenerating. The argument is
 // docs/types-and-identity.md#identity, "Identity is append-only, and no model
@@ -15,6 +15,7 @@ import { types, type Types } from "./portable-types.ts";
 import { exportJson } from "./cue.ts";
 import { readCheckInputs } from "./check-inputs.ts";
 import { ifMissing } from "./missing.ts";
+import { composeIr } from "./ir-render.ts";
 
 export type FieldId = { name: string; type: string; retired: boolean; precision?: number; scale?: number };
 export type EntityId = { name: string; fields: Record<string, FieldId> };
@@ -24,7 +25,8 @@ export type Finding = { severity: "error" | "advisory"; path: string; message: s
 type ProgramField = { name: string; type: string; ordinal?: number; retired?: boolean; precision?: number; scale?: number };
 type ProgramEntity = { name: string; table: string; id?: string; fields: ProgramField[] };
 
-const SNAPSHOT = ".pronto/identity.json";
+const SNAPSHOT = "identity.json";
+const LEGACY_SNAPSHOT = ".pronto/identity.json";
 
 /** What the program holds, keyed the way a holder keys it. */
 export function identitiesOf(entities: ProgramEntity[]): Identities {
@@ -89,8 +91,8 @@ export function irDisagreements(ir: string, entities: ProgramEntity[]): Finding[
     const section = sectionOf(ir, e.name);
     if (section === undefined) continue;
     const stamped = /data-type-id="([^"]*)"/.exec(section.open)?.[1];
-    if (stamped !== e.id) {
-      findings.push({ severity: "error", path: "ir.html", message: `#${e.name} carries type id ${stamped ?? "none"} and the program ${e.id}` });
+    if (stamped !== undefined && stamped !== e.id) {
+      findings.push({ severity: "error", path: "ir.html", message: `#${e.name} carries type id ${stamped} and the program ${e.id}` });
     }
     for (const row of section.body.matchAll(/<tr data-ordinal="(\d+)"><td>([^<]*)<\/td>/g)) {
       const field = e.fields.find((f) => f.ordinal === Number(row[1]));
@@ -100,6 +102,13 @@ export function irDisagreements(ir: string, entities: ProgramEntity[]): Finding[
     }
   }
   return findings;
+}
+
+/** irDisagreements over ir.html with its ir/*.html fragments, where an entity's section may live. */
+export async function irFindings(appDir: string, entities: ProgramEntity[]): Promise<Finding[]> {
+  const composed = await composeIr(appDir, "ir.html");
+  if (composed === null) throw new Error(`${appDir}/ir.html: missing`);
+  return irDisagreements(composed.html, entities);
 }
 
 function sectionOf(ir: string, name: string): { open: string; body: string; at: number } | undefined {
@@ -118,7 +127,12 @@ async function exportEntities(appDir: string): Promise<ProgramEntity[]> {
 
 async function readSnapshot(appDir: string): Promise<Identities | undefined> {
   const text = await ifMissing(Deno.readTextFile(`${appDir}/${SNAPSHOT}`), undefined);
-  return text === undefined ? undefined : JSON.parse(text);
+  if (text !== undefined) return JSON.parse(text);
+  const legacy = await ifMissing(Deno.readTextFile(`${appDir}/${LEGACY_SNAPSHOT}`), undefined);
+  if (legacy !== undefined) {
+    throw new Error(`${appDir}/${LEGACY_SNAPSHOT} exists without ${SNAPSHOT}: move it to ${appDir}/${SNAPSHOT} to preserve identity history`);
+  }
+  return undefined;
 }
 
 /** 64 random bits with the top one set, as `capnp id` mints them. */
@@ -227,23 +241,6 @@ export function importStrings(source: string): string {
   return `${source.slice(0, at)}\nimport "strings"\n${source.slice(at)}`;
 }
 
-/** `fresh` is an app no snapshot has recorded: an id its ir.html already
- * carries was copied from another app, so the program's replaces it. */
-export function stampIr(ir: string, e: Required<Pick<ProgramEntity, "id">> & ProgramEntity, fresh = false): string {
-  const section = sectionOf(ir, e.name);
-  if (section === undefined) return ir;
-  let body = section.body;
-  if (!section.open.includes("data-type-id=")) {
-    body = body.replace(section.open, section.open.replace(/>$/, ` data-type-id="${e.id}">`));
-  } else if (fresh) {
-    body = body.replace(section.open, section.open.replace(/data-type-id="[^"]*"/, `data-type-id="${e.id}"`));
-  }
-  for (const f of e.fields) {
-    body = body.replace(`<tr><td>${f.name}</td>`, `<tr data-ordinal="${f.ordinal}"><td>${f.name}</td>`);
-  }
-  return ir.slice(0, section.at) + body + ir.slice(section.at + section.body.length);
-}
-
 async function cueFiles(appDir: string): Promise<string[]> {
   const files: string[] = [];
   for await (const entry of Deno.readDir(appDir)) {
@@ -287,12 +284,6 @@ export async function mint(
   const unminted = after.filter((e) => e.id === undefined).map((e) => e.name);
   if (unminted.length > 0) throw new Error(`still unminted after stamping: ${unminted.join(", ")}`);
 
-  const fresh = (await readSnapshot(appDir)) === undefined;
-  const irPath = `${appDir}/ir.html`;
-  let ir = await Deno.readTextFile(irPath);
-  for (const e of after) ir = stampIr(ir, e as Required<Pick<ProgramEntity, "id">> & ProgramEntity, fresh);
-  await Deno.writeTextFile(irPath, ir);
-
   const program = identitiesOf(after);
   const snapshot = (await readSnapshot(appDir)) ?? {};
   const findings = lost(snapshot, program);
@@ -330,7 +321,7 @@ async function check(appDir: string): Promise<void> {
       }
     }
   }
-  findings.push(...irDisagreements(await Deno.readTextFile(`${appDir}/ir.html`), entities));
+  findings.push(...await irFindings(appDir, entities));
   console.log(JSON.stringify(findings, null, 2));
   if (findings.some((f) => f.severity === "error")) Deno.exit(1);
 }

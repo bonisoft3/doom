@@ -43,6 +43,11 @@
       "watch": true
     },
     {
+      "file": "interpreter/time.js",
+      "target": "/omnishell/interpreter/time.js",
+      "watch": true
+    },
+    {
       "file": "interpreter/fragment.js",
       "target": "/omnishell/interpreter/fragment.js",
       "watch": true
@@ -50,6 +55,11 @@
     {
       "file": "interpreter/data-sync.js",
       "target": "/omnishell/interpreter/data-sync.js",
+      "watch": true
+    },
+    {
+      "file": "interpreter/feature-flags.js",
+      "target": "/omnishell/interpreter/feature-flags.js",
       "watch": true
     },
     {
@@ -238,6 +248,16 @@
       "watch": true
     },
     {
+      "file": "interpreter/vendor/flagd.js",
+      "target": "/omnishell/interpreter/vendor/flagd.js",
+      "watch": true
+    },
+    {
+      "file": "interpreter/vendor/openfeature.js",
+      "target": "/omnishell/interpreter/vendor/openfeature.js",
+      "watch": true
+    },
+    {
       "file": "interpreter/vendor/xstate.js",
       "target": "/omnishell/interpreter/vendor/xstate.js",
       "watch": true
@@ -303,13 +323,43 @@
       "watch": true
     },
     {
-      "file": "shell/shell.yaml",
-      "target": "/srv/shell/shell.yaml",
+      "file": ".pronto/shell/index.json",
+      "target": "/srv/.pronto/shell/index.json",
       "watch": true
     },
     {
-      "file": "shell/shell.json",
-      "target": "/srv/shell/shell.json",
+      "file": ".pronto/shell/schema/frag.json",
+      "target": "/srv/.pronto/shell/schema/frag.json",
+      "watch": true
+    },
+    {
+      "file": ".pronto/shell/schema/match.json",
+      "target": "/srv/.pronto/shell/schema/match.json",
+      "watch": true
+    },
+    {
+      "file": ".pronto/shell/schema/player.json",
+      "target": "/srv/.pronto/shell/schema/player.json",
+      "watch": true
+    },
+    {
+      "file": ".pronto/shell/routes/arena.json",
+      "target": "/srv/.pronto/shell/routes/arena.json",
+      "watch": true
+    },
+    {
+      "file": ".pronto/shell/routes/lobby.json",
+      "target": "/srv/.pronto/shell/routes/lobby.json",
+      "watch": true
+    },
+    {
+      "file": ".pronto/shell/seed/match.jsonl",
+      "target": "/srv/.pronto/shell/seed/match.jsonl",
+      "watch": true
+    },
+    {
+      "file": ".pronto/shell/seed/player.jsonl",
+      "target": "/srv/.pronto/shell/seed/player.jsonl",
       "watch": true
     },
     {
@@ -4923,8 +4973,18 @@
       "watch": true
     },
     {
-      "file": "ir/card.css",
-      "target": "/srv/docs/ir/card.css",
+      "file": ".pronto/ir/card.css",
+      "target": "/srv/docs/.pronto/ir/card.css",
+      "watch": true
+    },
+    {
+      "file": ".pronto/ir/cards.js",
+      "target": "/srv/docs/.pronto/ir/cards.js",
+      "watch": true
+    },
+    {
+      "file": ".pronto/ir/cards.json",
+      "target": "/srv/docs/.pronto/ir/cards.json",
       "watch": true
     },
     {
@@ -4938,18 +4998,18 @@
       "watch": true
     },
     {
-      "file": "ir/neighbourhood-app.svg",
-      "target": "/srv/docs/ir/neighbourhood-app.svg",
+      "file": ".pronto/ir/neighbourhood-app.svg",
+      "target": "/srv/docs/.pronto/ir/neighbourhood-app.svg",
       "watch": true
     },
     {
-      "file": "ir/neighbourhood-arena.svg",
-      "target": "/srv/docs/ir/neighbourhood-arena.svg",
+      "file": ".pronto/ir/neighbourhood-arena.svg",
+      "target": "/srv/docs/.pronto/ir/neighbourhood-arena.svg",
       "watch": true
     },
     {
-      "file": "ir/neighbourhood-lobby.svg",
-      "target": "/srv/docs/ir/neighbourhood-lobby.svg",
+      "file": ".pronto/ir/neighbourhood-lobby.svg",
+      "target": "/srv/docs/.pronto/ir/neighbourhood-lobby.svg",
       "watch": true
     },
     {

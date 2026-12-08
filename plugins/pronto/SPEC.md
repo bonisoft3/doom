@@ -203,8 +203,10 @@ Engineering-altitude design doc, plain HTML, pinned per compile. Renders with
 no JS except mermaid (pinned CDN + SRI) and an inline CEL highlighter. Large IRs
 may split sections across `ir/*.html` fragments and include them from `ir.html`
 via `<link rel="import" href="ir/...">` or `![[ir/...]]`; the compiler composes
-them, renders cards and neighbourhoods into each fragment in place, and hashes
-every fragment alongside `ir.html`.
+them in document order and hashes every fragment alongside `ir.html`. Generation
+also writes a Markdown companion beside the HTML (for example, `ir.md`). It
+includes the authored prose and the entity cards and neighbourhoods that the
+browser loads from sidecars. Edit the HTML and regenerate the companion.
 
 ### Head metadata
 
@@ -230,19 +232,22 @@ navigation from the brief) plus data attributes:
   mecha machine's and an effect's their declared `ir`. Presence is by reach
   (review by consequence): a `tab` entity, its validations, its charts and the
   handlers only they name are machine-checked and owe no element; `device` or
-  above does. **The compiler draws the entity's card**: right after an
-  `entity` element's opening tag, `write.ts` keeps a generated region
-  (`<!-- pronto:card -->…<!-- /pronto:card -->`, never hand-edited) holding
-  the card — its chips, field names, referrers, references, validations, the
-  derived line, and for an entity a machine moves, the chart as a D2 picture
-  carrying the `machine` (and `effect`) element — and links `ir/card.css` from
-  the head. The picture comes from the `d2` the app's `.mise.toml` pins beside
-  `buf` and `duckdb` (the scaffold carries it), run in the app directory with no
-  browser. The card's field table carries the notes column of the authored
+  above does. **The compiler draws the entity's card into a sidecar**:
+  `write.ts` emits entity cards — chips, field names, referrers, references,
+  validations, the derived line, and for an entity a machine moves, the chart
+  as a D2 picture carrying the `machine` (and `effect`) element — into
+  `.pronto/ir/cards.json`, mounted onto each `entity` element at load time by
+  `<script type="module" src=".pronto/ir/cards.js"></script>` and styled by
+  `.pronto/ir/card.css`, leaving `ir.html` 100% authored (no generated HTML
+  region inside `ir.html`; requires HTTP/ladder serving rather than `file://`).
+  On first generation the compiler installs the card loader and migrates its legacy inline card and diagram regions in the document and its fragments.
+  The picture comes from the `d2` the app's `.mise.toml` pins beside `buf` and
+  `duckdb` (the scaffold carries it), run in the app directory with no browser.
+  The card's field table carries the notes column of the authored
   `data-extract="fields"` table, which `card.css` then hides under the card: it
   stays in ir.html as hop 2's input, shown again from the card's "authored
-  table" toggle, beside the entity as collapsible JSON. The author's prose
-  stays outside the region
+  table" toggle, beside the entity as collapsible JSON. The author's prose stays
+  around the entity section; no authored element is overwritten.
 - **Screen neighbourhoods are compiled from reads.** Each screen element
   carries a generated D2 graph of exactly the entities its settled `reads`
   name, including embedded relations and disconnected entities. References are
@@ -250,8 +255,8 @@ navigation from the brief) plus data attributes:
   ends belong to that screen. Nodes show primary keys, references and machine
   fields; retired and platform stamp columns are omitted. A generated app
   overview is the union of the screen graphs, not every entity in the schema.
-  Both use the app's pinned D2 and are written beside the document as
-  `ir/neighbourhood-<screen>.svg` and `ir/neighbourhood-app.svg`, shown by
+  Both use the app's pinned D2 and are written under `.pronto/ir/` as
+  `.pronto/ir/neighbourhood-<screen>.svg` and `.pronto/ir/neighbourhood-app.svg`, shown by
   `<img>`, so ir.html stays the prose, cards and frames a reader loads. The
   adjacent entity list carries the links to entity cards and remains readable
   without the picture. See
@@ -485,10 +490,12 @@ before mutation; on delete, the event row and prior item are the deleted row.
 A false result is a named non-retriable refusal; every non-boolean is a program
 error. The predicate ABI and authoring contract are in [[GUIDE#validations|the guide]].
 
-For a retained database, apply the generated `009_validations.sql` and
-`010_machines.sql` together in an application migration while writes are
-stopped. The former keeps predicate function identities and removes the old
-validation-only trigger; the latter installs guarded lifecycle interpreters.
+For a retained database, apply the generated validations step
+(`009_validations.sql`, or where `state.steps.validations` places it beside
+database functions) and the machines step together in an
+application migration while writes are stopped. The former keeps predicate
+function identities and removes the old validation-only trigger; the latter
+installs guarded lifecycle interpreters.
 Changing declarations alone does not upgrade an initialized volume.
 
 **A server machine's `after` is a durable timer.** As in XState, a key is a
@@ -552,7 +559,7 @@ state with an `after` has a schedule for each of the state's delays
 
 **A terminal chart is closed over the entity's row.** `context` is refused:
 other columns start from the entity's field defaults. The emitted
-`shell.yaml` schema carries defaults as literal values: a SQL quoted string
+`.pronto/shell/schema/*.json` carries defaults as literal values: a SQL quoted string
 is decoded, booleans retain their type, and `NULL` becomes null. Numeric
 defaults follow the field's carrier: `int64` and `decimal` retain exact
 canonical strings; other numeric types carry numbers.
@@ -702,7 +709,7 @@ boundary makes a value canonical, is
 [types and identity](docs/types-and-identity.md).
 
 An entity is a durable identity — a Cap'n Proto type id, with ordinals for its
-fields — that only `identity.ts` mints and `.pronto/identity.json` keeps
+fields — that only `identity.ts` mints and `identity.json` keeps
 append-only ([workflow](GUIDE.md#identity),
 [argument](docs/types-and-identity.md#identity)).
 The `ir` strings the bijection compares are the ids, PascalCase for entities,
@@ -745,7 +752,7 @@ reachable and a gate it cannot satisfy is a gate it will route around. Lints
 13. Every `cel:` has its parsed IR in `.pronto/cel.json`, and every derived
     file still hashes to what the derivation wrote — both asked by lint 14.
 14. The fact-store invariants in `plugins/pronto/invariants.sql`, evaluated by
-    DuckDB over `.pronto/facts.json`. The queries state the modality they read:
+    DuckDB over `.pronto/facts/*.jsonl`. The queries state the modality they read:
     a program fact is closed, so naming something outside it is a
     contradiction; an ir fact is loose, so a claim with no witness is a finding
     while a program fact no diagram draws is not. `.mise.toml` is
