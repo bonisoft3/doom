@@ -655,7 +655,10 @@ export function createStore(base = "", cfg = {}, { refreshUrl = /** @type {strin
   const pendingSession = cfg.ensureSession ?? null;
   const ensureWriteSession = cfg.ensureWriteSession ?? null;
   const subjectlessVisitor = cfg.visitor === true || ensureWriteSession !== null;
-  const deferPrivateReads = () => subjectlessVisitor && !pendingSession && !token();
+  // A public visit carries public rows only. Private offline rows are opened
+  // separately under the current subject.
+  const publicRestore = cfg.publicCheckpoint != null;
+  const deferPrivateReads = () => publicRestore || (subjectlessVisitor && !pendingSession && !token());
   const flagListeners = new Set();
   const visitorWaiters = new Set();
   const notifySessionAvailable = () => {
@@ -758,6 +761,7 @@ export function createStore(base = "", cfg = {}, { refreshUrl = /** @type {strin
   // listed apart from the tables the terminal subscribes.
   const local = cfg.local ?? {};
   const liveFlags = !!cfg.flags?.length && !cfg.staticFlags;
+  const checkpointTable = t => (liveFlags && t === "pronto_client_flags") || ["offline", "live"].includes(cfg.schema?.[t]?.durability);
   const tables = [...(cfg.tables ?? []).filter(t => !cfg.flags || t !== "pronto_client_flags" || liveFlags), ...Object.keys(local)];
   // The carrier table the shell was served with (shell.yaml `carriers`); it
   // decides what canonical is, and the client converts into it. Bound on the
@@ -775,6 +779,7 @@ export function createStore(base = "", cfg = {}, { refreshUrl = /** @type {strin
   const lazy = (table) => cfg.read?.[table] === "lazy";
   const hostStorage = globalThis.__omnishellStorage;
   const sql = cfg.sql ?? globalThis.__omnishellSql ?? hostStorage?.sql;
+  const snapshots = sql ? undefined : cfg.snapshots;
   const deviceStorage = cfg.deviceStorage ?? globalThis.__omnishellDeviceStorage ?? (
     hostStorage?.kv ? { getItem: (k) => hostStorage.kv.get(k), setItem: (k, v) => hostStorage.kv.set(k, v) } : undefined
   );
@@ -792,7 +797,13 @@ export function createStore(base = "", cfg = {}, { refreshUrl = /** @type {strin
   });
   if (liveFlags) globalThis.addEventListener?.("offline", disconnected);
   const client = createClient({
-    ...(liveFlags && { onShapeConnection(table, state) { if (table === "pronto_client_flags") connected(state); } }),
+    ...((liveFlags || cfg.onReconnect) && { onShapeConnection(table, state) {
+      if (table === "pronto_client_flags") connected(state);
+      if (state && globalThis.navigator?.onLine) cfg.onReconnect?.();
+    } }),
+    snapshots,
+    publicCheckpoint: cfg.publicCheckpoint,
+    onPublicChange: cfg.onPublicChange,
     carriers: cfg.carriers,
     // cfg.keys names the pk of every table whose pk is not "id" (pipeline
     // sinks like note_progress key on their subject). Without it the synced
@@ -812,6 +823,7 @@ export function createStore(base = "", cfg = {}, { refreshUrl = /** @type {strin
         ? cfg.schema?.[t]?.fields?.map((f) => (f.subject ? { ...f, default: "auth_uid()" } : f))
         : cfg.schema?.[t]?.fields,
       durability: local[t],
+      checkpoint: checkpointTable(t),
       // An account-gated public declaration can have additional database
       // policies. Mint its shape token and keep its cache per account.
       access: cfg.auth?.guests === false && cfg.access?.[t]?.scope === "public" ? undefined : cfg.access?.[t],
@@ -857,11 +869,12 @@ export function createStore(base = "", cfg = {}, { refreshUrl = /** @type {strin
   // that decides it changes (accessDeps below).
   const access = cfg.access ?? {};
   const judged = Object.fromEntries(Object.entries(access).filter(([t]) => local[t] !== undefined));
-  const subjectlessReadable = (t) =>
-    local[t] !== undefined || (!cfg.auth?.required && (!access[t] || access[t].scope === "public"));
+  const canReadWithoutSessionRequest = (t) =>
+    local[t] !== undefined || (!cfg.auth?.required && (!access[t] || access[t].scope === "public")) ||
+    (!!snapshots && !!userId() && cfg.schema?.[t]?.durability === "offline");
   const needsSessionForRead = (table, opts = {}) =>
     [table, ...embedDeps(opts.select, table, cfg.schema), ...accessDeps(table)]
-      .some((t) => !subjectlessReadable(t));
+      .some((t) => !canReadWithoutSessionRequest(t));
   const keyOf = (t) => cfg.keys?.[t] ?? "id";
   const requestOnly = (table) => cfg.schema?.[table]?.durability === "server";
 
@@ -1872,7 +1885,7 @@ export function createStore(base = "", cfg = {}, { refreshUrl = /** @type {strin
   function projectNow(table, rows) {
     const p = foldSinks.get(table);
     if (p === undefined || rows.length === 0 || p.pair === undefined) return rows;
-    if (deferPrivateReads() && (!subjectlessReadable(p.from) || !subjectlessReadable(p.pair.table))) return rows;
+    if (deferPrivateReads() && (!canReadWithoutSessionRequest(p.from) || !canReadWithoutSessionRequest(p.pair.table))) return rows;
     const source = client.collections[p.from];
     if (source === undefined) return rows;
     whole(p.from, `the fold projection of ${table}`);
@@ -2528,7 +2541,7 @@ export function createStore(base = "", cfg = {}, { refreshUrl = /** @type {strin
       return () => { flagListeners.delete(wake); for (const stop of stops) stop(); };
     }
     if (deferPrivateReads() && needsSessionForRead(table, opts)) {
-      if (!ensureWriteSession) return () => {};
+      if (publicRestore || !ensureWriteSession) return () => {};
       let stopped = false;
       let stop = () => {};
       const waiter = () => {
@@ -2578,8 +2591,8 @@ export function createStore(base = "", cfg = {}, { refreshUrl = /** @type {strin
       };
     };
     const deferPrivateDep = (t, start, onReady) => {
-      if (!deferPrivateReads() || subjectlessReadable(t)) return afterSession(start);
-      if (!ensureWriteSession) return () => {};
+      if (!deferPrivateReads() || canReadWithoutSessionRequest(t)) return afterSession(start);
+      if (publicRestore || !ensureWriteSession) return () => {};
       let stopped = false;
       let stop = () => {};
       const waiter = () => {
@@ -2622,7 +2635,11 @@ export function createStore(base = "", cfg = {}, { refreshUrl = /** @type {strin
     // the load to end, and go out together then.
     const loading = view === null ? demands : [view];
     const wakes = coalesce(fn, () => loading.some(entry => !entry.complete()));
-    const loaded = () => (stoodIn.has(recallKey(table, opts.order, opts)) ? wakes.widened() : wakes.released());
+    const loaded = () => {
+      cfg.onPublicChange?.();
+      if (stoodIn.has(recallKey(table, opts.order, opts))) wakes.widened();
+      else wakes.released();
+    };
     const unloads = demands.map(entry => {
       entry.waiters.add(loaded);
       const off = entry.view.on("loadingSubset:change", event => {
@@ -2730,14 +2747,14 @@ export function createStore(base = "", cfg = {}, { refreshUrl = /** @type {strin
       const own = (changes) => {
         if (touches(preds, changes)) wakes.widened();
       };
-      let uncaught = deps.filter((t) => local[t] === undefined && (!deferPrivateReads() || subjectlessReadable(t))).length;
+      let uncaught = deps.filter((t) => local[t] === undefined && (!deferPrivateReads() || canReadWithoutSessionRequest(t))).length;
       // Which tables a served read not yet asked for depends on is not known
       // here, so a change that would wake any server read drops them all.
       const moved = (wake) => (changes) => (invalidate(), wake(changes));
       const stops = deps.map((t) => {
         const wake = filtered(t) ? own : wakes.widened;
         if (local[t] !== undefined) return watch(client.collections[t], moved(wake));
-        if (deferPrivateReads() && !subjectlessReadable(t)) {
+        if (deferPrivateReads() && !canReadWithoutSessionRequest(t)) {
           return deferPrivateDep(t, () => client.subscribeInvalidation(t, (changes) => moved(wake)(changes)));
         }
         let caughtUp = false;
@@ -3390,6 +3407,19 @@ export function createStore(base = "", cfg = {}, { refreshUrl = /** @type {strin
   return {
     flagSnapshot,
     waitForFlags,
+    publicCheckpoint() {
+      const snapshot = client.publicCheckpoint();
+      for (const t of tables) {
+        if (!checkpointTable(t) || cfg.access?.[t]?.scope !== "public") continue;
+        const collection = client.collections[t];
+        if (collection.subscriberCount && (!snapshot[t] || collection.isLoadingSubset)) return;
+      }
+      for (const entry of views.values()) {
+        if (entry.view.subscriberCount && !entry.complete()) return;
+      }
+      if (liveFlags && !flagSnapshot()) return;
+      return snapshot;
+    },
     query,
     answer,
     answers,
@@ -3427,6 +3457,7 @@ export function createStore(base = "", cfg = {}, { refreshUrl = /** @type {strin
     adoptProvisionalSubject: (fromSubject, toSubject) => client.adoptProvisionalSubject(fromSubject, toSubject),
     async wipeAccountData(deletedSubject) {
       clearAllServed();
+      await snapshots?.wipe(deletedSubject);
       if (sql) {
         const existing = new Set(
           (await Promise.resolve(sql.query("SELECT name FROM sqlite_master WHERE type = 'table'")))
@@ -3476,6 +3507,7 @@ export function createStore(base = "", cfg = {}, { refreshUrl = /** @type {strin
       mutatilazys.clear();
       client.dispose?.();
       await Promise.all(Object.values(client.collections).map(c => c.cleanup()));
+      await snapshots?.close();
       transport.close();
       await new Promise((r) => setTimeout(r, 0));
     },

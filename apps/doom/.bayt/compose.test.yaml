@@ -16,21 +16,6 @@ services:
           docker/dockerfile:1.27@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
     image: bayt-doom-test:${BAYT_IMAGE_TAG:-${COMPOSE_PROJECT_NAME}}
     scale: 0
-  doom-test_bayt:
-    build:
-      additional_contexts:
-        doom-build_bayt: service:doom-build_bayt
-        doom-generate_bayt: service:doom-generate_bayt
-        doom-setup_bayt: service:doom-setup_bayt
-      context: ".."
-      dockerfile: .bayt/Dockerfile.test
-      target: test_bayt
-      args:
-        BAYT_DIR: ${MONOREPO_COMPOSE_MODE:+apps/doom}
-        BUILDKIT_SYNTAX: >-
-          docker/dockerfile:1.27@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
-    image: bayt-doom-test_bayt:latest
-    scale: 0
   doom-test_srcs:
     build:
       additional_contexts:
@@ -45,4 +30,19 @@ services:
         BUILDKIT_SYNTAX: >-
           docker/dockerfile:1.27@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
     image: bayt-doom-test_srcs:latest
+    scale: 0
+  doom-test_bayt:
+    build:
+      additional_contexts:
+        doom-build_bayt: service:doom-build_bayt
+        doom-generate_bayt: service:doom-generate_bayt
+        doom-setup_bayt: service:doom-setup_bayt
+      context: ".."
+      dockerfile: .bayt/Dockerfile.test
+      target: test_bayt
+      args:
+        BAYT_DIR: ${MONOREPO_COMPOSE_MODE:+apps/doom}
+        BUILDKIT_SYNTAX: >-
+          docker/dockerfile:1.27@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
+    image: bayt-doom-test_bayt:latest
     scale: 0

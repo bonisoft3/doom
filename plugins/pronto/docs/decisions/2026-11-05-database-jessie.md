@@ -112,12 +112,12 @@ Alternatives not taken:
 
 ### `pgl_step` in the page
 
-The page's cluster runs stock `@electric-sql/pglite`, which lacks `pgl_step`: the
-module is linked into [[../../../../libraries/mecha/packages/pglite-workerd/README|pglite-workerd]]'s
-own reproducible build. Nothing in `pgl_step` is workerd's: it hands the call to
-whatever host sets `globalThis.__pgliteStep`, and a page's realm can. A browser
-loader or a browser variant of that build would give the page the engine every
-position here uses, so `pages` would stop refusing validations and gain functions.
+The page's cluster runs [[../../../../libraries/mecha/packages/mecha-pglite/README|mecha-pglite]]'s
+build, which links `pgl_step`, but no host answers it there yet. Nothing in
+`pgl_step` is workerd's: it hands the call to whatever host sets
+`globalThis.__pgliteStep`, and a page's realm can. A host step in the page's
+cluster would give it the engine every position here uses, so `pages` would
+stop refusing validations and gain functions.
 PGlite lacking an engine of its own is beside the point here: the step calls back into the
 host's engine.
 

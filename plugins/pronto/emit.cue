@@ -1839,11 +1839,10 @@ _sqlType: {
 	// entity's policies), not an inline EXISTS: the via table's own policy
 	// references this table back, and inlining would recurse (Postgres aborts
 	// with "infinite recursion detected in policy").
-	_shared: [
-		if (#isShared & {a: U.a}).out {" OR \(U.table)_role(\(U.qual).id) IS NOT NULL"},
-		"",
-	][0]
-	out: "\(U.qual).\(U.a.owner) = auth_uid()" + U._shared
+	out: (#drivePredicate & {
+		entry: [if (#isShared & {a: U.a}).out {"shared_target"}, "private_target"][0]
+		facts: {owner: "\(U.qual).\(U.a.owner)", subject: "auth_uid()", has_role: "\(U.table)_role(\(U.qual).id) IS NOT NULL"}
+	}).sql
 }
 
 // One policy, restated rather than created. Postgres has no CREATE POLICY IF
@@ -1859,11 +1858,29 @@ _sqlType: {
 	out:   "DROP POLICY IF EXISTS \(name) ON \(table);\nCREATE POLICY \(name) ON \(table) \(rest);"
 }
 
+#grantPolicy: {
+	table:   string
+	role:    *"app_user" | "anon" | "service"
+	command: "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "ALL"
+	name:    *"\(table)_\(role)_\(strings.ToLower(command))" | string
+	using?:  string
+	check?:  string
+	_clauses: [
+		"FOR \(command) TO \(role)",
+		if using != _|_ {"USING (\(using))"},
+		if check != _|_ {"WITH CHECK (\(check))"},
+	]
+	let policyName = name
+	let policyTable = table
+	out: (#policy & {name: policyName, table: policyTable, rest: strings.Join(_clauses, " ")}).out
+}
+
 // One entity's RLS block. Policy names are deterministic:
 // <table>_<role>_<action>. Every mode grants service ALL; the floor binds
 // PUBLIC and 001 exempts service from it by role attribute.
 #policySql: {
 	let P = self
+	let grant = #grantPolicy & {table: P._t}
 
 	// These reasons are read by a person out of rls_exempt, so each says why
 	// rather than naming a code. Empty means floored. The one that is not
@@ -1940,6 +1957,7 @@ _sqlType: {
 	e:            {access: #Access, ...}
 	entities:     _ // parent lookup for folder scope
 	authRequired: *false | bool
+	_anon: _driveCompiled["anon_\(P.authRequired)"]
 	_t:           P.e.table
 	_isShared:    (#isShared & {a: P.e.access}).out
 	_underShared: bool
@@ -1972,12 +1990,16 @@ _sqlType: {
 		// where it has none; a group's members, each the role its grant states.
 		// A grant row is the caller's by its user, or by its group where the
 		// membership list has the caller's row for it.
-		_grantee: [if P.e.access.shared != _|_ {[
-			if P.e.access.shared.group != _|_ {
-				"(s.\(P.e.access.shared.user) = auth_uid() OR EXISTS (SELECT 1 FROM \(P._members[0].table) m WHERE m.\(P._members[0].access.group) = s.\(P.e.access.shared.group) AND m.\(P._members[0].access.user) = auth_uid()))"
-			},
-			"s.\(P.e.access.shared.user) = auth_uid()",
-		][0]}, ""][0]
+		if P.e.access.shared != _|_ {
+			_grantFacts: {
+				member: "s.\(P.e.access.shared.user)"
+				subject: "auth_uid()"
+				if P.e.access.shared.group != _|_ {
+					in_group: "EXISTS (SELECT 1 FROM \(P._members[0].table) m WHERE m.\(P._members[0].access.group) = s.\(P.e.access.shared.group) AND m.\(P._members[0].access.user) = auth_uid())"
+				}
+			}
+			_grantee: [if P.e.access.shared.group != _|_ {"(\((#drivePredicate & {entry: "group_grantee", facts: P._grantFacts}).sql))"}, (#drivePredicate & {entry: "grantee", facts: P._grantFacts}).sql][0]
+		}
 		_viaTest: [if P.e.access.shared != _|_ {
 			"EXISTS (SELECT 1 FROM \(P.e.access.shared.via) s WHERE s.\(P.e.access.shared.on) = r.\(P._pkOf) AND \(P._grantee)"
 		}, ""][0]
@@ -2005,6 +2027,25 @@ _sqlType: {
 				" AND (\(P._t).\(g.of) IS NULL OR EXISTS (SELECT 1 FROM \(x.table) x WHERE x.id = \(P._t).\(g.of) AND x.\(x.access.owner) = auth_uid()))",
 			][0]
 		}], "")
+		_facts: {
+			owner: "\(P._t).\(P._owner)"
+			subject: "auth_uid()"
+			reached: "\(P._t).\(P._pkOf) IN (SELECT x.row_id FROM \(P._t)_reach x)"
+			role: "\(P._t)_role(\(P._t).\(P._pkOf))"
+			fileable: strings.TrimPrefix(P._within, " AND ")
+		}
+		_read: (#drivePredicate & {entry: [if P._isShared {"shared_read"}, if P.e.access.anyone != _|_ {"public_read"}, "private_read"][0], facts: P._facts}).sql
+		_create: (#drivePredicate & {entry: [if P._within != "" {"create_within"}, "create"][0], facts: P._facts}).sql
+		_edit: (#drivePredicate & {entry: [if P._within != "" {"edit_within"}, "edit"][0], facts: P._facts}).sql
+		_rowOwner: (#drivePredicate & {entry: "owner", facts: {owner: "r.\(P._owner)", subject: "auth_uid()"}}).sql
+		_ownerGuard: (#drivePredicate & {entry: "owner_guard", facts: different_owner: "OLD.\(P._owner) IS DISTINCT FROM auth_uid()"}).sql
+		_held: {
+			owner: P._rowOwner
+			writer: [if len(P._writers) > 0 {strings.Join(P._writers, " OR ")}, "false"][0]
+			reader: [if len(P._readers) > 0 {strings.Join(P._readers, " OR ")}, "false"][0]
+		}
+		_rank: strings.Join([for role in _driveRoles {"WHEN \(P._held[role]) THEN '\(role)'"}], "\n    ")
+
 		// Moving a row to another group is the owner's, as handing it over is:
 		// the role a writer holds is read from the row as it stood.
 		_refile: strings.Join([if P._grouped for g in P.e.access.groups if g.of != _|_ {
@@ -2072,8 +2113,8 @@ _sqlType: {
 					REVOKE ALL ON FUNCTION \(P._t)_reach_mine() FROM PUBLIC;
 					GRANT EXECUTE ON FUNCTION \(P._t)_reach_mine() TO app_user, service;
 					GRANT SELECT ON \(P._t)_reach TO app_user;
-					\((#policy & {name: "\(P._t)_reach_app_user_select", table: "\(P._t)_reach", rest: "FOR SELECT TO app_user USING (group_id = ANY ((SELECT \(P._t)_reach_mine())::text[]))"}).out)
-					\((#policy & {name: "\(P._t)_reach_service_all", table: "\(P._t)_reach", rest: "FOR ALL TO service USING (true) WITH CHECK (true)"}).out)
+					\((#grantPolicy & {table: "\(P._t)_reach", command: "SELECT", using: "group_id = ANY ((SELECT \(P._t)_reach_mine())::text[])"}).out)
+					\((#grantPolicy & {table: "\(P._t)_reach", command: "ALL", role: "service", using: "true", check: "true"}).out)
 					INSERT INTO mecha.rls_exempt VALUES ('public.\(P._t)_reach', 'who a row of \(P._t) is shared with: read by the sync path and its policies, written by triggers alone') ON CONFLICT DO NOTHING;
 					CREATE OR REPLACE FUNCTION \(P._t)_reach_refresh(rid \(_sqlType[P._pkType])) RETURNS void
 					LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
@@ -2188,9 +2229,7 @@ _sqlType: {
 					CREATE OR REPLACE FUNCTION \(P._t)_role(row_id \(_sqlType[P._pkType])) RETURNS text
 					LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 					  SELECT CASE
-					    WHEN r.\(P._owner) = auth_uid() THEN 'owner'
-					    WHEN \([if len(P._writers) > 0 {strings.Join(P._writers, " OR ")}, "false"][0]) THEN 'writer'
-					    WHEN \([if len(P._readers) > 0 {strings.Join(P._readers, " OR ")}, "false"][0]) THEN 'reader'
+					    \(P._rank)
 					  END FROM \(P._t) r WHERE r.\(P._pkOf) = row_id
 					$$;
 					REVOKE ALL ON FUNCTION \(P._t)_role(\(_sqlType[P._pkType])) FROM PUBLIC;
@@ -2198,7 +2237,7 @@ _sqlType: {
 					CREATE OR REPLACE FUNCTION \(P._t)_owner_guard() RETURNS trigger
 					LANGUAGE plpgsql SET search_path = public, pg_catalog AS $$
 					BEGIN
-					  IF current_user = 'app_user' AND OLD.\(P._owner) IS DISTINCT FROM auth_uid() THEN
+					  IF current_user = 'app_user' AND \(P._ownerGuard) THEN
 					    IF TG_OP = 'DELETE' THEN
 					      RAISE insufficient_privilege USING MESSAGE = '\(P._t): only the owner deletes a row';
 					    END IF;
@@ -2239,28 +2278,20 @@ _sqlType: {
 			// role asked per row, 0.25 s by an EXISTS per row and 0.04 s so).
 			// The owner by the row itself too: an insert answers its row
 			// before its edges are written.
-			if !P._isShared if P.e.access.anyone == _|_ {
-				(#policy & {name: "\(P._t)_app_user_select", table: P._t, rest: "FOR SELECT TO app_user USING (\(P._using))"}).out
+			(grant & {command: "SELECT", using: P._read}).out,
+			if P.e.access.anyone != _|_ if P._anon != "false" {
+				(grant & {command: "SELECT", role: "anon", using: P._anon}).out
 			},
-			if P.e.access.anyone != _|_ {
-				(#policy & {name: "\(P._t)_app_user_select", table: P._t, rest: "FOR SELECT TO app_user USING (true)"}).out
-			},
-			if P.e.access.anyone != _|_ if !P.authRequired {
-				(#policy & {name: "\(P._t)_anon_select", table: P._t, rest: "FOR SELECT TO anon USING (true)"}).out
-			},
-			if P._isShared {
-				(#policy & {name: "\(P._t)_app_user_select", table: P._t, rest: "FOR SELECT TO app_user USING (\(P._t).\(P._owner) = auth_uid() OR \(P._t).\(P._pkOf) IN (SELECT x.row_id FROM \(P._t)_reach x))"}).out
-			},
-			(#policy & {name: "\(P._t)_app_user_insert", table: P._t, rest: "FOR INSERT TO app_user WITH CHECK (\(P._t).\(P.e.access.owner) = auth_uid()\(P._within))"}).out,
+			(grant & {command: "INSERT", check: P._create}).out,
 			if !P._isShared {
-				(#policy & {name: "\(P._t)_app_user_update", table: P._t, rest: "FOR UPDATE TO app_user USING (\(P._using))"}).out
+				(grant & {command: "UPDATE", using: P._using}).out
 			},
 			// A reader's update finds the row and fails its check, so it is a
 			// refusal and not zero rows.
 			if P._isShared {
-				(#policy & {name: "\(P._t)_app_user_update", table: P._t, rest: "FOR UPDATE TO app_user USING (\(P._using)) WITH CHECK (\(P._t)_role(\(P._t).\(P._pkOf)) IN ('owner', 'writer')\(P._within))"}).out
+				(grant & {command: "UPDATE", using: P._using, check: P._edit}).out
 			},
-			(#policy & {name: "\(P._t)_app_user_delete", table: P._t, rest: "FOR DELETE TO app_user USING (\(P._using))"}).out,
+			(grant & {command: "DELETE", using: P._using}).out,
 		]
 	}
 	if P.e.access.scope == "folder" {
@@ -2276,9 +2307,9 @@ _sqlType: {
 		_onCast: [if P._onType == P._pkType {""}, "::\(_sqlType[P._pkType])"][0]
 		if !P._underShared {
 			_pre:  []
-			_expr: "EXISTS (SELECT 1 FROM \(P._parent.table) p WHERE p.id = \(P._t).\(P.e.access.on)\(P._onCast) AND (\((#ownedUsing & {a: P._parent.access, qual: "p", table: P._parent.table}).out)))"
+			_expr: (#drivePredicate & {entry: "inherit", facts: parent_visible: "EXISTS (SELECT 1 FROM \(P._parent.table) p WHERE p.id = \(P._t).\(P.e.access.on)\(P._onCast) AND (\((#ownedUsing & {a: P._parent.access, qual: "p", table: P._parent.table}).out)))"}).sql
 			_appUser: [
-				(#policy & {name: "\(P._t)_app_user_all", table: P._t, rest: "FOR ALL TO app_user USING (\(P._expr)) WITH CHECK (\(P._expr))"}).out,
+				(grant & {command: "ALL", using: P._expr, check: P._expr}).out,
 			]
 		}
 
@@ -2287,14 +2318,18 @@ _sqlType: {
 		// unless the parent keeps its grants to its owner.
 		if P._underShared {
 			_role: "\(P._parent.table)_role(\(P._t).\(P.e.access.on)\(P._onCast))"
-			_may:  [if P._parent.access.shared != _|_ if P._parent.access.shared.via == P._t if P._parent.access.shared.writersCanShare != _|_ if !P._parent.access.shared.writersCanShare {"= 'owner'"}, "IN ('owner', 'writer')"][0]
+			_entry: [if P._parent.access.shared != _|_ if P._parent.access.shared.via == P._t if P._parent.access.shared.writersCanShare != _|_ if !P._parent.access.shared.writersCanShare {"share_owner"}, "writer"][0]
+			_may: (#drivePredicate & {entry: P._entry, facts: role: P._role}).sql
+			_mayOld: (#drivePredicate & {entry: P._entry, facts: role: "\(P._parent.table)_role(OLD.\(P.e.access.on)\(P._onCast))"}).sql
+			_read: (#drivePredicate & {entry: "child_read", facts: reached: "\(P._t).\(P.e.access.on)\(P._onCast) IN (SELECT x.row_id FROM \(P._parent.table)_reach x)"}).sql
+			_target: (#drivePredicate & {entry: "child_target", facts: has_role: "\(P._role) IS NOT NULL"}).sql
 			_pre: [
 				"""
 					CREATE OR REPLACE FUNCTION \(P._t)_write_guard() RETURNS trigger
 					LANGUAGE plpgsql SET search_path = public, pg_catalog AS $$
 					BEGIN
 					  IF current_user = 'app_user' AND (TG_OP = 'DELETE' OR NEW.\(P.e.access.on) IS DISTINCT FROM OLD.\(P.e.access.on))
-					     AND \(P._parent.table)_role(OLD.\(P.e.access.on)\(P._onCast)) \(P._may) IS NOT TRUE THEN
+					     AND \(P._mayOld) IS NOT TRUE THEN
 					    IF TG_OP = 'DELETE' THEN
 					      RAISE insufficient_privilege USING MESSAGE = '\(P._t): the role held on its \(P._parent.table) deletes no row';
 					    END IF;
@@ -2335,10 +2370,10 @@ _sqlType: {
 				},
 			]
 			_appUser: [
-				(#policy & {name: "\(P._t)_app_user_select", table: P._t, rest: "FOR SELECT TO app_user USING (\(P._t).\(P.e.access.on)\(P._onCast) IN (SELECT x.row_id FROM \(P._parent.table)_reach x))"}).out,
-				(#policy & {name: "\(P._t)_app_user_insert", table: P._t, rest: "FOR INSERT TO app_user WITH CHECK (\(P._role) \(P._may))"}).out,
-				(#policy & {name: "\(P._t)_app_user_update", table: P._t, rest: "FOR UPDATE TO app_user USING (\(P._role) IS NOT NULL) WITH CHECK (\(P._role) \(P._may))"}).out,
-				(#policy & {name: "\(P._t)_app_user_delete", table: P._t, rest: "FOR DELETE TO app_user USING (\(P._role) IS NOT NULL)"}).out,
+				(grant & {command: "SELECT", using: P._read}).out,
+				(grant & {command: "INSERT", check: P._may}).out,
+				(grant & {command: "UPDATE", using: P._target, check: P._may}).out,
+				(grant & {command: "DELETE", using: P._target}).out,
 			]
 		}
 	}
@@ -2347,21 +2382,23 @@ _sqlType: {
 	// learns its groups; nobody but the service writes one, or a subject
 	// could grant themself whatever a group reads.
 	if P.e.access.scope == "group" {
+		_member: (#drivePredicate & {entry: "member", facts: {member: "\(P._t).\(P.e.access.user)", subject: "auth_uid()"}}).sql
 		_pre: []
 		_appUser: [
-			(#policy & {name: "\(P._t)_app_user_select", table: P._t, rest: "FOR SELECT TO app_user USING (\(P._t).\(P.e.access.user) = auth_uid())"}).out,
+			(grant & {command: "SELECT", using: P._member}).out,
 		]
 	}
 	if P.e.access.scope == "public" {
 		_pre:   []
 		_write: ({write: *false | bool | "update", ...} & P.e.access).write
+		_writeGrant: _driveCompiled["public_write_\(P._write)"]
 		_appUser: list.Concat([
-			[(#policy & {name: "\(P._t)_app_user_select", table: P._t, rest: "FOR SELECT TO app_user USING (true)"}).out],
-			[if !P.authRequired {
-				(#policy & {name: "\(P._t)_anon_select", table: P._t, rest: "FOR SELECT TO anon USING (true)"}).out
+			[(grant & {command: "SELECT", using: _driveCompiled.app_read}).out],
+			[if P._anon != "false" {
+				(grant & {command: "SELECT", role: "anon", using: P._anon}).out
 			}],
-			[if P._write == true || P._write == "update" {
-				(#policy & {name: "\(P._t)_app_user_write", table: P._t, rest: "FOR ALL TO app_user USING (true) WITH CHECK (true)"}).out
+			[if P._writeGrant != "false" {
+				(grant & {command: "ALL", name: "\(P._t)_app_user_write", using: P._writeGrant, check: P._writeGrant}).out
 			}],
 		])
 	}
@@ -2376,8 +2413,9 @@ _sqlType: {
 		// person reading their own row discloses nobody; resolving anyone
 		// else's still needs the SECURITY DEFINER path.
 		if P._t == "app_user" {
+			_self: (#drivePredicate & {entry: "owner", facts: {owner: "id", subject: "auth_uid()"}}).sql
 			_appUser: [
-				(#policy & {name: "app_user_self_select", table: "app_user", rest: "FOR SELECT TO app_user USING (id = auth_uid())"}).out,
+				(grant & {command: "SELECT", name: "app_user_self_select", using: P._self}).out,
 			]
 		}
 		if P._t != "app_user" {
@@ -2419,7 +2457,7 @@ _sqlType: {
 		}],
 		["ALTER TABLE \(P._t) ENABLE ROW LEVEL SECURITY;"],
 		P._appUser,
-		[(#policy & {name: "\(P._t)_service_all", table: P._t, rest: "FOR ALL TO service USING (true) WITH CHECK (true)"}).out],
+		[(grant & {command: "ALL", role: "service", using: "true", check: "true"}).out],
 	]), "\n")
 }
 
@@ -3044,7 +3082,7 @@ _sqlType: {
 		"REVOKE INSERT, UPDATE, DELETE ON \(P._t) FROM app_user;",
 		"REVOKE UPDATE (\(strings.Join([for f in P.e.fields {f.name}], ", "))) ON \(P._t) FROM app_user;",
 		if P._columns != "" {"GRANT UPDATE (\(P._columns)) ON \(P._t) TO app_user;"},
-		(#policy & {name: "\(P._t)_app_user_update", table: P._t, rest: "FOR UPDATE TO app_user USING (true) WITH CHECK (true)"}).out,
+		(#grantPolicy & {table: P._t, command: "UPDATE", using: "true", check: "true"}).out,
 	], "\n")
 }
 
@@ -3849,6 +3887,7 @@ _traceHeader: include_patterns: ["^traceparent$"]
 			routes: [for n, s in S.code.surface.screens {
 				path:   s.route
 				screen: s.name
+				offlineReads: S.code.#offlineReads[n]
 				// `path` IS the default locale's pattern, not a second spelling
 				// beside it: unifying the two makes a slugged route whose authored
 				// first segment disagrees with the default catalogue's value a cue
@@ -4191,6 +4230,12 @@ _traceHeader: include_patterns: ["^traceparent$"]
 	out: len([for f in e.fields if f.generated != _|_ if strings.Contains(f.generated, "unaccent") {f}]) > 0
 }
 
+// Both initdb and the edge ledger use the destination filename as the migration key.
+#orderedMigrations: {
+	paths: [...string]
+	out: list.Sort(paths, {x: string, y: string, less: pathpkg.Base(x) < pathpkg.Base(y)})
+}
+
 #appMigrations: {
 	let M = self
 	code!: _
@@ -4234,7 +4279,7 @@ _traceHeader: include_patterns: ["^traceparent$"]
 	// predicate that emits the database: a migration named without one would be
 	// a copy into a target that was never emitted.
 	_server: (#serverOn & {servers: [for _, e in M.code.state.entities {e.server}, if M.code.flagDefinitions != _|_ {true}], auth: M.code.capabilities.auth != _|_}).out
-	list:    [for f in M._all if M._server {f}]
+	list:    (#orderedMigrations & {paths: [for f in M._all if M._server {f}]}).out
 	_all: [
 		// A live baseline keeps the extensions it applied; one an entity later
 		// needs is a migration's.
@@ -4787,6 +4832,8 @@ _pgrollDir: ".pronto/database/pgroll"
 		// built, because the same instance reaches the build seat and the
 		// emitter; #emit restates them as constraints.
 		capabilities: {
+			if D.code.capabilities.auth != _|_ if D.code.capabilities.auth.guests != _|_ if !D.code.capabilities.auth.guests {accountsOnly: true}
+			if D.code.capabilities.auth != _|_ if D.code.capabilities.auth.admission != _|_ {admission: true}
 			if D.code.capabilities.admin != _|_ {admin: (#adminPolicy & {code: D.code}).out}
 			if D.code.capabilities.auth != _|_ if D.code.capabilities.auth.recovery != _|_ {
 				recovery: {
@@ -6525,6 +6572,8 @@ _pgrollDir: ".pronto/database/pgroll"
 	// The cluster handed in must be the program's: #DefaultCluster derives
 	// these from the code, and a cluster that disagrees conflicts here.
 	cluster: state: (#MachineTimerState & {code: E.code}).out
+	if E.code.capabilities.auth != _|_ if E.code.capabilities.auth.guests != _|_ if !E.code.capabilities.auth.guests {cluster: capabilities: accountsOnly: true}
+	if E.code.capabilities.auth != _|_ if E.code.capabilities.auth.admission != _|_ {cluster: capabilities: admission: true}
 	if E.code.capabilities.admin != _|_ {cluster: capabilities: admin: (#adminPolicy & {code: E.code}).out}
 	if E.code.capabilities.auth != _|_ if E.code.capabilities.auth.recovery != _|_ {
 		cluster: capabilities: recovery: {
@@ -6599,6 +6648,9 @@ _pgrollDir: ".pronto/database/pgroll"
 		if E.code.capabilities.auth != _|_ if E.code.capabilities.auth.required {false},
 		true,
 	][0]
+	// Whether a crawler is invited: an app can be open to people and still
+	// hold nothing worth indexing (meta.crawlers).
+	_crawled: E._public && E.code.meta.crawlers
 	// The routes rendered on request (#Screen.ssr), each refused where a
 	// document rendered for no one in particular could not show what the
 	// route shows: an app behind a sign-in, a private route, or a route whose
@@ -6811,7 +6863,7 @@ _pgrollDir: ".pronto/database/pgroll"
 	// route's params the same in each, which is why the prerender check walks
 	// them one by one too.
 	_crawlable: [
-		if E._public && _envelope.sitemap.enabled for r in E._shell.routes
+		if E._crawled && _envelope.sitemap.enabled for r in E._shell.routes
 		if E.code.surface.screens[r.screen].access == "public"
 		if !_isScreenExcluded[r.screen]
 		if len([for a in E._spellings[r.screen] if strings.Contains(a, ":") {a}]) == 0 {r},
@@ -7063,6 +7115,41 @@ _pgrollDir: ".pronto/database/pgroll"
 		".pronto/check-inputs.json": {
 			format: "json"
 			data: {
+				let _handlerContracts = {
+					for _, h in E.code.surface.handlers
+					if h.reads != _|_ || h.writes != _|_ || h.requires != _|_ || h.ensures != _|_ || h.examples != _|_ {
+						(h.src): {
+							if h.reads != _|_ {reads: h.reads}
+							if h.writes != _|_ {writes: h.writes}
+							if h.requires != _|_ {requires: h.requires}
+							if h.ensures != _|_ {ensures: h.ensures}
+							if h.examples != _|_ {examples: h.examples}
+						}
+					}
+					if E.code.state.cortex != _|_ for _, cm in E.code.state.cortex if cm.setup != _|_ for name, actor in cm.setup.actors
+					if (actor.via == "session" || actor.via == "sync" || actor.via == "local") && actor.handler != _|_
+					if actor.reads != _|_ || actor.writes != _|_ || actor.requires != _|_ || actor.ensures != _|_ || actor.examples != _|_ {
+						("shell/handlers/\(name).js"): {
+							if actor.reads != _|_ {reads: actor.reads}
+							if actor.writes != _|_ {writes: actor.writes}
+							if actor.requires != _|_ {requires: actor.requires}
+							if actor.ensures != _|_ {ensures: actor.ensures}
+							if actor.examples != _|_ {examples: actor.examples}
+						}
+					}
+				}
+				let _simBridges = {
+					if E.code.state.bridges != _|_ for bn, b in E.code.state.bridges if b.simulatorSrc != _|_ {
+						(bn): {simulatorSrc: b.simulatorSrc, port: b.port}
+					}
+				}
+				let _effectBridges = {
+					if E.code.state.effects != _|_ for en, _ in E.code.state.effects
+					let at = E.code._deployments._resolved.dev.effects[en].at
+					if at != null if at.bridge != _|_ if _simBridges[at.bridge] != _|_ {
+						(en): at.bridge
+					}
+				}
 				version:       1
 				terminal:      true
 				if E.code.flagDefinitions != _|_ {flags: [for k, _ in E.code.flagDefinitions.flags {k}]}
@@ -7074,6 +7161,12 @@ _pgrollDir: ".pronto/database/pgroll"
 				rawMigrations: [if E.code.state.rawMigrations != _|_ {E.code.state.rawMigrations}, []][0]
 				duckstreams:   [if E.code.state.duckstreams != _|_ {E.code.state.duckstreams}, {}][0]
 				effects:       [if E.code.state.effects != _|_ {E.code.state.effects}, {}][0]
+				if len(_simBridges) > 0 {bridges: _simBridges}
+				if len(_effectBridges) > 0 {effectBridges: _effectBridges}
+				if E.code.state.signals != _|_ if len(E.code.state.signals) > 0 {signals: E.code.state.signals}
+				if E.code.state.effectScenarios != _|_ if len(E.code.state.effectScenarios) > 0 {effectScenarios: E.code.state.effectScenarios}
+				if E.code.state.invariants != _|_ if len(E.code.state.invariants) > 0 {invariants: E.code.state.invariants}
+				if len(_handlerContracts) > 0 {handlers: _handlerContracts}
 				if E.code.state.cortex != _|_ {
 					cortex:                {for n, c in E.code.state.cortex if c.config != _|_ {(n): c.config}}
 					cortexImplementations: {for n, c in E.code.state.cortex if c.config != _|_ {(n): c.setup}}
@@ -7958,13 +8051,16 @@ _pgrollDir: ".pronto/database/pgroll"
 				_caddyfileAsset,
 			][0]
 			_accountsOnly: [if E.code.capabilities.auth != _|_ if E.code.capabilities.auth.guests != _|_ if !E.code.capabilities.auth.guests {true}, false][0]
+			_accountCheck: "\n    forward_auth {$PRONTO_UPSTREAM_AUTH:auth:9999} {\n      uri /auth/account/verify\n      header_up dapr-app-id auth\n      import bounded-auth\n    }"
 			_door: string
 			if !_accountsOnly {_door: _assetsDoor}
 			if _accountsOnly {
 				_blobPrefix: strings.SplitN(_assetsDoor, "  handle /blobs/* {", 2)[0]
 				_blobSuffix: strings.SplitN(_assetsDoor, "  handle /health {", 2)[1]
 				_personDoor: strings.Replace(_blobPrefix, "  handle /auth/* {", "  handle /auth/* {\n    @guestRegistration path /auth/guest\n    respond @guestRegistration 403", 1)
-				_door: strings.Replace(_personDoor, "@withoutAuthCookies not path /auth/*", "@withoutAuthCookies not path /auth/* /blobs/mecha-objects/effects/*.pdf", 1) + _privateBlobDoor + "  handle /health {" + _blobSuffix
+				_crudDoor: strings.Replace(_personDoor, "  handle /crud/* {", "  handle /crud/* {" + _accountCheck, 1)
+				_claimDoor: strings.Replace(_crudDoor, "  handle /blob-claim/* {\n    route {", "  handle /blob-claim/* {\n    route {" + _accountCheck, 1)
+				_door: strings.Replace(_claimDoor, "@withoutAuthCookies not path /auth/*", "@withoutAuthCookies not path /auth/* /blobs/mecha-objects/effects/*.pdf", 1) + _privateBlobDoor + "  handle /health {" + _blobSuffix
 			}
 			_split: strings.SplitN(_door, _anchor, 2)
 			// A realm's document is its own protection domain behind an opaque
@@ -8147,6 +8243,7 @@ _pgrollDir: ".pronto/database/pgroll"
 				// A rewrite to a path alone keeps the request's query, so a
 				// function's ends in the `?` that leaves it none.
 				let query = [if rpc if strings.Contains(placed, "?") {""}, if rpc {"?"}, if strings.Contains(placed, "?") {"&{query}"}, "?{query}"][0]
+				let gate = [if _accountsOnly {strings.Replace(_accountCheck, "\n", "\n  ", -1)}, ""][0]
 				let called = [if rpc {"      @\(matcher)_call method PUT PATCH DELETE\n      method @\(matcher)_call POST\n"}, ""][0]
 				let methods = [if r.methods != _|_ {"    method \(strings.Join(r.methods, " "))\n"}, ""][0]
 				"""
@@ -8154,7 +8251,7 @@ _pgrollDir: ".pronto/database/pgroll"
 					\(methods)    path_regexp \(matcher) ^\(regexp.ReplaceAll(":[^/]+", r.source, "([A-Za-z0-9._~-]+)"))$
 					\(conditions)  }
 					  handle @\(matcher) {
-					    route {
+					    route {\(gate)
 					      request_header -X-Signal-Path
 					      request_header -X-Blob-Path
 					\(called)      @\(matcher)_post method POST
@@ -8194,7 +8291,7 @@ _pgrollDir: ".pronto/database/pgroll"
 			// in search results under the app's own name. It names no origin
 			// either — the whole of what it has to say is the refusal.
 			text: [
-				if E._public {"""
+				if E._crawled {"""
 					\(_origin)
 					# @generated by pronto from program.cue — do not edit
 					User-agent: *
@@ -8690,33 +8787,34 @@ _pgrollDir: ".pronto/database/pgroll"
 				      - run: sayt verify@pages --target="${{ steps.deploy.outputs.page_url }}"\(pagesDir)
 				"""
 
-			let edgeEnvironment = {
-				for _, h in E.code.capabilities.hatches if h.edge != _|_ for binding in h.edge.environment {(binding): binding}
-				for k in (#ProviderKeys & {code: E.code}).out {(k): k}
+			let accountKeys = {CLOUDFLARE_API_TOKEN: true, CLOUDFLARE_ACCOUNT_ID: true}
+			let releaseKeys = {
+				accountKeys
+				JWT_SECRET: true
+				for _, h in E.code.capabilities.hatches if h.edge != _|_ for binding in h.edge.environment {(binding): true}
+				for k in (#ProviderKeys & {code: E.code}).out {(k): true}
+				if E.code._deployments.deployments.cloudflare.secrets != _|_ {SOPS_AGE_KEY: true}
 			}
-			let edgeSecrets = strings.Join([for binding, _ in edgeEnvironment {"\n      \(binding): ${{ secrets.\(binding) }}"}], "")
-			// release@cloudflare decrypts its deployment's SOPS file with the age
-			// key the app's .sops.yaml names a recipient of, the mirror's secret.
-			let sopsKey = [if E.code._deployments.deployments.cloudflare.secrets != _|_ {"\n        env:\n          SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}"}, ""][0]
+			let stepEnv = {keys: {[string]: true}, out: "\n        env:" + strings.Join([for k, _ in keys {"\n          \(k): ${{ secrets.\(k) }}"}], "")}
+			let accountEnv = (stepEnv & {keys: accountKeys}).out
+			let releaseEnv = (stepEnv & {keys: releaseKeys}).out
+			// Verification lists the dispatcher's secret names through Wrangler.
+			let verifyEnv = [if E.files[".pronto/airlock/effects.json"] != _|_ {accountEnv}, ""][0]
 			let cloudflareJob = """
 				  cloudflare:
 				    runs-on: ubuntu-24.04
-				    env:
-				      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-				      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-				      JWT_SECRET: ${{ secrets.JWT_SECRET }}\(edgeSecrets)
 				    steps:
 				      - uses: actions/checkout@v7
 				      # The released sayt at the version the toolchain pins, its mise cached.
 				      - uses: bonisoft3/sayt/.github/actions/sayt/install@v\(distribution.#SaytVersion)
 				        with:
 				          version: v\(distribution.#SaytVersion)\(pagesSetup)
-				      - name: Check deployment credentials
+				      - name: Check deployment credentials\(accountEnv)
 				        run: |
 				          : "${CLOUDFLARE_API_TOKEN:?Set CLOUDFLARE_API_TOKEN}"
 				          : "${CLOUDFLARE_ACCOUNT_ID:?Set CLOUDFLARE_ACCOUNT_ID}"
-				      - run: sayt release@cloudflare\(pagesDir)\(sopsKey)
-				      - run: sayt verify@cloudflare --target="$(cat dist/cloudflare/origin.txt)"\(pagesDir)
+				      - run: sayt release@cloudflare\(pagesDir)\(releaseEnv)
+				      - run: sayt verify@cloudflare --target="$(cat dist/cloudflare/origin.txt)"\(pagesDir)\(verifyEnv)
 				"""
 
 			let nativeBuildIf = "(startsWith(github.ref, 'refs/tags/v') && endsWith(github.ref, '.0.0') && github.ref != 'refs/tags/v0.0.0') || (github.event_name == 'workflow_dispatch' && inputs.native == true)"

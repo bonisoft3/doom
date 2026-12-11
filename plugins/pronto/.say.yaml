@@ -10,6 +10,9 @@ say:
       types:
         cmds:
           - do: "deno run --no-config --allow-read --allow-write=portable-types.ts refresh-portable-types.ts"
+      drive-policy:
+        cmds:
+          - do: "deno run -A --config deno.json drive/compile.ts"
       # Vector's decoder and the door's bound, rendered from events/shape.ts.
       events:
         cmds:
@@ -71,6 +74,7 @@ say:
       drive-reach:
         priority: -1
         cmds:
+          - do: "deno task test:rego"
           - do: "deno test --no-config --allow-read --allow-run=cue,docker drive-access.integration.test.ts"
           - do: "deno test --no-config --allow-read --allow-env --allow-net=127.0.0.1 --allow-run=cue,docker drive-sync.integration.test.ts"
       # Server timers in PostgreSQL, delivered as the ticker delivers them, and
@@ -166,8 +170,9 @@ say:
       machines:
         priority: -1
         cmds:
-          - do: "mise exec -- deno test --no-config --unstable-raw-imports --allow-read --allow-env --allow-run=cue mecha-coverage.test.ts"
-          - do: "mise exec -- deno test --no-config --allow-read --allow-write --allow-env --allow-run=cue mecha-row-coverage.test.ts"
+          - do: "mise exec -- deno test --config ../../libraries/mecha/packages/machine-test/deno.json --unstable-raw-imports --allow-read --allow-env --allow-run=cue mecha-coverage.test.ts"
+          - do: "mise exec -- deno test --config ../../libraries/mecha/packages/machine-test/deno.json --allow-read --allow-write --allow-env --allow-run=cue mecha-row-coverage.test.ts"
+          - do: "mise exec -- deno test --config deno.json --frozen --allow-read --allow-write --allow-env --allow-run=cue check-effects_test.ts"
           - do: "mise exec -- deno test --config ../../libraries/mecha/packages/machine-test/deno.json --allow-read --allow-env ../../libraries/mecha/packages/machine-test/cow-fs.test.ts ../../libraries/mecha/packages/machine-test/snapshot.test.ts ../../libraries/mecha/packages/machine-test/postman.test.ts ../../libraries/mecha/packages/machine-test/history.test.ts"
           - do: "mise exec -- deno test --no-config --unstable-raw-imports --allow-env --allow-read --allow-write --allow-run=deno,docker,cue mecha-xstate.test.ts xstate-host.integration.test.ts"
           - do: "mise exec -- deno test --parallel --config deno.json --allow-read --allow-run=cue mecha-machine.test.ts rewrites.test.ts drive-access.test.ts lifecycle-machine.test.ts field-behavior.test.ts vendored-unit.test.ts kinetic-child.test.ts browser-security.test.ts conversions_test.ts objects_test.ts ai-capabilities.test.ts reads.test.ts token-roles.test.ts access-model.test.ts"
@@ -236,7 +241,7 @@ say:
           # A declared token role from Hydra's client credentials through the
           # door and PostgREST; Hydra is identity/hydra's tool, as signin's.
           - do: "mise -C identity/hydra x -- sh -c 'export HYDRA_BIN=$(command -v hydra); cd ../.. && deno test --no-config --allow-read --allow-write --allow-env --allow-net --allow-run=docker,cue,hydra token-roles.integration.test.ts'"
-      # Needs libraries/mecha/packages/pglite-workerd/dist for the reader/SSR
+      # Needs libraries/mecha/packages/mecha-pglite/dist for the reader/SSR
       # tests; edge-compute_test.ts and the two integration tests run in
       # CI's duckdb-workerd job.
       edge-compute:
@@ -245,7 +250,7 @@ say:
         cmds:
           - do: "mise exec -- deno test -A --config bundle/deno.json bundle/edge-compute_test.ts bundle/edge-reader_test.ts bundle/edge-compute.integration.test.ts bundle/edge-admin-queries.integration.test.ts bundle/edge-ssr-rpc_test.ts bundle/publish-edge-state_test.ts bundle/publish-edge-secrets_test.ts bundle/publish-edge-storage.test.ts"
       # The rendered machines computing in mecha's edge object, over the same
-      # dist; CI's pglite-workerd job builds it and runs this platform.
+      # dist; CI's mecha-pglite job builds it and runs this platform.
       edge-object:
         platform: edge
         priority: -1
@@ -290,6 +295,10 @@ say:
         priority: -1
         cmds:
           - do: "deno test --parallel --config deno.json --allow-read --allow-write --allow-env --allow-net=127.0.0.1 verify/"
+  # The compiler's build stage, baked: its RUN is the typecheck against the
+  # context a consumer is given, so nothing comes up.
+  integrate:
+    args: "--bake --no-up --target build"
   # lint is not a #verb: it carries its own rulemap with no builtin wiring, so a
   # `do:` here type-checks, exports, and never reaches lint.rules.
   lint:

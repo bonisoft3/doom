@@ -301,6 +301,9 @@ _machineTimersSql: _ @embed(file="services/ticker/machine-timers.sql", type=text
 	// its Dockerfile names. Without one, the local stack starts no container
 	// for the bridge and its effects settle as not deployed on `local`.
 	simulator?: true | {dockerfile!: {...}, ...}
+	// App-relative Deno module exporting `createLocalSimulator` for in-process
+	// effect-battery checks without starting containers.
+	simulatorSrc?: string & !=""
 	// How the `docker` release target's single-container appliance runs the
 	// bridge: `srcs` copied from the real container's image (built as the
 	// target `<container>-appliance`, which nothing starts here) to the same paths
@@ -747,6 +750,8 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 		// where mecha writes it, turns on these. A provider signs a person in,
 		// so it presupposes `auth`.
 		admin?: {emails: [...string], membership: {table: string, group: string, user: string}, conversions?: bool, flags?: bool}
+		accountsOnly?: true
+		admission?: true
 		recovery?: {delaySeconds: int & >=0, codes: *true | bool}
 		signIn: {
 			[!~"^(google|apple|bluesky|email)$"]~(K,_): error("signIn.\(K): field not allowed")
@@ -1334,6 +1339,8 @@ _devLakeReaderPassword:    "dev-lake-reader-password"
 									AUTH_EVENTS_URL: {peer: "lake", port: "http", prefix: "http://"}
 								}
 							}
+							if X.capabilities.accountsOnly != _|_ {AUTH_ACCOUNTS_ONLY: "true"}
+							if X.capabilities.admission != _|_ {AUTH_ADMISSION: "true"}
 							if X.capabilities.recovery != _|_ {
 								AUTH_RECOVERY_DELAY_S:  "\(X.capabilities.recovery.delaySeconds)"
 								AUTH_RECOVERY_CODES:    "\(X.capabilities.recovery.codes)"

@@ -4,7 +4,7 @@ import { driveEntities, driveProgram } from "./drive-access-fixture.ts";
 
 // Drive's roles and groups as the emitter writes them, on mecha's database.
 // Each request enters as PostgREST enters it.
-const DATABASE = "bonitao/mecha-database:0.51.0@sha256:d07c2397d48d828f73f19688ed73f7b52e08c240959e18b8733686e6f2315cd2";
+const DATABASE = "bonitao/mecha-database:0.55.0@sha256:a50624714daddfe552f567e2084ac7a682a3a7b8fd7731b387f6b534c7de4a0e";
 
 async function docker(args: string[], input?: string) {
   const child = new Deno.Command("docker", { args, stdin: input === undefined ? "null" : "piped", stdout: "piped", stderr: "piped" }).spawn();
@@ -104,6 +104,15 @@ app: state: mecha: rows: GrantRules: {
     await answers(owner, "POST", `INSERT INTO company (id, owner_id, name) VALUES ('${acme}', '${owner}', 'Acme') RETURNING name;`, "Acme");
     await answers(outsider, "POST", `INSERT INTO company (id, owner_id, name) VALUES ('${other}', '${outsider}', 'Other') RETURNING name;`, "Other");
     await answers(owner, "POST", `INSERT INTO expense_type (id, company_id, label) VALUES ('${taxi}', '${acme}', 'Taxi') RETURNING label;`, "Taxi");
+
+    // Owner already holds reader, and admin already holds writer. Add the overlapping grants.
+    await service(`INSERT INTO group_member (id, group_id, user_id) VALUES ${member(`${acme}:admins`, owner)}, ${member(`${acme}:everyone`, admin)}`);
+    const role = `SELECT company_role('${acme}');`;
+    await answers(owner, "GET", role, "owner");
+    await answers(admin, "GET", role, "writer");
+    await answers(employee, "GET", role, "reader");
+    await answers(outsider, "GET", `SELECT company_role('${acme}') IS NULL;`, "t");
+    await service(`DELETE FROM group_member WHERE (group_id, user_id) IN (('${acme}:admins', '${owner}'), ('${acme}:everyone', '${admin}'))`);
 
     // A reader, through everyone@acme: reads the company and what is under
     // it, and every write is a refusal, never zero rows.

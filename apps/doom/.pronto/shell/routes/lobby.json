@@ -1,6 +1,7 @@
 {
   "path": "/lobby",
   "screen": "lobby",
+  "offlineReads": "local",
   "nav": {
     "label": "Lobby",
     "strip": false

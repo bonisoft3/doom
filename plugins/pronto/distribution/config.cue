@@ -6,7 +6,7 @@ import (
 	saycfg "bonisoft.org/plugins/sayt:say"
 )
 
-#Version:     "1.35.0"
+#Version:     "1.39.0"
 #SaytVersion: "0.51.1"
 
 // Checkout-only modules: the compiler's test fixtures read omnishell beside
@@ -112,7 +112,7 @@ import (
 
 #Writer: {
 	root: string
-	out:  "deno run --config (\(root) | path join deno.json) --allow-read --allow-write=. --allow-run --allow-env (\(root) | path join write.ts) ."
+	out:  "deno run --config (\(root) | path join deno.json) --allow-read --allow-write=. --allow-run --allow-env --allow-net=127.0.0.1 (\(root) | path join write.ts) ."
 }
 
 // A deployment's flag, named at the verb (`sayt release --domain=<host>`,
@@ -238,7 +238,7 @@ import (
 		outcomes: (_run & {args: "run-mise exec -- deno run --config ($pronto | path join deno.json) --allow-read ($pronto | path join check-verification.ts) . --omnishell \(P._omnishell)"}).out
 		mecha:    (_run & {args: "run-mise exec -- deno run --config ($pronto | path join deno.json) --allow-read ($pronto | path join check-mecha.ts) ."}).out
 		mechaCoverage: (_run & {args: "let mecha = \(P._mecha); let omnishell = \(P._omnishell); run-mise exec -- deno run --config ($mecha | path join packages machine-test deno.json) --lock ($mecha | path join packages machine-test deno.lock) --frozen --allow-read --allow-env --allow-write=.pronto/development ($mecha | path join packages machine-test check.ts) . $omnishell .pronto/development/mecha-coverage.json"}).out
-		mechaSqlCoverage: (_run & {args: "let mecha = \(P._mecha); let omnishell = \(P._omnishell); run-mise exec -- deno run --config ($mecha | path join packages machine-test deno.json) --lock ($mecha | path join packages machine-test deno.lock) --frozen --allow-read --allow-env --allow-write=.pronto/development ($mecha | path join packages machine-test check-sql.ts) . $pronto $omnishell .pronto/development/mecha-sql-coverage.json"}).out
+		mechaSqlCoverage: (_run & {args: "let mecha = \(P._mecha); let omnishell = \(P._omnishell); run-mise exec -- deno run --config ($mecha | path join packages machine-test deno.json) --lock ($mecha | path join packages machine-test deno.lock) --frozen --allow-read --allow-env --allow-run=docker --allow-write=.pronto/development ($mecha | path join packages machine-test check-sql.ts) . $pronto $omnishell .pronto/development/mecha-sql-coverage.json"}).out
 		mechaNativeCoverage: (_run & {args: "let mecha = \(P._mecha); let omnishell = \(P._omnishell); run-mise exec -- deno run --config ($mecha | path join packages machine-test deno.json) --lock ($mecha | path join packages machine-test deno.lock) --frozen --allow-read --allow-env --allow-run=docker --allow-net=127.0.0.1 --allow-write=.pronto/development ($mecha | path join packages machine-test check-sql.ts) . $pronto $omnishell .pronto/development/mecha-native-coverage.json --native --replay .pronto/development/mecha-sql-coverage.json"}).out
 		// Under the compute service's own pins, as it runs them: queries over
 		// DuckDB, the cage's workers, the wasm.

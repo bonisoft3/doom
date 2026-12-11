@@ -1,5 +1,6 @@
 import { startNative } from "./native.ts";
-import type { TestDatabase } from "./database.ts";
+import { hasInstalledImmvs, type TestDatabase } from "./database.ts";
+import { readCorpus } from "./cases.ts";
 import { installEngines } from "../mecha-edge/src/machines.ts";
 import { readRootWitnesses } from "./app.ts";
 import { batterySeed } from "./seed.ts";
@@ -9,7 +10,9 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { browserTier } from "../mecha-browser/fence.ts";
 import { ForkableDatabase } from "./snapshot.ts";
+import { installInvariants, type InvariantMap } from "./invariants.ts";
 import { workerdFactory } from "./workerd.ts";
+import { mechaPglite } from "../mecha-pglite/fetch.ts";
 import { coverSqlReducer, type SqlMachineCoverage } from "./app-sql.ts";
 import type { AppReducer, Artifact, RootWitness } from "./app.ts";
 
@@ -22,6 +25,16 @@ export type SqlAppReport = {
 	reports: SqlMachineCoverage[];
 	unsupported: { machine: string; reason: string }[];
 };
+
+// A migration released before the emitter fenced its plv8 definitions keeps
+// the bytes a live database ran. PGlite has no plv8, and the proof installs its
+// own engines over the migrated schemas, so it replays without them.
+const PLV8_FUNCTION =
+	/^CREATE (?:OR REPLACE )?FUNCTION [^;]*?\bLANGUAGE plv8 AS (\$\w*\$)[\s\S]*?\1;[ \t]*(?:\r?\n|$)/gm;
+
+/** The SQL the PGlite proof replays: the browser tier without plv8 functions. */
+export const pgliteReplay = (sql: string) =>
+	browserTier(sql).replace(PLV8_FUNCTION, "");
 
 export async function checkSqlApp(
 	app: string,
@@ -93,11 +106,18 @@ export async function checkSqlApp(
 		close = host.close;
 	} else {
 		const factory = await workerdFactory(
-			new URL("../pglite-workerd/dist/", import.meta.url),
+			await mechaPglite(`${app}/.pronto/development`),
 			machines,
 		);
 		pglite = await ForkableDatabase.create({}, factory);
 		db = pglite;
+		// pgroll records a release's migrations and never runs here; a migration
+		// that reads its history finds a database with none.
+		await db.use((d) =>
+			d.exec(
+				"CREATE SCHEMA pgroll; CREATE TABLE pgroll.migrations (schema name NOT NULL, name text NOT NULL)",
+			)
+		);
 		close = () => db.close();
 	}
 	try {
@@ -106,7 +126,7 @@ export async function checkSqlApp(
 				throw new Error(`migration ${script.name} cannot run on PGlite`);
 			}
 			await db.use((d) =>
-				d.exec(options.native ? script.sql : browserTier(script.sql))
+				d.exec(options.native ? script.sql : pgliteReplay(script.sql))
 			);
 			// Some later migrations invoke the reducer; install its bridge as soon
 			// as that migration has created its schema.
@@ -188,10 +208,16 @@ export async function checkSqlApp(
 			if (!(error instanceof Deno.errors.NotFound)) throw error;
 		}
 		if (fixture !== undefined) await db.use((d) => d.exec(fixture));
+		const invariants: InvariantMap = inputs.invariants ?? {};
+		await db.use((d) => installInvariants(d, invariants));
 		const digest = await crypto.subtle.digest(
 			"SHA-256",
 			new TextEncoder().encode(
-				JSON.stringify({ scripts: release.scripts, fixture }),
+				JSON.stringify({
+					scripts: release.scripts,
+					fixture,
+					...(Object.keys(invariants).length ? { invariants } : {}),
+				}),
 			),
 		);
 		const databaseCode = Array.from(
@@ -215,7 +241,10 @@ export async function checkSqlApp(
 				);
 			}
 		}
+		const corpus = await readCorpus(app);
 		const reports = [];
+		const ephemeralFork = Boolean(options.native) ||
+			!(await db.use((d) => hasInstalledImmvs(d)));
 		const tables = Object.values(
 			inputs.entities as Record<
 				string,
@@ -240,6 +269,10 @@ export async function checkSqlApp(
 						databaseCode,
 						replay,
 						seed: options.seed,
+						ephemeralFork,
+						corpus: corpus.filter((entry) =>
+							entry.machine === name && entry.initial.environment !== undefined
+						),
 						execute: !options.native && !options.replay
 							? (input) => Promise.resolve(machines[name](input))
 							: undefined,
@@ -261,6 +294,10 @@ export async function checkSqlApp(
 					databaseCode,
 					replay,
 					options.seed,
+					ephemeralFork,
+					corpus.filter((entry) =>
+						entry.machine === name && entry.initial.environment !== undefined
+					),
 				),
 			);
 		}

@@ -6,7 +6,7 @@ import "strings"
 // each (cd.yml's matrix lists the same) and prints each one's pin. A consumer
 // pins what it builds on: pronto holds the pins (clusters/mecha.cue), checked
 // against #Published.
-#Images: ["database", "extensions", "mesh", "conduit", "auth", "ticker", "clock", "compute", "airlock", "activepieces", "pglite-workerd", "duckdb-workerd"]
+#Images: ["database", "extensions", "mesh", "conduit", "auth", "ticker", "clock", "compute", "airlock", "activepieces", "pglite", "duckdb-workerd"]
 
 // The images only a cluster that keeps events runs (#Cluster.state.events),
 // built from mecha's sources; a consumer names them for such a cluster alone,
@@ -26,8 +26,8 @@ import "strings"
 // `*-image` targets. They join #Images, #Published and the release matrix,
 // while a cluster's Docker Compose closure skips them.
 #PackageImages: {
-	"pglite-workerd": {
-		dir:    "packages/pglite-workerd"
+	"pglite": {
+		dir:    "packages/mecha-pglite"
 		target: "package"
 		builds: ["wasm", "dist", "icu"]
 	}
@@ -47,10 +47,10 @@ import "strings"
 	for s in #Images {(s)?: #Pin & strings.HasPrefix("bonitao/mecha-\(s):")}
 }
 
-// The published pglite-workerd image that packages/pglite-workerd's `build`
-// verb and pronto's edge release pull by digest.
-#PgliteWorkerd: #Pin & strings.HasPrefix("bonitao/mecha-pglite-workerd:") & "bonitao/mecha-pglite-workerd:0.51.0@sha256:427c0de60f6d76ff2b06d387c689467b7697b35dcbc84e978b4dbf9af9e2a249"
+// The published PGlite build that packages/mecha-pglite's `build` verb and
+// pronto's releases pull by digest.
+#MechaPglite: #Pin & strings.HasPrefix("bonitao/mecha-pglite:") & "bonitao/mecha-pglite:0.55.0@sha256:1208c752c59b4e339a9300bfe8679f1993eaa25e47a02b053faa0e52af5ccb0b"
 
 // The published duckdb-workerd image that packages/duckdb-workerd's `build`
 // verb and pronto's edge compute bundler pull by digest.
-#DuckdbWorkerd: #Pin & strings.HasPrefix("bonitao/mecha-duckdb-workerd:") & "bonitao/mecha-duckdb-workerd:0.51.0@sha256:ed15ce1a22d31c54ce2e865a67a53647b10c5b2672eb23eff5a3fc0a69e639af"
+#DuckdbWorkerd: #Pin & strings.HasPrefix("bonitao/mecha-duckdb-workerd:") & "bonitao/mecha-duckdb-workerd:0.55.0@sha256:ed15ce1a22d31c54ce2e865a67a53647b10c5b2672eb23eff5a3fc0a69e639af"
