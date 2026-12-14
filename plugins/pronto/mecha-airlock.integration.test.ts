@@ -67,8 +67,8 @@ const PIX_KEY = `pix-${RUN}`;
 const BAYT_CUE = `package fixture
 
 import (
-	bayt "bonisoft.org/plugins/bayt/core:bayt"
-	cluster "bonisoft.org/libraries/mecha:cluster"
+	bayt "github.com/bonisoft3/bayt/core:bayt"
+	cluster "github.com/bonisoft3/mecha:cluster"
 )
 
 _cluster: cluster.#Cluster & {
@@ -161,7 +161,7 @@ async function generate(dir: string) {
   ];
   for (const [from, to] of copies) await Deno.copyFile(from, `${dir}/${to}`);
   const stash = await must(run("cue", ["export", "-", "-e", "stash", "--out", "text"], {
-    stdin: `package fixture\nimport "bonisoft.org/plugins/pronto"\nstash: (pronto.#secretStashSql & {table: "airlock_smoke_pin", pk: ["id"], field: {name: "pin", type: "string", secret: true}}).out\n`,
+    stdin: `package fixture\nimport "github.com/bonisoft3/pronto"\nstash: (pronto.#secretStashSql & {table: "airlock_smoke_pin", pk: ["id"], field: {name: "pin", type: "string", secret: true}}).out\n`,
   }), "emit the stash");
   await Deno.writeTextFile(`${dir}/migrations/${STASH}`, stash + "\n");
   // Caddy's startup hashes files under each declared root, including this fixture.
@@ -363,7 +363,7 @@ Deno.test("the airlock plane bayt lowers reaches its declared sink, and nothing 
       assert.equal(await sql(`SELECT
           (SELECT count(*) FROM airlock.secret) || ',' ||
           (SELECT count(*) FROM airlock_smoke_pin WHERE pin IS NOT NULL) || ',' ||
-          (SELECT count(*) FROM airlock.external_effect_ledger WHERE (input::text || outcome::text) LIKE '%${PIN}%' OR (input::text || outcome::text) LIKE '%seal1.%') || ',' ||
+          (SELECT count(*) FROM airlock.external_effect_ledger WHERE (input::text || outcome::text) LIKE '%${PIN}%' OR (input::text || outcome::text) ~ 'seal[12][.]') || ',' ||
           (SELECT count(*) FROM graphile_worker._private_jobs WHERE payload::text LIKE '%${PIN}%') || ',' ||
           (SELECT count(*) FROM pg_publication_tables WHERE schemaname = 'airlock') || ',' ||
           (SELECT count(*) FROM pg_publication_tables WHERE tablename = 'airlock_seal')`), "0,0,0,0,0,0");
@@ -374,7 +374,7 @@ Deno.test("the airlock plane bayt lowers reaches its declared sink, and nothing 
       // the PIN's digits by chance; no other change carries either.
       const others = changes.split("\n").filter((line) => !line.includes("airlock.secret")).join("\n");
       assert.equal(others.includes(PIN), false, "no WAL change carries the PIN");
-      assert.equal(/seal1\./.test(others), false, "only the secret table's own changes carry even the ciphertext");
+      assert.equal(/seal[12]\./.test(others), false, "only the secret table's own changes carry even the ciphertext");
       const read = await must(crud("GET", "/airlock_smoke_pin?id=eq.p1"), "GET through crud");
       assert.equal(JSON.parse(read.slice(4))[0].pin, null);
       assert.match(await must(crud("GET", "/secret", undefined, "airlock"), "GET the secret table through crud"), /^40\d /);

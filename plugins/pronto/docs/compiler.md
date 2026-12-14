@@ -25,7 +25,8 @@ Sayt gates run cached generation first, then start a fresh Task invocation for
 the requested verb: Task loads its graph once per invocation. An unchanged
 generation skips application CUE evaluation.
 The same graph generates gates in `.bayt/say.yaml`. Pronto projects them into
-the application's `.say.yaml`, owning the glue Sayt reads at bootstrap. The complete
+the application's `.say.json`, Sayt's lowest layer, which a `.say.yaml` the
+person writes overrides rule by rule. The complete
 compiler, terminal, cluster and consumer checks remain in `.bayt/checks.yaml`;
 the Task leaf executes that explicit configuration instead of reentering the
 public gate. Consumer additions still compose through CUE unification.
@@ -144,7 +145,7 @@ two sets, over the kinds and by the rule [SPEC](../SPEC.md#programcue) states.
   cluster unification. Every hatch carries `ir`, so an exemption is an ir
   element a reviewer signs, not a line in a tool's config.
 - **The loop runs on builtins.** The emitter writes the files sayt's builtin
-  verbs read — `.say.yaml`, `.vscode/tasks.json`, a `compose.yaml` including
+  verbs read — `.say.json`, `.vscode/tasks.json`, a `compose.yaml` including
   what bayt emits — and files every check under the verb whose layer it needs
   ([checks and verbs](component-contracts.md#checks-and-verbs)),
   never a script nobody runs. Pronto's own: `derive`, `types`, `facts`,
@@ -167,7 +168,7 @@ audited, contracted and visible as an ir box.
 
 Pronto configures sayt, bayt, omnishell and mecha and imports none of them:
 each receives files it consumes as configuration — `.pronto/shell/`, screens and
-handlers; entities, pipelines and access; `_baytProject` (`.pronto/bayt/`); `.say.yaml`. Each
+handlers; entities, pipelines and access; `_baytProject` (`.pronto/bayt/`); `.say.json`. Each
 constrains its language until code becomes config, which is what makes `check
 markup`, `check handlers` and `check machines` possible: checkability bought
 with expressiveness, the right trade when the author is a model that produces

@@ -3,6 +3,6 @@
 // so it states one.
 package negative_rooted_unnamed
 
-import bayt "bonisoft.org/plugins/bayt/core:bayt"
+import bayt "github.com/bonisoft3/bayt/core:bayt"
 
 out: bayt.#project & {dir: "."}

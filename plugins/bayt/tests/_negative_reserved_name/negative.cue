@@ -6,7 +6,7 @@
 // form this rule's placement avoids exits non-zero too.
 package negative_reserved_name
 
-import bayt "bonisoft.org/plugins/bayt/core:bayt"
+import bayt "github.com/bonisoft3/bayt/core:bayt"
 
 out: bayt.#project & {
 	dir: "neg"

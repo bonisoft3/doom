@@ -10,7 +10,7 @@
 // Not emitted here: .mise.toml (bootstrap CUE-owned) and the ir view (ir.html is
 // the pinned artifact itself). bayt.cue is emitted as a thin stub over
 // bayt.json (the build seat's export), and the sayt verbs run on their
-// builtins against emitted files (tasks.json, compose.yaml, .say.yaml lint
+// builtins against emitted files (tasks.json, compose.yaml, .say.json lint
 // rules).
 @extern(embed)
 
@@ -27,14 +27,14 @@ import (
 	"strconv"
 	"strings"
 
-	bayt "bonisoft.org/plugins/bayt/core:bayt"
-	prontobuild "bonisoft.org/plugins/pronto/builders:bayt"
-	"bonisoft.org/plugins/pronto/clusters:mecha"
-	prontoloop "bonisoft.org/plugins/pronto/loops:sayt"
-	"bonisoft.org/plugins/pronto/scales"
-	"bonisoft.org/plugins/pronto/resilience"
-	"bonisoft.org/plugins/pronto/distribution"
-	"bonisoft.org/plugins/pronto/terminals:omnishell"
+	bayt "github.com/bonisoft3/bayt/core:bayt"
+	prontobuild "github.com/bonisoft3/pronto/builders:bayt"
+	"github.com/bonisoft3/pronto/clusters:mecha"
+	prontoloop "github.com/bonisoft3/pronto/loops:sayt"
+	"github.com/bonisoft3/pronto/scales"
+	"github.com/bonisoft3/pronto/resilience"
+	"github.com/bonisoft3/pronto/distribution"
+	"github.com/bonisoft3/pronto/terminals:omnishell"
 )
 
 #File: {
@@ -517,7 +517,9 @@ _sqlType: {
 // that owns these functions decides whether the server seat judges against the
 // truth or against one caller's slice.
 #validationPrecondition: """
+	-- tier: container
 	CREATE EXTENSION IF NOT EXISTS plv8;
+	-- tier: any
 
 	DO $$ BEGIN
 	  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = current_user AND (rolsuper OR rolbypassrls)) THEN
@@ -541,9 +543,11 @@ _sqlType: {
 	// text, not boolean: a predicate that answers neither is the app's program
 	// error, and only a value the wrapper can tell apart from a verdict lets it
 	// raise a different ERRCODE for it. REVOKE, because PostgREST publishes
-	// every function the anon role may execute as an /rpc/ endpoint.
+	// every function the anon role may execute as an /rpc/ endpoint. Fenced:
+	// the tiers on PGlite replay the step without them.
 	_functions: [for n, v in V.e.validations {
 		"""
+			-- tier: container
 			CREATE OR REPLACE FUNCTION \(V._fn[n])(state jsonb, event jsonb) RETURNS text
 			LANGUAGE plv8 IMMUTABLE AS $validation$
 			\(V._statements[n])const verdict = (\(v.module.completion))({context: state, event});
@@ -551,6 +555,7 @@ _sqlType: {
 			$validation$;
 
 			REVOKE EXECUTE ON FUNCTION \(V._fn[n])(jsonb, jsonb) FROM PUBLIC;
+			-- tier: any
 			"""
 	}]
 	out: strings.Join(list.Concat([V._functions, [
@@ -1357,7 +1362,7 @@ _sqlType: {
 		SECURITY DEFINER
 		SET search_path = public, pg_catalog AS $$
 		BEGIN
-		  IF NEW."\(_f)" IS NOT NULL AND NEW."\(_f)" !~ '^seal1\\.[A-Za-z0-9_-]{16}\\.(?:[A-Za-z0-9_-]{128}){4}$' THEN
+		  IF NEW."\(_f)" IS NOT NULL AND (NEW."\(_f)" !~ '^(?:seal1\\.[A-Za-z0-9_-]{16}\\.(?:[A-Za-z0-9_-]{128}){4}|seal2\\.[A-Za-z0-9_-]{16}\\.(?:[A-Za-z0-9_-]{128}){4}\\.[A-Za-z0-9_-]{16}\\.[A-Za-z0-9_-]{22,})$' OR length(NEW."\(_f)") > \(#SecretMaxLength)) THEN
 		    RAISE EXCEPTION '\(X.table).\(_f) takes a value sealed to the airlock''s key, and this one is not' USING ERRCODE = 'invalid_parameter_value';
 		  END IF;
 		  -- Every row an insert offers is marked, sealed value or not: one write
@@ -1383,7 +1388,7 @@ _sqlType: {
 		  sealed text := current_setting(\(_held), true);
 		BEGIN
 		  PERFORM set_config(\(_held), '', true);
-		  IF sealed LIKE 'seal1.%' THEN
+		  IF sealed ~ '^seal[12]\\.' THEN
 		    DELETE FROM "airlock"."secret" WHERE "expires_at" <= clock_timestamp();
 		    INSERT INTO "airlock"."secret" ("tbl", "row", "field", "value", "expires_at")
 		    VALUES ('\(X.table)', \((#ledgerRowSql & {pk: X.pk}).out), '\(_f)', sealed, clock_timestamp() + interval '\(#SecretTtlSeconds) seconds')
@@ -1406,6 +1411,10 @@ _sqlType: {
 		  EXECUTE FUNCTION "\(_kept)"();
 		"""
 }
+
+// The longest sealed value (mecha's seal.ts SEALED), a seal2 envelope of
+// SEAL_MAX_BYTES: past the 255 a regular expression's bound may say.
+#SecretMaxLength: 22420
 
 // How long a sealed value waits for its effect (mecha's seal.ts SEAL_TTL_SECONDS).
 #SecretTtlSeconds: 300
@@ -4160,8 +4169,8 @@ _traceHeader: include_patterns: ["^traceparent$"]
 				if p.fold == _|_ {shim: p.shim}
 
 				// A fold names its module rather than a shim. The terminal's
-				// projection of the synced sink counts contributions and does not
-				// run the module (docs/pipelines-and-schedules.md#below-the-cluster).
+				// projection of the synced sink runs it over the reader's own row
+				// (docs/pipelines-and-schedules.md#below-the-cluster).
 				if p.fold != _|_ {
 					fold:      p.fold.src
 					projects:  p.fold.projects
@@ -4514,11 +4523,11 @@ _traceHeader: include_patterns: ["^traceparent$"]
 				if len(D.code.state.mecha.reducers) > 0 {
 					mecha: {verb: "lint", cmds: [_distribution.checks.mecha], note: "Pronto Mecha machines"}
 					mechaCoverage: {verb: "test", cmds: *[_distribution.checks.mechaCoverage] | [...string], note: *"chart-derived Mecha transition cases" | string}
-					mechaSqlCoverage: {verb: "integrate", cmds: [*_distribution.checks.mechaSqlCoverage | string, _distribution.checks.mechaNativeCoverage], note: *"Mecha cases through isolated generated SQL" | string}
+					mechaSqlCoverage: {verb: "integrate", cmds: [*_distribution.checks.mechaSqlCoverage | string], note: *"Mecha cases through isolated generated SQL on PGlite" | string}
 				}
 
 				if len(D.code.state.mecha.reducers) == 0 if D.code.state.mecha.rows != _|_ if len(D.code.state.mecha.rows) > 0 {
-					mechaSqlCoverage: {verb: "integrate", cmds: [*_distribution.checks.mechaSqlCoverage | string, _distribution.checks.mechaNativeCoverage], note: *"Mecha cases through isolated generated SQL" | string}
+					mechaSqlCoverage: {verb: "integrate", cmds: [*_distribution.checks.mechaSqlCoverage | string], note: *"Mecha cases through isolated generated SQL on PGlite" | string}
 				}
 
 				// A computation's tests run it as mecha's compute service does.
@@ -4568,6 +4577,9 @@ _traceHeader: include_patterns: ["^traceparent$"]
 			}
 			if _targetSet["cloudflare"] != _|_ {
 				sayYaml: {..., say: {..., verify: {..., rulemap: {..., cloudflare: {..., platform: "cloudflare", cmds: [{..., do: _distribution.verifyEdge}]}}}}}
+			}
+			if _targetSet["docker"] != _|_ {
+				sayYaml: {..., say: {..., verify: {..., rulemap: {..., docker: {..., platform: "docker", cmds: [{..., do: _distribution.verifyDocker}]}}}}}
 			}
 			if _targetSet["k8s"] != _|_ {
 				sayYaml: {..., say: {..., verify: {..., rulemap: {..., k8s: {..., platform: "k8s", cmds: [{..., do: _distribution.verifyK8s}]}}}}}
@@ -4631,6 +4643,25 @@ _traceHeader: include_patterns: ["^traceparent$"]
 		accountsOnly: [if D.code.capabilities.auth != _|_ if D.code.capabilities.auth.guests != _|_ if !D.code.capabilities.auth.guests {true}, false][0]
 		screenSources:   [for _, s in D.code.surface.screens for path in [s.files.html, s.files.css] {path}]
 		project: files: "checks.yaml": D.loop.surface.sayYaml
+		// The Mecha cases on PostgreSQL, where the engines are the migrations'
+		// own: beside the cluster, in databases of its own on the cluster's
+		// server, so no route starts a database for it. It explores for itself
+		// and reads no report of the PGlite proof, which the loop runs on the
+		// compose route alone.
+		let _mechaNative = {
+			database: true
+			// What the proof reads: the manifests, and each migration the shell
+			// index names. Globs, so an app that emits no effects still builds.
+			srcs: list.Concat([[".pronto/*.json", ".pronto/shell/index.json", ".pronto/airlock/*.json", ".pronto/database/**"], D.cluster.state.migrations])
+			cmds: ["\(#Platforms.check); deno run --config ($mecha | path join packages machine-test deno.json) --lock ($mecha | path join packages machine-test deno.lock) --frozen --allow-read --allow-env --allow-net --allow-write=.pronto/development ($mecha | path join packages machine-test check-sql.ts) . $pronto $omnishell .pronto/development/mecha-native-coverage.json --native"]
+			note: "Mecha cases through generated SQL on the cluster's PostgreSQL, under the migrations' own engines"
+		}
+		if len(D.code.state.mecha.reducers) > 0 {
+			checks: "mecha-native": _mechaNative
+		}
+		if len(D.code.state.mecha.reducers) == 0 if D.code.state.mecha.rows != _|_ if len(D.code.state.mecha.rows) > 0 {
+			checks: "mecha-native": _mechaNative
+		}
 		meta: {
 			app: D.code.meta.name
 			if D.code.meta.domain != _|_ {
@@ -4834,6 +4865,7 @@ _pgrollDir: ".pronto/database/pgroll"
 		capabilities: {
 			if D.code.capabilities.auth != _|_ if D.code.capabilities.auth.guests != _|_ if !D.code.capabilities.auth.guests {accountsOnly: true}
 			if D.code.capabilities.auth != _|_ if D.code.capabilities.auth.admission != _|_ {admission: true}
+			if D.code.capabilities.auth != _|_ if D.code.capabilities.auth.passkeys != _|_ if D.code.capabilities.auth.passkeys == "enrolled" {passkeys: "enrolled"}
 			if D.code.capabilities.admin != _|_ {admin: (#adminPolicy & {code: D.code}).out}
 			if D.code.capabilities.auth != _|_ if D.code.capabilities.auth.recovery != _|_ {
 				recovery: {
@@ -5558,7 +5590,7 @@ _pgrollDir: ".pronto/database/pgroll"
 	// The edge serves a shared entity's reach (mecha-edge's cluster.ts) and no
 	// test holds it there to what the policies show, so the target is refused
 	// until one does; it also builds its directory on PGlite (bundle/pgdata.ts),
-	// which has no plv8, and validations do not compile to pgl_step yet
+	// which replays validations fenced away, and they do not compile to pgl_step yet
 	// (docs/decisions/2026-11-05-database-jessie.md#validations).
 	_sharedTargets:    cloudflare: true & [if E._targetSet["cloudflare"] != _|_ {len([for _, e in E.code.state.entities if e.access != _|_ if (#isShared & {a: e.access}).out {e}]) == 0}, true][0]
 	_validatedTargets: cloudflare: true & [if E._targetSet["cloudflare"] != _|_ {len(E._validated) == 0}, true][0]
@@ -6558,7 +6590,6 @@ _pgrollDir: ".pronto/database/pgroll"
 	// the issuers a release trusts.
 	_declaredRoles: E._model._declaredRoles
 	_model:         #accessModel & {code: E.code}
-	cluster: capabilities: issuers: len(E._declaredRoles) > 0
 	// The database access model (#access). A role no token names (electric) is
 	// granted with its attributes, in 001; the request roles' grants are 002's.
 	// `access` exposes it, only where there is a database, to tools outside
@@ -6570,24 +6601,33 @@ _pgrollDir: ".pronto/database/pgroll"
 	_declaredRolesServed: [if len(E._declaredRoles) > 0 if !E._serverOn {"tokenRoles: a token role is a role of the app's database, and the app has no server tier"}, true][0] & true
 
 	// The cluster handed in must be the program's: #DefaultCluster derives
-	// these from the code, and a cluster that disagrees conflicts here.
-	cluster: state: (#MachineTimerState & {code: E.code}).out
-	if E.code.capabilities.auth != _|_ if E.code.capabilities.auth.guests != _|_ if !E.code.capabilities.auth.guests {cluster: capabilities: accountsOnly: true}
-	if E.code.capabilities.auth != _|_ if E.code.capabilities.auth.admission != _|_ {cluster: capabilities: admission: true}
-	if E.code.capabilities.admin != _|_ {cluster: capabilities: admin: (#adminPolicy & {code: E.code}).out}
-	if E.code.capabilities.auth != _|_ if E.code.capabilities.auth.recovery != _|_ {
-		cluster: capabilities: recovery: {
-			delaySeconds: (#recoveryDelaySeconds & {delay: E.code.capabilities.auth.recovery.delay}).out
-			codes:        E.code.capabilities.auth.recovery.codes
+	// these from the code, and a cluster that disagrees conflicts here. They
+	// are held beside the cluster: unified into it, mecha derives all of the
+	// cluster a second time.
+	_programCluster: {
+		capabilities: E.cluster.capabilities & {
+			issuers: len(E._declaredRoles) > 0
+			auth:    E._authOn
+			blobs:   E.code.capabilities.blobs
+			server:  E._serverOn
+			if E.code.capabilities.auth != _|_ if E.code.capabilities.auth.guests != _|_ if !E.code.capabilities.auth.guests {accountsOnly: true}
+			if E.code.capabilities.auth != _|_ if E.code.capabilities.auth.admission != _|_ {admission: true}
+			if E.code.capabilities.auth != _|_ if E.code.capabilities.auth.passkeys != _|_ if E.code.capabilities.auth.passkeys == "enrolled" {passkeys: "enrolled"}
+			if E.code.capabilities.admin != _|_ {admin: (#adminPolicy & {code: E.code}).out}
+			if E.code.capabilities.auth != _|_ if E.code.capabilities.auth.recovery != _|_ {
+				recovery: {
+					delaySeconds: (#recoveryDelaySeconds & {delay: E.code.capabilities.auth.recovery.delay}).out
+					codes:        E.code.capabilities.auth.recovery.codes
+				}
+			}
+			if E.code.capabilities.auth != _|_ if E.code.capabilities.auth.providers != _|_ {
+				signIn: (#signIn & {auth: E.code.capabilities.auth}).out
+			}
+			if E.code.capabilities.ai != _|_ {
+				ai: {for m in ["text", "image"] if E.code.capabilities.ai[m] != _|_ {(m): E.code.capabilities.ai[m]}}
+			}
 		}
-	}
-	cluster: capabilities: auth: E._authOn
-	if E.code.capabilities.auth != _|_ if E.code.capabilities.auth.providers != _|_ {
-		cluster: capabilities: signIn: (#signIn & {auth: E.code.capabilities.auth}).out
-	}
-	cluster: capabilities: blobs: E.code.capabilities.blobs
-	if E.code.capabilities.ai != _|_ {
-		cluster: capabilities: ai: {for m in ["text", "image"] if E.code.capabilities.ai[m] != _|_ {(m): E.code.capabilities.ai[m]}}
+		timers: E.cluster.state.timers & (#MachineTimers & {code: E.code}).out
 	}
 	_serverOn: E._model._serverOn
 	// The derived effects whose handler is pronto's own (_frameworkHandlers).
@@ -6881,7 +6921,6 @@ _pgrollDir: ".pronto/database/pgroll"
 			], 1)
 		}
 	}
-	cluster: capabilities: server: E._serverOn
 
 	// The handlers Pronto composes rather than copies: a Cortex state's child,
 	// the app's module over the Mecha machine it reaches — run by the terminal
@@ -7156,6 +7195,8 @@ _pgrollDir: ".pronto/database/pgroll"
 				types:         {types: #types, aliases: #typeAlias}
 				entities:      E.code.state.entities
 				reducers:      {if len(E.code.state.mecha.reducers) > 0 for n, h in E.code.state.mecha.reducers {(n): h.reducer}}
+				let _reducerCases = {for n, h in E.code.state.mecha.reducers if h.cases != _|_ {(n): h.cases}}
+				if len(_reducerCases) > 0 {reducerCases: _reducerCases}
 				machines:      {if E.code.state.mecha.rows != _|_ for n, m in E.code.state.mecha.rows {(n): m}}
 				hatches:       E.code.capabilities.hatches
 				rawMigrations: [if E.code.state.rawMigrations != _|_ {E.code.state.rawMigrations}, []][0]
@@ -8554,9 +8595,9 @@ _pgrollDir: ".pronto/database/pgroll"
 				package \(E._pkg)
 
 				import (
-					mecha "bonisoft.org/plugins/pronto/clusters:mecha"
-					omnishell "bonisoft.org/plugins/pronto/terminals:omnishell"
-					prontoloop "bonisoft.org/plugins/pronto/loops:sayt"
+					mecha "github.com/bonisoft3/pronto/clusters:mecha"
+					omnishell "github.com/bonisoft3/pronto/terminals:omnishell"
+					prontoloop "github.com/bonisoft3/pronto/loops:sayt"
 				)
 
 				_baytProject: ".pronto/bayt"
@@ -8571,8 +8612,8 @@ _pgrollDir: ".pronto/database/pgroll"
 		// Only lint carries rules: the other verbs use their builtins against
 		// the files they expect — build/test read .vscode/tasks.json, launch
 		// drives compose.yaml's `launch` service convention.
-		".say.yaml": {
-			format: "yaml"
+		".say.json": {
+			format: "json"
 			data:   E.loop.surface.sayYaml
 		}
 		".vscode/tasks.json": {

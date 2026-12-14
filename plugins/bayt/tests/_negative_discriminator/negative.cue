@@ -1,7 +1,7 @@
 // A discriminator is four lowercase letters or digits, minted once.
 package negative_discriminator
 
-import bayt "bonisoft.org/plugins/bayt/core:bayt"
+import bayt "github.com/bonisoft3/bayt/core:bayt"
 
 out: bayt.#project & {
 	dir:           "apps/x"

@@ -18,7 +18,7 @@ import (
 	"list"
 	"strings"
 
-	saycfg "bonisoft.org/plugins/sayt:say"
+	saycfg "github.com/bonisoft3/sayt:say"
 )
 
 #Loop: {

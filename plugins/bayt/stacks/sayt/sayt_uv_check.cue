@@ -4,7 +4,7 @@
 // fail, for the reason stacks/uv gives at its flag constants.
 package sayt
 
-import Uv "bonisoft.org/plugins/bayt/stacks/uv"
+import Uv "github.com/bonisoft3/bayt/stacks/uv"
 
 // --- U1: Minimal python consumer.
 _u1: uv & {

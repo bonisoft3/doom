@@ -32,9 +32,9 @@
 //
 //   package my_service
 //   import (
-//       bayt "bonisoft.org/plugins/bayt/core:bayt"
-//       sayt "bonisoft.org/plugins/bayt/stacks/sayt"
-//       mise "bonisoft.org/plugins/bayt/stacks/mise"
+//       bayt "github.com/bonisoft3/bayt/core:bayt"
+//       sayt "github.com/bonisoft3/bayt/stacks/sayt"
+//       mise "github.com/bonisoft3/bayt/stacks/mise"
 //   )
 //
 //   _proj: bayt.#project & {
@@ -49,7 +49,7 @@
 // Usage — standard-mapping project:
 //
 //   package my_service
-//   import sayt "bonisoft.org/plugins/bayt/stacks/sayt"
+//   import sayt "github.com/bonisoft3/bayt/stacks/sayt"
 //
 //   _proj: sayt.gradle & {
 //       dir: "services/my-service"
@@ -61,17 +61,17 @@ import (
 	"list"
 	"strings"
 
-	"bonisoft.org/plugins/bayt/core:bayt"
+	"github.com/bonisoft3/bayt/core:bayt"
 	// Capitalized aliases for the toolchain-stack imports so the
 	// lowercase `gradle:` / `pnpm:` umbrella exports below don't
 	// shadow them.
-	Cargo "bonisoft.org/plugins/bayt/stacks/cargo"
-	Go "bonisoft.org/plugins/bayt/stacks/go"
-	Gradle "bonisoft.org/plugins/bayt/stacks/gradle"
-	Mise "bonisoft.org/plugins/bayt/stacks/mise"
-	Npm "bonisoft.org/plugins/bayt/stacks/npm"
-	Pnpm "bonisoft.org/plugins/bayt/stacks/pnpm"
-	Uv "bonisoft.org/plugins/bayt/stacks/uv"
+	Cargo "github.com/bonisoft3/bayt/stacks/cargo"
+	Go "github.com/bonisoft3/bayt/stacks/go"
+	Gradle "github.com/bonisoft3/bayt/stacks/gradle"
+	Mise "github.com/bonisoft3/bayt/stacks/mise"
+	Npm "github.com/bonisoft3/bayt/stacks/npm"
+	Pnpm "github.com/bonisoft3/bayt/stacks/pnpm"
+	Uv "github.com/bonisoft3/bayt/stacks/uv"
 )
 
 // setup — toolchain install. Runs once when .mise.lock changes.

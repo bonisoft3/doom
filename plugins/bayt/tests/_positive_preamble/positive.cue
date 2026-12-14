@@ -9,10 +9,10 @@
 package positive_preamble
 
 import (
-	bayt "bonisoft.org/plugins/bayt/core:bayt"
-	apt "bonisoft.org/plugins/bayt/distros/apt"
-	apk "bonisoft.org/plugins/bayt/distros/apk"
-	zypper "bonisoft.org/plugins/bayt/distros/zypper"
+	bayt "github.com/bonisoft3/bayt/core:bayt"
+	apt "github.com/bonisoft3/bayt/distros/apt"
+	apk "github.com/bonisoft3/bayt/distros/apk"
+	zypper "github.com/bonisoft3/bayt/distros/zypper"
 )
 
 _p: bayt.#project & {

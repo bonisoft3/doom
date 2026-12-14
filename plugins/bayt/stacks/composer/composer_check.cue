@@ -4,8 +4,8 @@ package composer
 import (
 	"strings"
 
-	"bonisoft.org/plugins/bayt/core:bayt"
-	mise "bonisoft.org/plugins/bayt/stacks/mise"
+	"github.com/bonisoft3/bayt/core:bayt"
+	mise "github.com/bonisoft3/bayt/stacks/mise"
 )
 
 // Pin the exported flag set — a drift strips the install/autoload split

@@ -1,7 +1,7 @@
 // Pronto's cluster roster, by indirection: each file here re-exports one
 // virtual-cluster implementation from its product home. Pronto owns the
 // list; the implementations own themselves (mecha's lives in
-// bonisoft3/mecha). Consumers import bonisoft.org/plugins/pronto/clusters:<name>.
+// bonisoft3/mecha). Consumers import github.com/bonisoft3/pronto/clusters:<name>.
 //
 // The seam pronto relies on: #Cluster is the compose topology with every
 // service an addressable field — escape hatches unify services in, and the
@@ -13,23 +13,28 @@
 package mecha
 
 import (
-	"bonisoft.org/libraries/mecha/packages/flagd"
+	"github.com/bonisoft3/mecha/packages/flagd"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"strings"
-	impl "bonisoft.org/libraries/mecha:cluster"
-	ivm "bonisoft.org/libraries/mecha/packages/incremental-views:incremental_views"
-	pljs "bonisoft.org/libraries/mecha/services/database/pljs"
-	toolchain "bonisoft.org/libraries/mecha/toolchain"
+	impl "github.com/bonisoft3/mecha:cluster"
+	ivm "github.com/bonisoft3/mecha/packages/incremental-views:incremental_views"
+	pljs "github.com/bonisoft3/mecha/services/database/pljs"
+	toolchain "github.com/bonisoft3/mecha/toolchain"
 )
 
+// A host tool's postinstall runs the recipe the roster carries in [vars] as
+// postinstall_<name>, read from the config that declares the tool: inline,
+// PostgreSQL's passes the 8191 characters cmd.exe runs on Windows. Both are
+// base64: neither cmd.exe nor sh reads the loader's $env, and mise expands
+// no $name in a var.
 _nuPostinstall: {
-	name:   string
-	script: string
-	let _b64 = base64.Encode(null, script)
+	name: string
 	let _f = ".postinstall-\(name).nu"
-	out: "nu -c \"'\(_b64)' | decode base64 | decode utf-8 | save -f \(_f); ^nu \(_f); rm -f \(_f)\""
+	let _l = ".postinstall-\(name).load.nu"
+	let _loader = "open $env.MISE_CONFIG_FILE | get vars.postinstall_\(name) | decode base64 | decode utf-8 | save -f \(_f); ^nu \(_f); rm -f \(_f)"
+	out: "nu -c \"'\(base64.Encode(null, _loader))' | decode base64 | decode utf-8 | save -f \(_l); ^nu \(_l); rm -f \(_l)\""
 }
 
 // A string as a nushell expression: base64, since the parser counts quotes
@@ -72,7 +77,9 @@ _postgresScript: #"""
 	  let errors_replacement = \#((_nuString & {v: pljs.#Errors.replacement}).out)
 	  let raised = (open --raw $pljs_c | str replace $errors_needle $errors | str replace -a -r $errors_pattern $errors_replacement)
 	  if ($raised | split row \#((_nuString & {v: pljs.#Errors.marker}).out) | length) != \#(pljs.#Errors.sites + 1) { error make { msg: "pljs error sites changed" } }
-	  $raised | save -f $pljs_c
+	  let interrupted = ($raised | str replace -a -r \#((_nuString & {v: pljs.#Interrupt.signals}).out) "" | str replace -r \#((_nuString & {v: pljs.#Interrupt.pattern}).out) \#((_nuString & {v: pljs.#Interrupt.replacement}).out))
+	  if ($interrupted | str contains "signal(SIG") or ($interrupted | split row \#((_nuString & {v: pljs.#Interrupt.marker}).out) | length) != 2 { error make { msg: "pljs interrupt sites changed" } }
+	  $interrupted | save -f $pljs_c
 	  let ivm_tgz = ($tmp | path join "pg_ivm.tar.gz")
 	  http get --raw "\#(ivm.#Source.url)" | save -f $ivm_tgz
 	  let ivm_got = (open --raw $ivm_tgz | hash sha256)
@@ -131,6 +138,12 @@ _postgresTool:    "postgres-" + strings.SliceRunes(hex.Encode(sha256.Sum256(_pos
 
 #HostToolAliases: {(_postgresTool): "github:theseus-rs/postgresql-binaries"}
 
+#HostVars: {
+	postinstall_postgrest: base64.Encode(null, _postgrestScript)
+	postinstall_postgres:  base64.Encode(null, _postgresScript)
+	postinstall_redis:     base64.Encode(null, _redisScript)
+}
+
 #HostTools: {
 	...
 	"github:xataio/pgroll": {
@@ -144,41 +157,42 @@ _postgresTool:    "postgres-" + strings.SliceRunes(hex.Encode(sha256.Sum256(_pos
 	"github:axllent/mailpit":                       "v1.32.0"
 	"github:PostgREST/postgrest": {
 		version:     "v16.5"
-		postinstall: (_nuPostinstall & {name: "postgrest", script: _postgrestScript}).out
+		postinstall: (_nuPostinstall & {name: "postgrest"}).out
 	}
 	(_postgresTool): {
 		version:     _postgresVersion
-		postinstall: (_nuPostinstall & {name: "postgres", script: _postgresScript}).out
+		postinstall: (_nuPostinstall & {name: "postgres"}).out
 	}
 	// Vector, which takes a host launch's /e for an app that declares
-	// meta.events. Vector publishes no Intel macOS or Windows build: there mise
-	// installs none and a host launch with events refuses.
+	// meta.events. Vector publishes no Intel macOS build: there mise installs
+	// none and a host launch with events refuses.
 	"http:vector": {
 		version: "0.62.0"
-		os: ["linux", "macos/arm64"]
+		os: ["linux", "macos/arm64", "windows"]
 		platforms: {
-			for platform, triple in {
-				"linux-x64":   "x86_64-unknown-linux-gnu"
-				"linux-arm64": "aarch64-unknown-linux-gnu"
-				"macos-arm64": "arm64-apple-darwin"
+			for platform, asset in {
+				"linux-x64":   "x86_64-unknown-linux-gnu.tar.gz"
+				"linux-arm64": "aarch64-unknown-linux-gnu.tar.gz"
+				"macos-arm64": "arm64-apple-darwin.tar.gz"
+				"windows-x64": "x86_64-pc-windows-msvc.zip"
 			} {
-				"\(platform)": url: "https://github.com/vectordotdev/vector/releases/download/v{{ version }}/vector-{{ version }}-\(triple).tar.gz"
+				"\(platform)": url: "https://github.com/vectordotdev/vector/releases/download/v{{ version }}/vector-{{ version }}-\(asset)"
 			}
 		}
 	}
 	"http:redis": {
 		version:     "8.6.2"
-		postinstall: (_nuPostinstall & {name: "redis", script: _redisScript}).out
+		postinstall: (_nuPostinstall & {name: "redis"}).out
 		platforms: {
 			for p in ["linux-x64", "linux-arm64", "linux-x64-musl", "linux-arm64-musl", "macos-x64", "macos-arm64"] {
 				"\(p)": url: "https://github.com/redis/redis/archive/refs/tags/{{ version }}.tar.gz"
 			}
-			"windows-x64": url: "https://github.com/redis-windows/redis-windows/releases/download/8.6.7/Redis-8.6.7-Windows-x64-msys2.zip"
+			"windows-x64": url: "https://github.com/redis-windows/redis-windows/releases/download/{{ version }}/Redis-{{ version }}-Windows-x64-msys2.zip"
 		}
 	}
 }
 
-#Version: "0.55.0"
+#Version: "0.61.0"
 
 #Tools: {
 	...
@@ -186,7 +200,7 @@ _postgresTool:    "postgres-" + strings.SliceRunes(hex.Encode(sha256.Sum256(_pos
 	"github:bonisoft3/mecha": #Version
 }
 
-#Project: {tools: #Tools, hostTools: #HostTools, hostToolAliases: #HostToolAliases, ...}
+#Project: {tools: #Tools, hostTools: #HostTools, hostToolAliases: #HostToolAliases, hostVars: #HostVars, ...}
 
 #Cluster: impl.#Cluster
 #Runtime: impl.#Runtime
@@ -260,18 +274,18 @@ _postgresTool:    "postgres-" + strings.SliceRunes(hex.Encode(sha256.Sum256(_pos
 #EventsImages:  impl.#EventsImages
 
 published: impl.#Published & {
-	activepieces:     "bonitao/mecha-activepieces:0.55.0@sha256:0df34634325345d7fe640ce788a91b789501ff7c62912991e68441cef29bbee9"
-	airlock:          "bonitao/mecha-airlock:0.55.0@sha256:5bb278ac531ead52f6b1ca5b32546acd14ba544e9ea018da7dd6305eaa9b375e"
-	auth:             "bonitao/mecha-auth:0.55.0@sha256:f85d3c73eded74998a454304baeb6b13dca561d4eede3f6d89a5eb265f490672"
-	clock:            "bonitao/mecha-clock:0.55.0@sha256:5e1219620496c802dc8d699f38fd271f2d9fdeda1f10bd5731644205cecb24c3"
-	compute:          "bonitao/mecha-compute:0.55.0@sha256:44342a88f0090e3e02780e6e85fd0e5156727d0cad56cf877292f6a94ec2a294"
-	conduit:          "bonitao/mecha-conduit:0.55.0@sha256:4882dcba1d5e9965ff8d5aaf2c142a425565a51f90b766cc646e142f3cd721ae"
-	database:         "bonitao/mecha-database:0.55.0@sha256:a50624714daddfe552f567e2084ac7a682a3a7b8fd7731b387f6b534c7de4a0e"
-	"duckdb-workerd": "bonitao/mecha-duckdb-workerd:0.55.0@sha256:ed15ce1a22d31c54ce2e865a67a53647b10c5b2672eb23eff5a3fc0a69e639af"
-	extensions:       "bonitao/mecha-extensions:0.55.0@sha256:2b691abb92b3c6d3b42614e545c651e1f9e94294a0201b5f3bc25112f875b067"
-	mesh:             "bonitao/mecha-mesh:0.55.0@sha256:741e59654afdbf1e90005fca733db281e341815230c74b319a6dd72e4ebeecd4"
-	pglite:           "bonitao/mecha-pglite:0.55.0@sha256:1208c752c59b4e339a9300bfe8679f1993eaa25e47a02b053faa0e52af5ccb0b"
-	ticker:           "bonitao/mecha-ticker:0.55.0@sha256:2af5dd214138ebafaf32f7222a0255218684efadaa8a04937024cfa9d16c34b1"
+	activepieces:     "bonitao/mecha-activepieces:0.61.0@sha256:55c1eadc604ffeb573d2bc5a200c81a9dbfdb29b78504e37b9b67203023cd904"
+	airlock:          "bonitao/mecha-airlock:0.61.0@sha256:a810a88dbaa7116f48aa9c2ec54093a8905964b06126fa8ead3f5c99b51b5290"
+	auth:             "bonitao/mecha-auth:0.61.0@sha256:9c94a2256501121f310b5dfabafc163961e4b4b31e40a962f7536aaea54313b3"
+	clock:            "bonitao/mecha-clock:0.61.0@sha256:5e1219620496c802dc8d699f38fd271f2d9fdeda1f10bd5731644205cecb24c3"
+	compute:          "bonitao/mecha-compute:0.61.0@sha256:e704178216c1db653729e59655f48a6773cbd453b65e8f2d3adb147bae27e63c"
+	conduit:          "bonitao/mecha-conduit:0.61.0@sha256:0bde319c4a549024ad2e9ae5e10350709b8f92a6db7835a4cab14e319f9042c3"
+	database:         "bonitao/mecha-database:0.61.0@sha256:ae3566122afca3d395c2c36023b2578ae24dd1f4ac762cfe4bc837189e7d3619"
+	"duckdb-workerd": "bonitao/mecha-duckdb-workerd:0.61.0@sha256:ed15ce1a22d31c54ce2e865a67a53647b10c5b2672eb23eff5a3fc0a69e639af"
+	extensions:       "bonitao/mecha-extensions:0.61.0@sha256:a81240cc87f9ef76fbee62098f59000a84a18727f55c7826d7b21c03be01237c"
+	mesh:             "bonitao/mecha-mesh:0.61.0@sha256:741e59654afdbf1e90005fca733db281e341815230c74b319a6dd72e4ebeecd4"
+	pglite:           "bonitao/mecha-pglite:0.61.0@sha256:402f08fe38887a82072871fe0ff8edc43756d8f3a022371436a3e4a573d8c96a"
+	ticker:           "bonitao/mecha-ticker:0.61.0@sha256:610b4fe41e8aa2af3f53f32228311f3b5a331cf0cdf8332cae17234687b4c694"
 }
 
 #ActivepiecesContainer: impl.#ActivepiecesContainer

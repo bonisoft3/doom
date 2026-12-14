@@ -42,7 +42,7 @@
 //     references, deps, srcs/outs.
 package sayt
 
-import "bonisoft.org/plugins/bayt/core:bayt"
+import "github.com/bonisoft3/bayt/core:bayt"
 
 inject: {
 	// BUILDX_BAKE_ENTITLEMENTS_FS=0 disables bake's filesystem-entitlement

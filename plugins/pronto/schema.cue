@@ -16,11 +16,11 @@ import (
 	"strconv"
 	"strings"
 
-	mechaCluster "bonisoft.org/plugins/pronto/clusters:mecha"
-	"bonisoft.org/plugins/pronto/resilience"
-	"bonisoft.org/plugins/pronto/scales"
-	"bonisoft.org/plugins/pronto/terminals:omnishell"
-	grammar "bonisoft.org/libraries/mecha/pgroll"
+	mechaCluster "github.com/bonisoft3/pronto/clusters:mecha"
+	"github.com/bonisoft3/pronto/resilience"
+	"github.com/bonisoft3/pronto/scales"
+	"github.com/bonisoft3/pronto/terminals:omnishell"
+	grammar "github.com/bonisoft3/mecha/pgroll"
 )
 
 // A target is where a program is released; a tier, a rung of mecha's ladder
@@ -877,9 +877,9 @@ import (
 	}
 	// A keyed aggregate's transform, written as a fold: empty(key),
 	// step(acc, row), combine(a, b), result(acc), with `harden` supplied by
-	// SES. Nothing runs the module at any tier
-	// (docs/pipelines-and-schedules.md#below-the-cluster): the declaration is
-	// the served contract that `projects`, `watermark` and `pair` hang off. It
+	// SES. The terminal's projection runs it over the reader's own row
+	// (docs/pipelines-and-schedules.md#below-the-cluster), and `projects`,
+	// `watermark` and `pair` hang off the declaration. It
 	// replaces `shim`, whose (rows) => one row on id cannot state a keyed
 	// aggregate.
 	//
@@ -894,7 +894,10 @@ import (
 	// identity, so a fold splits; and the ACCUMULATOR IS THE SINK ROW, so a
 	// sink can be read back as a partial fold. The second is why the sink
 	// carries `watermark` below, and why an average would have to store sum
-	// and n rather than the quotient.
+	// and n rather than the quotient. A third the projection adds: the
+	// projected column is zero at empty and adds under combine, so one row's
+	// worth can be taken out of a total. `omnishell check battery` holds all
+	// three over drawn rows.
 	fold?: {
 		src: *"pipelines/\(name).js" | string
 		// The sink column the terminal re-projects optimistically. Named here
@@ -2391,6 +2394,10 @@ import (
 			machine: mechaCluster.#Machine & {config: id: Name}
 			rules:   string
 			reducer: (#Reducer & {machine: H.machine}).out
+			// Payloads the coverage tour tries before any it generates, by
+			// event: the `events` option of xstate/graph. Emitted only into
+			// .pronto/check-inputs.json.
+			cases?: close({for e, _ in H.machine.setup.types.events {(e)?: [...{...}]}})
 		}
 		// Pure Jessie the database calls inside a transaction, compiled to
 		// `public.fn_<name>(jsonb) RETURNS jsonb`
@@ -2595,6 +2602,14 @@ import (
 		// the one identity always on screen leads nowhere.
 		auth?: {
 			admission?: true
+			// What a passkey may do: make an account and sign into it, or only
+			// sign into one it was enrolled in from the account's ways in, an
+			// app whose accounts come from its providers (omnishell's
+			// GUIDE.md#signing-in).
+			// Unset, a passkey signs up. Enrolled, the providers are the only
+			// way an account is made, so there is one.
+			passkeys?: "signup" | "enrolled"
+			if passkeys != _|_ if passkeys == "enrolled" {providers: [_, ...]}
 			if admission != _|_ {guests: false}
 			guests?: bool
 			entry?: {

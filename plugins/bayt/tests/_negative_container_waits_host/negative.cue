@@ -2,7 +2,7 @@
 // it unanswerable: an undefined or scale-0 service in depends_on.
 package negative_container_waits_host
 
-import bayt "bonisoft.org/plugins/bayt/core:bayt"
+import bayt "github.com/bonisoft3/bayt/core:bayt"
 
 _p: bayt.#project & {
 	name: "neg"

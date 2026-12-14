@@ -15,7 +15,7 @@ MONOREPO_COMPOSE_MODE = "service"
 # bayt's runtime, from .bayt/, where the composes naming it sit.
 BAYT_RUNTIME = "../../../plugins/bayt/runtime"
 # The compose project per checkout, as every monorepo project publishes it
-# (.say.yaml's compose-project rule says why). The exec's child runs without
+# (the root .say.yaml's compose-project rule says why). The exec's child runs without
 # MISE_SHELL: a tool stub with a cold cache resolves this `[env]` itself, and
 # with the variable set would exec again.
 COMPOSE_PROJECT_NAME = '''{% if get_env(name='MISE_SHELL', default='') != '' %}{% if os() == 'windows' %}{{ exec(command='(set MISE_SHELL=) && mise tool-stub ../../plugins/sayt/nu.toml ../../plugins/sayt/compose.nu compose-project') }}{% else %}{{ exec(command='MISE_SHELL= mise tool-stub ../../plugins/sayt/nu.toml ../../plugins/sayt/compose.nu compose-project') }}{% endif %}{% else %}{{ get_env(name='COMPOSE_PROJECT_NAME', default='') }}{% endif %}'''

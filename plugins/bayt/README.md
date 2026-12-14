@@ -32,7 +32,7 @@ Pin the release in your project's `.mise.toml`:
 
 ```toml
 [tools]
-"github:bonisoft3/bayt" = "0.81.0"
+"github:bonisoft3/bayt" = "0.82.0"
 ```
 
 `bayt` is then on PATH. Run from any directory containing a `bayt.cue` to get the `.bayt` generated dir with all configuration your build needs:
@@ -60,7 +60,7 @@ Start with one target. Here's a gradle service:
 // services/my-service/bayt.cue
 package my_service
 
-import sayt "bonisoft.org/plugins/bayt/stacks/sayt"
+import sayt "github.com/bonisoft3/bayt/stacks/sayt"
 
 _proj: sayt.gradle & {
     dir: "services/my-service"

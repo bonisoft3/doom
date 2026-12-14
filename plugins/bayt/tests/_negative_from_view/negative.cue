@@ -3,7 +3,7 @@
 // inheriting stage would come up with no toolchain.
 package negative_from_view
 
-import bayt "bonisoft.org/plugins/bayt/core:bayt"
+import bayt "github.com/bonisoft3/bayt/core:bayt"
 
 _p: bayt.#project & {
 	name: "nfv"

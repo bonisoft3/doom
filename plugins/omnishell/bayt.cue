@@ -15,10 +15,10 @@ package omnishell
 import (
 	"strings"
 
-	bayt "bonisoft.org/plugins/bayt/core:bayt"
-	deno "bonisoft.org/plugins/bayt/stacks/deno"
-	mise "bonisoft.org/plugins/bayt/stacks/mise"
-	sayt "bonisoft.org/plugins/bayt/stacks/sayt"
+	bayt "github.com/bonisoft3/bayt/core:bayt"
+	deno "github.com/bonisoft3/bayt/stacks/deno"
+	mise "github.com/bonisoft3/bayt/stacks/mise"
+	sayt "github.com/bonisoft3/bayt/stacks/sayt"
 )
 
 // Unit tests: the deno suite over test/ (per test/deno.json, which maps
@@ -132,6 +132,8 @@ _omnishell: bayt.#project & {
 				"base-url.ts",
 				"terminal.cue",
 				"instrument.ts",
+				"fold-laws.ts",
+				"mutation-laws.ts",
 				"project-native.ts",
 				"read-markup.ts",
 				"load-shell.ts",

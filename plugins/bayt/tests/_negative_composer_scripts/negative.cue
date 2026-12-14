@@ -5,6 +5,6 @@
 // catches it.
 package negative_composer_scripts
 
-import composer "bonisoft.org/plugins/bayt/stacks/composer"
+import composer "github.com/bonisoft3/bayt/stacks/composer"
 
 unscripted: composer.install & {cmd: "composer": do: "mise x -- composer install --no-interaction"}

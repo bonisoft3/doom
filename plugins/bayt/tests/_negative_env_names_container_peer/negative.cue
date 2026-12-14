@@ -2,7 +2,7 @@
 // naming it would reach a loopback port nothing binds.
 package negative_env_names_container_peer
 
-import bayt "bonisoft.org/plugins/bayt/core:bayt"
+import bayt "github.com/bonisoft3/bayt/core:bayt"
 
 _p: bayt.#project & {
 	name: "neg"

@@ -266,8 +266,12 @@ Beyond syntax choice for simple declarative configuration, sayt offers advanced 
 
 Sayt discovers `.say.*` files. A project owns the glue that places generated
 configuration in those files, or selects a generated file explicitly.
-Conflicting values fail CUE validation. An explicit configuration selector
-loads only its selected files.
+The data files are layers, lowest first: `.say.json`, where a generator
+writes; `.say.nu`; then `.say.yaml`, `.say.yml` and `.say.toml`. A higher
+layer replaces what it names in a lower one, and `null` removes it. `.say.cue`
+joins sayt's schema instead: a value it states conflicts with a different one
+in any layer, and fails CUE validation. An explicit configuration selector
+loads only its selected files, as peers.
 `SAYT_CONFIG` supplies that selector to nested checker processes; an explicit
 `load-config --config` argument takes precedence.
 
@@ -280,7 +284,7 @@ A repository can also pin the sayt version it expects under the `self` block:
 ```yaml
 say:
   self:
-    version: "v0.51.1"
+    version: "v0.52.1"
 ```
 
 When the invoked sayt's version differs from the pin, it re-execs itself through the colocated `saytw` wrapper with `SAYT_VERSION` set to the pinned version, so every contributor and CI run uses the same sayt regardless of what's installed. The `sayt/install` GitHub action treats this pin as the version authority.

@@ -11,7 +11,7 @@
 // vacuously passing.
 package negative_then_empty
 
-import apt "bonisoft.org/plugins/bayt/distros/apt"
+import apt "github.com/bonisoft3/bayt/distros/apt"
 
 out: (apt.#install & {pkgs: ["curl"], then: [""]}).out
 

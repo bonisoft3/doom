@@ -1,7 +1,7 @@
 // sayt_pnpm_check.cue — dogfood check for sayt.pnpm consumers.
 package sayt
 
-import Pnpm "bonisoft.org/plugins/bayt/stacks/pnpm"
+import Pnpm "github.com/bonisoft3/bayt/stacks/pnpm"
 
 // --- P1: Minimal web consumer.
 _p1: pnpm & {

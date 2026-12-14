@@ -40,12 +40,14 @@ body:has(.screen[data-screen="arena"]:not([hidden])) > #app {
 }
 
 /* 3D Viewport Box */
+/* clip, not hidden: a camera frame that sprites leave by design (the weapon
+   sits below its edge) and that focus must never scroll. */
 .viewport-box {
   position: relative;
   inline-size: 100%;
   block-size: 100%;
   background: var(--neutral);
-  overflow: hidden;
+  overflow: clip;
 }
 
 .viewport-box canvas {
@@ -230,6 +232,11 @@ body:has(.screen[data-screen="arena"]:not([hidden])) > #app {
 
 .match-notice:not([data-status="warmup"]) #btn-start {
   display: none;
+}
+
+/* The menu covers the whole viewport; what lies under it is not reachable. */
+.viewport-box:has(> .doom-menu-overlay:not([hidden])) .match-notice {
+  visibility: hidden;
 }
 
 /* Intermission / Match Over Overlay */

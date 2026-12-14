@@ -56,7 +56,7 @@ app: meta: deployments: {
 // #Deployments alone, over a program of no effects, with pronto's tier
 // policies as #App gives them.
 const evaluated = async (fields: string) => {
-  const code = `package test\nimport "bonisoft.org/plugins/pronto"\n_d: pronto.#Deployments & {effects: {}, bridges: {}, ai: false, aiTiers: {}, aiModels: {}, ${fields}}\n_d: meta: name: "app"\n_d: meta: tiers: (pronto.#TierDefaults & {signIn: len(_d.providers) > 0, conversions: _d.conversions}).out\nout: _d\n`;
+  const code = `package test\nimport "github.com/bonisoft3/pronto"\n_d: pronto.#Deployments & {effects: {}, bridges: {}, ai: false, aiTiers: {}, aiModels: {}, ${fields}}\n_d: meta: name: "app"\n_d: meta: tiers: (pronto.#TierDefaults & {signIn: len(_d.providers) > 0, conversions: _d.conversions}).out\nout: _d\n`;
   const res = await cue(["export", "-", "-e", "out", "--out", "json"], code);
   assert(res.success, res.stderr);
   return JSON.parse(res.stdout) as { config: Config; violations: string[]; deployments: Record<string, { name?: string }> };
@@ -386,7 +386,7 @@ Deno.test("#Expandable accepts exactly what expand.ts expands", async () => {
     "${A:-}", "${A:-x y}", "${A:-a:-b}", "${A:-{}", "$${A}", "$${", "${", "${A", "${}", "${1}", "${A-}", "${A:+x}", "${A:=x}",
     "${A?}", "${A:-$B}", "${A:-$$}", "${A$$}", "${A }", "${ A}", "${A:-x}}", "https://${HOST:-a.example}:$PORT/$$",
   ];
-  const code = `package test\nimport "bonisoft.org/plugins/pronto"\nout: [for s in ${JSON.stringify(samples)} {(s & pronto.#Expandable) != _|_}]\n`;
+  const code = `package test\nimport "github.com/bonisoft3/pronto"\nout: [for s in ${JSON.stringify(samples)} {(s & pronto.#Expandable) != _|_}]\n`;
   const res = await cue(["export", "-", "-e", "out", "--out", "json"], code);
   assert(res.success, res.stderr);
   const accepted: boolean[] = JSON.parse(res.stdout);
@@ -408,6 +408,28 @@ const sayRules = async (code: string) => {
   assert(res.success, res.stderr);
   return JSON.parse(res.stdout) as Record<"release" | "verify", { rulemap: Record<string, Rule> }>;
 };
+
+Deno.test("Docker verifies the default appliance and named deployments against their live URLs", async () => {
+  const code = paymentProgram().replace("targets: []", "");
+  const defaults = (await sayRules(code)).verify.rulemap;
+  const docker = defaults.docker;
+  assertEquals(docker.platform, "docker");
+  const command = docker.cmds[0].do;
+  assertStringIncludes(command, "verify verify.ts) . --platform docker");
+  for (const arg of ["DOMAIN", "TARGET", "TIER", "HEADLESS", "SESSION"]) {
+    assertStringIncludes(command, `SAY_VERIFY_ARGS_${arg}`);
+  }
+  assertEquals(defaults["deployment-docker"].stop, true);
+  assertStringIncludes(defaults["deployment-docker"].cmds[0].do, command);
+
+  const named = (await sayRules(code + `
+app: meta: deployments: live: {target: "docker", tier: "production", domain: "app.example.com"}
+`)).verify.rulemap;
+  assertEquals(named.live.platform, "live");
+  assertStringIncludes(named.live.cmds[0].do, '"SAY_VERIFY_ARGS_DOMAIN":"app.example.com"');
+  assertStringIncludes(named.live.cmds[0].do, command);
+  assertEquals(named["no-deployment-docker"].stop, true);
+});
 
 // snapcards, iris and pronto-site each hand-wrote the same rules in .say.cue:
 // a deployment's release and verify are its target's, run with its facts.
@@ -475,7 +497,7 @@ Deno.test("the CD's release of a deployment with a SOPS file decrypts it with th
   assert(!(await emitFiles(snapcards.replace(`secrets: "staging.secrets.enc.yaml"`, "")))[".github/workflows/cd.yml"].text.includes("SOPS_AGE_KEY"));
   // Final review: the CD handed the release an age key and no sops, a bare
   // ^sops the runner's image does not carry; the release runs the toolchain's.
-  const tools = await cue(["export", "-", "-e", "out", "--out", "json"], `package test\nimport "bonisoft.org/plugins/pronto/distribution"\nout: distribution.#Tools\n`);
+  const tools = await cue(["export", "-", "-e", "out", "--out", "json"], `package test\nimport "github.com/bonisoft3/pronto/distribution"\nout: distribution.#Tools\n`);
   assert(tools.success, tools.stderr);
   assert("github:getsops/sops" in JSON.parse(tools.stdout), tools.stdout);
 });

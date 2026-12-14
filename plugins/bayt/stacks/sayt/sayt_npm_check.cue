@@ -4,8 +4,8 @@ package sayt
 import (
 	"strings"
 
-	"bonisoft.org/plugins/bayt/core:bayt"
-	Npm "bonisoft.org/plugins/bayt/stacks/npm"
+	"github.com/bonisoft3/bayt/core:bayt"
+	Npm "github.com/bonisoft3/bayt/stacks/npm"
 )
 
 // --- N1: Minimal vite app on the stock mapping.

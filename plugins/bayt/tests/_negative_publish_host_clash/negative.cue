@@ -2,7 +2,7 @@
 // would bind it twice; generation names both instead.
 package negative_publish_host_clash
 
-import bayt "bonisoft.org/plugins/bayt/core:bayt"
+import bayt "github.com/bonisoft3/bayt/core:bayt"
 
 _p: bayt.#project & {
 	name: "neg"

@@ -136,7 +136,7 @@ function challengeProgram(op: string): string {
   return `
 package test
 
-import "bonisoft.org/plugins/pronto"
+import "github.com/bonisoft3/pronto"
 
 app: pronto.#App & {
   meta: {
@@ -271,7 +271,7 @@ Deno.test("mecha machine compiles mutation lifecycle reducer with relational eff
   const cueCode = `
 package test
 
-import "bonisoft.org/plugins/pronto"
+import "github.com/bonisoft3/pronto"
 
 app: pronto.#App & {
   meta: {
@@ -372,7 +372,7 @@ Deno.test("mecha machine compiles update with where and upsert with updateValues
   const cueCode = `
 package test
 
-import "bonisoft.org/plugins/pronto"
+import "github.com/bonisoft3/pronto"
 
 app: pronto.#App & {
   meta: {
@@ -897,7 +897,7 @@ Deno.test("a secret field reaches its effect's handler through the airlock's tab
   // The write moves the sealed value and empties the column before any other
   // trigger, the interpreter included, sees the row; a value in the clear is
   // refused without being repeated.
-  assertStringIncludes(machines, `IF NEW."pin" IS NOT NULL AND NEW."pin" !~ '^seal1\\.[A-Za-z0-9_-]{16}\\.(?:[A-Za-z0-9_-]{128}){4}$' THEN
+  assertStringIncludes(machines, `IF NEW."pin" IS NOT NULL AND (NEW."pin" !~ '^(?:seal1\\.[A-Za-z0-9_-]{16}\\.(?:[A-Za-z0-9_-]{128}){4}|seal2\\.[A-Za-z0-9_-]{16}\\.(?:[A-Za-z0-9_-]{128}){4}\\.[A-Za-z0-9_-]{16}\\.[A-Za-z0-9_-]{22,})$' OR length(NEW."pin") > 22420) THEN
     RAISE EXCEPTION 'payment.pin takes a value sealed to the airlock''s key, and this one is not' USING ERRCODE = 'invalid_parameter_value';`);
   assertStringIncludes(machines, `PERFORM set_config('pronto_secret.k' || md5('payment' || chr(10) || 'pin' || chr(10) || NEW."id"::text), coalesce(NEW."pin", '-'), true);`);
   assertStringIncludes(machines, `RAISE EXCEPTION 'payment is offered one row twice in one transaction, which a secret field cannot tell apart'`);
@@ -1109,7 +1109,7 @@ Deno.test("a machine referencing an undeclared duckstream is refused at compile 
 Deno.test("a machine referencing NEW in delete action is refused at compile time", async () => {
   const cueCode = `
 package test
-import "bonisoft.org/plugins/pronto"
+import "github.com/bonisoft3/pronto"
 
 app: pronto.#App & {
   meta: {
@@ -1180,7 +1180,7 @@ Deno.test("mecha machine compiles function calls, combined where/rawWhere, and p
   const cueCode = `
 package test
 
-import "bonisoft.org/plugins/pronto"
+import "github.com/bonisoft3/pronto"
 
 app: pronto.#App & {
   meta: {

@@ -8,6 +8,6 @@
 // unpinned apt package to prove the two libraries differ on purpose.
 package negative_unpinned_zypper
 
-import zypper "bonisoft.org/plugins/bayt/distros/zypper"
+import zypper "github.com/bonisoft3/bayt/distros/zypper"
 
 unpinned: (zypper.#install & {pkgs: ["which"]}).out

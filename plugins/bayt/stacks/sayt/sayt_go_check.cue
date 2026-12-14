@@ -5,8 +5,8 @@ import (
 	"list"
 	"strings"
 
-	"bonisoft.org/plugins/bayt/core:bayt"
-	Go "bonisoft.org/plugins/bayt/stacks/go"
+	"github.com/bonisoft3/bayt/core:bayt"
+	Go "github.com/bonisoft3/bayt/stacks/go"
 )
 
 // Guard pass-2 export of Go._twoPhase's defaulted `dockerfile.do` arms inside

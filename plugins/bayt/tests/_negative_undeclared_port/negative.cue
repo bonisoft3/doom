@@ -3,7 +3,7 @@
 // resolve, so generation names the value and the peer instead.
 package negative_undeclared_port
 
-import bayt "bonisoft.org/plugins/bayt/core:bayt"
+import bayt "github.com/bonisoft3/bayt/core:bayt"
 
 _p: bayt.#project & {
 	name: "neg"

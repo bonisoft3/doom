@@ -14,7 +14,10 @@ named for the chart, the event and the attempt; the tour's cost and the arrows
 it covers do not depend on the seed, and a generated case records the seed that
 drew it. A guarded timer branch
 is an obligation of its own; delivering the event credits only the selected
-branch. Terminal paths reset to an initial snapshot. `check.ts` runs reducers in
+branch. An application states payloads per event under a reducer's `cases`,
+the `events` option of `xstate/graph`; the tour tries them before any it
+draws, refuses one outside its event's shape, and reports the arrows they were
+first to cover as `authored`. Terminal paths reset to an initial snapshot. `check.ts` runs reducers in
 the metered SES runner. `check-sql.ts` applies generated migrations and pgroll
 scripts, executes commands as `app_user`, and delivers timers through
 `machine_timer_tick`.
@@ -22,13 +25,19 @@ scripts, executes commands as `app_user`, and delivers timers through
 PGlite needs Mecha's `pgl_step` bridge to call reducers from PostgreSQL
 triggers; stock npm PGlite cannot do that. `workerdFactory` also runs
 `loadIncrementalViews` so restored COW snapshots load `pg_ivm` before any write.
-PGlite has no plv8 and pgroll never runs there, so its replay drops plv8
-functions, fenced or not, and starts from an empty `pgroll.migrations`.
+The replay drops what a migration fences to the container tier, the engines of
+the app's database functions among them. A database function the app declares
+(`.pronto/functions.json`) is installed over the same bridge, as the edge tier
+installs it, so a guard or a trigger that calls one runs its module, and the
+bridge replaces a plv8 engine a migration released outside the fence. Any other
+plv8 function outside the fence runs on mecha-pglite's pljs. pgroll
+runs on neither host, so both start from an empty `pgroll.migrations`.
 By default on `pglite-sql`, `check-sql.ts`
 seeds reducer coverage from the in-process JS reducer (`coverFromCases`) when no
 pre-seeded instances exist and records SQL-host observations (while still
 exploring row machines directly against SQL). With `--native --replay <report.json>`,
-`check-sql.ts` starts the application's digest-pinned PostgreSQL image, installs the
+`check-sql.ts` attaches to the PostgreSQL at `DATABASE_URL`, makes databases of
+its own there, installs the
 digest-checked emitted engine SQL, and replays the minimal arrow-covering and
 distinct rejection witnesses (`selectReplayCases`) against native PostgreSQL/PLV8.
 Retained-engine upgrade parity and multi-connection isolation are separate tests.
@@ -245,7 +254,10 @@ deno run --config libraries/mecha/packages/machine-test/deno.json \
 ```
 
 Add `--native` (optionally `--native --replay .pronto/development/mecha-sql-coverage.json`)
-with Docker and loopback-network permissions for native PostgreSQL. Missing
+with `DATABASE_URL` naming a PostgreSQL that has the `plv8` language, as its
+superuser, and network permission to reach it; a Pronto app runs it as the
+`mecha-native` build check, beside its cluster on either route and without
+`--replay`, so it depends on no other check's report. Missing
 roots, tracing, runtime capabilities, or required coverage fail; they never become
 an empty passing report.
 

@@ -23,14 +23,14 @@ package mecha
 import (
 	"list"
 
-	bayt "bonisoft.org/plugins/bayt/core:bayt"
-	apt "bonisoft.org/plugins/bayt/distros/apt"
-	deno "bonisoft.org/plugins/bayt/stacks/deno"
-	mise "bonisoft.org/plugins/bayt/stacks/mise"
-	sayt "bonisoft.org/plugins/bayt/stacks/sayt"
-	cluster "bonisoft.org/libraries/mecha:cluster"
-	activepieces "bonisoft.org/libraries/mecha/services/activepieces:activepieces"
-	pljs "bonisoft.org/libraries/mecha/services/database/pljs"
+	bayt "github.com/bonisoft3/bayt/core:bayt"
+	apt "github.com/bonisoft3/bayt/distros/apt"
+	deno "github.com/bonisoft3/bayt/stacks/deno"
+	mise "github.com/bonisoft3/bayt/stacks/mise"
+	sayt "github.com/bonisoft3/bayt/stacks/sayt"
+	cluster "github.com/bonisoft3/mecha:cluster"
+	activepieces "github.com/bonisoft3/mecha/services/activepieces:activepieces"
+	pljs "github.com/bonisoft3/mecha/services/database/pljs"
 )
 
 _postgres: cluster.#PostgresImage
@@ -85,7 +85,8 @@ _stack: cluster.#Cluster & {
 	}
 	state: {
 		// mecha's own schema, the identity table its auth plane keeps, then the
-		// validation-seat fixtures the crud smoke asserts against and pljs's unicode.
+		// validation-seat fixtures the crud smoke asserts against, pljs's unicode and
+		// that a backend running pljs still cancels.
 		migrations: [
 			"services/database/migrations/000_extensions.sql",
 			"services/database/migrations/001_roles.sql",
@@ -96,6 +97,7 @@ _stack: cluster.#Cluster & {
 			"services/database/007_identity.sql",
 			"tests/008_validation_smoke.sql",
 			"tests/009_pljs_unicode.sql",
+			"tests/010_pljs_cancel.sql",
 		]
 		// A change to a table the migrations above built, so every boot of the
 		// stack runs the migrate target; services/migrate/migrate_test.ts
@@ -209,7 +211,10 @@ _mecha: bayt.#project & _where & {
 					{srcs: ["services/durex/graphile.sql"], dst: "\(cluster.#StagedDir)/\(cluster.#GraphileMigration)"},
 					{srcs: ["services/airlock/airlock.sql"], dst: "\(cluster.#StagedDir)/\(cluster.#AirlockMigration)"},
 					{srcs: ["services/airlock/job_key.sql"], dst: "\(cluster.#StagedDir)/\(cluster.#JobKeyMigration)"},
-					{srcs: ["services/database/role_passwords.sh"], dst: "\(cluster.#StagedDir)/\(cluster.#RolePasswordsStep)"},
+					// 644: postgres sources a non-executable initdb step, which is
+					// what gives it docker_process_sql; a Windows build context marks
+					// every file executable.
+					{srcs: ["services/database/role_passwords.sh"], dst: "\(cluster.#StagedDir)/\(cluster.#RolePasswordsStep)", chmod: "644"},
 					{from: {name: _pgroll}, srcs: ["/usr/bin/pgroll"], dst: "/usr/local/bin/pgroll"},
 					{srcs: ["services/migrate/migrate.sh"], dst: "/migrate.sh", chmod: "755"},
 					{srcs: ["services/migrate/pgroll-history.sql"], dst: "/pgroll-history.sql"},

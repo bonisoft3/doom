@@ -7,7 +7,7 @@
 // symptom would be a generate-time error nobody had ever seen.
 package negative_preamble_empty
 
-import bayt "bonisoft.org/plugins/bayt/core:bayt"
+import bayt "github.com/bonisoft3/bayt/core:bayt"
 
 _p: bayt.#project & {
 	name: "npe"

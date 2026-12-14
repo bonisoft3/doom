@@ -2,7 +2,7 @@
 // probe's grace window and kill a slow start; generation names it instead.
 package negative_unreadable_duration
 
-import bayt "bonisoft.org/plugins/bayt/core:bayt"
+import bayt "github.com/bonisoft3/bayt/core:bayt"
 
 _p: bayt.#project & {
 	name: "neg"

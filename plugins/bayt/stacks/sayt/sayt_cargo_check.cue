@@ -1,7 +1,7 @@
 // sayt_cargo_check.cue — dogfood check for sayt.cargo consumers.
 package sayt
 
-import Cargo "bonisoft.org/plugins/bayt/stacks/cargo"
+import Cargo "github.com/bonisoft3/bayt/stacks/cargo"
 
 _c1: cargo & {
 	name: "boxer"

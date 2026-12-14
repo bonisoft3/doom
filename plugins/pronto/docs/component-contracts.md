@@ -84,7 +84,7 @@ surface, each naming the verb whose layer it needs: `lint` for what fails in
 seconds without running the app, `test` for fixtures with no live service,
 `integrate` for anything that needs the cluster up. `#DefaultLoop` merges both
 with pronto's own compiler checks, a name declared twice is a unification
-conflict rather than an overwrite, and the loop buckets them into `.say.yaml`
+conflict rather than an overwrite, and the loop buckets them into `.say.json`
 by verb. So a check the terminal publishes (visual lint, `check markup`,
 `check battery`) lands in every app's loop, and mecha's `caddy` check with it.
 
@@ -105,7 +105,7 @@ closure, built and brought up inside a build as a stack of its own,
 touches the stack a person launched. The verdict is the container's exit code.
 Each check starts from a fresh database: it seeds what it reads. The image is setup's — the trees and the app's
 pinned toolchain, under `mise x` — or, with `browser: true`, the same toolchain
-on playwright's base. It carries `tests/**`, plus whatever `srcs` names.
+on playwright's base (with omnishell's frozen test harness pre-warmed into `DENO_DIR` at build time). It carries `tests/**`, plus whatever `srcs` names; a check that runs locked Deno modules beyond the browser harness declares `warm` (`config`, `lock`, `entrypoints`, or `#Harness.warm`) rather than inferring build inputs from runtime `cmds`.
 
 ```cue
 build: checks: "favorites": {

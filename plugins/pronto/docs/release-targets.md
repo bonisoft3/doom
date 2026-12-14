@@ -229,9 +229,12 @@ in a deploy tree mecha does not write, and without the declaration a schedule
 nothing wakes fails silently. Compose runs the cluster's own clock, and the
 cloudflare release writes its own ([below](#cloudflare)).
 
-`verify@<target>` checks a live deployment. Pages, Cloudflare, and Kubernetes
-use the HTTP and browser verification runner, at the deployment's domain on
-Kubernetes. GCP defaults to the compose integration drivers that read
+`verify@<target>` checks a live deployment. Pages, Cloudflare, Docker, and
+Kubernetes use the HTTP and browser verification runner. Kubernetes and Docker
+use the deployment's domain. For a running Docker appliance without a domain,
+run `./saytw verify@docker --target=http://localhost:8080` or set `APP_URL`.
+
+GCP defaults to the compose integration drivers that read
 `APP_URL`, built and run in Cloud Build against the released service or a
 named preview. An explicit `--target`, `--domain` or `APP_URL` selects the
 HTTP and browser runner for GCP at that address, and `--tier`, `--headless` or
@@ -514,7 +517,7 @@ raw, read-only. R2 may ask for a card on the account.
 
 `code.capabilities.edgeImages` adds the image service above it, Cloudflare Images:
 `/img/insecure/plain/s3://mecha-objects/<key>` (or `s3:/` behind a slash-merging
-reverse proxy) reads `<key>` and returns WebP.
+reverse proxy) reads `<key>`. JPEG keys keep a lossy JPEG encoding at quality 60. Other images use WebP.
 `mecha-objects` is the plane's logical name on every target, so a row's URL does not
 depend on where it was written; `sourceBucket` keeps a physical name older rows
 spelled. All objects in this bucket are public through those routes; it must not

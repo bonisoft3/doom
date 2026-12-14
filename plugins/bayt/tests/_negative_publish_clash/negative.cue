@@ -2,7 +2,7 @@
 // whichever value a caller sets; generation names both instead.
 package negative_publish_clash
 
-import bayt "bonisoft.org/plugins/bayt/core:bayt"
+import bayt "github.com/bonisoft3/bayt/core:bayt"
 
 _p: bayt.#project & {
 	name: "neg"

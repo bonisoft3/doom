@@ -9,7 +9,7 @@
 // field for the same reason: export must walk it.
 package baytaddnegative
 
-import "bonisoft.org/plugins/bayt/core:bayt"
+import "github.com/bonisoft3/bayt/core:bayt"
 
 bad_unpinned: bayt.#project & {
 	name: "bad-add"

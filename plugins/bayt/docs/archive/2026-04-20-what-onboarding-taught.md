@@ -21,7 +21,7 @@ Sayt self-hosts on the most opinionated stack. Everything defaults.
 
 ```cue
 package sayt
-import saytstack "bonisoft.org/plugins/bayt/stacks/saytstack"
+import saytstack "github.com/bonisoft3/bayt/stacks/saytstack"
 
 #sayt: saytstack.#saytProject & {
     dir:  "plugins/sayt"
@@ -41,7 +41,7 @@ Web adds a k8s image name and an expose for `launch`.
 
 ```cue
 package web
-import pnpm "bonisoft.org/plugins/bayt/stacks/pnpm"
+import pnpm "github.com/bonisoft3/bayt/stacks/pnpm"
 
 #web: pnpm.#pnpmProject & {
     dir:  "guis/app"
@@ -65,7 +65,7 @@ The api project adds cross-project deps (proto generation, shared config) and se
 ```cue
 package api
 import (
-    gradle "bonisoft.org/plugins/bayt/stacks/gradle"
+    gradle "github.com/bonisoft3/bayt/stacks/gradle"
     proto "bonisoft.org/libraries/proto"
     tbl    "bonisoft.org/libraries/tables"
     log    "bonisoft.org/libraries/logging"

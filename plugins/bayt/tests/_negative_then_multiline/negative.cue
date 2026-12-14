@@ -6,6 +6,6 @@
 // Paired with tests/_positive_preamble, as above.
 package negative_then_multiline
 
-import apt "bonisoft.org/plugins/bayt/distros/apt"
+import apt "github.com/bonisoft3/bayt/distros/apt"
 
 out: (apt.#install & {pkgs: ["curl"], then: ["set -e\nmake"]}).out

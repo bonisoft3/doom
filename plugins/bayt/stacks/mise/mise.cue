@@ -7,7 +7,7 @@
 //
 // Usage (unified into a project's targets alongside other stacks):
 //
-//   import mise "bonisoft.org/plugins/bayt/stacks/mise"
+//   import mise "github.com/bonisoft3/bayt/stacks/mise"
 //
 //   targets: {
 //       "setup":  mise.install

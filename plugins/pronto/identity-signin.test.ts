@@ -8,7 +8,7 @@ import { cue, K8S_DEPLOYMENT, paymentProgram } from "./effects-fixtures.ts";
 // As an app embeds it: at the package's root, where `code` is the program
 // (here the fixture's `app`) and `cluster` what the app adds to its cluster.
 const signin = (settings = "") => paymentProgram()
-  .replace(`import "bonisoft.org/plugins/pronto"`, `import (\n  "bonisoft.org/plugins/pronto"\n  "bonisoft.org/plugins/pronto/identity"\n)`)
+  .replace(`import "github.com/bonisoft3/pronto"`, `import (\n  "github.com/bonisoft3/pronto"\n  "github.com/bonisoft3/pronto/identity"\n)`)
   .replace("\napp: pronto.#App & {", "\ncode: pronto.#App & {")
   .replace("capabilities: {hatches: {},", "capabilities: {auth: required: false, hatches: {},")
   .replace("_cluster: (pronto.#DefaultCluster & {code: app, statics: []}).out", "_cluster: (pronto.#DefaultCluster & {code: app, statics: []}).out & {surface: targets: cluster.surface.targets}") +
@@ -146,4 +146,28 @@ Deno.test("session admission configures both the container door and the auth run
   assertEquals(result.value.env.AUTH_ACCOUNTS_ONLY, "true");
   assertEquals(result.value.env.AUTH_ADMISSION, "true");
   assertStringIncludes(result.value.door, "uri /auth/account/verify");
+});
+
+// A passkey only enrolled from an account reaches the shell, which offers no
+// sign-up, and the auth runtime, which refuses one; the default sets neither.
+Deno.test("passkeys enrolled from an account configure the shell and the auth runtime", async () => {
+  const program = (passkeys: string) => paymentProgram() + `\napp: capabilities: auth: {service: "/auth", admission: true${passkeys}}\n`;
+  const query = `{
+    auth: out[".pronto/shell/index.json"].data.auth
+    env: _cluster.surface.targets.auth.compose.environment
+  }`;
+  const enrolled = await exported(program(`, passkeys: "enrolled", providers: ["google"]`), query);
+  assert(enrolled.success, enrolled.stderr);
+  assertEquals(enrolled.value.auth.passkeys, "enrolled");
+  assertEquals(enrolled.value.env.AUTH_PASSKEYS, "enrolled");
+  const signup = await exported(program(""), query);
+  assert(signup.success, signup.stderr);
+  // Unset, so no app that leaves it regenerates.
+  assertEquals(signup.value.auth.passkeys, undefined);
+  assertEquals(signup.value.env.AUTH_PASSKEYS, undefined);
+  const unknown = await cue(["export", "-", "-e", "out", "--out", "json"], program(`, passkeys: "off"`));
+  assertEquals(unknown.success, false, "a passkey mode pronto does not know was accepted");
+  // With no provider, no account could ever be made.
+  const alone = await cue(["export", "-", "-e", "out", "--out", "json"], program(`, passkeys: "enrolled"`));
+  assertEquals(alone.success, false, "passkeys enrolled with no provider to make an account were accepted");
 });

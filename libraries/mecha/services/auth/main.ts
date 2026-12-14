@@ -7,6 +7,8 @@ import postgres from "postgres";
 import {
   type AdminPolicy,
   type AuthDb,
+  type Passkeys,
+  passkeysOf,
   authCore,
   type Query,
   type RecoveryConfig,
@@ -550,15 +552,15 @@ const authDb: AuthDb = { query: pg(sql), tx: (fn) => sql.begin((tx) => fn(pg(tx)
 
 // Where there is an Electric to hold polls against, the cluster names it
 // (cluster.cue) and hands over the secret the door adds; elsewhere the route
-// does not exist. Every page's polls are held on one connection: HTTP/2 from
-// its first byte, which Electric answers in cleartext where it refuses the
-// upgrade from HTTP/1.1, and a socket per poll would be the cap this route
-// exists to lift, moved one hop in.
+// does not exist. Each poll is held on a connection of its own: the cap this
+// route lifts is the browser's, and between two services there is none, where
+// one HTTP/2 connection shares its server's bound on streams among every
+// page's polls.
 const ELECTRIC_URL = Deno.env.get("ELECTRIC_URL");
-const electric = Deno.createHttpClient({ http1: false, http2: true });
 export type AuthHandlerOptions = {
   accountsOnly?: boolean;
   admission?: boolean;
+  passkeys?: Passkeys;
   eventsUrl?: string;
   admin?: AdminPolicy;
   rpId?: string;
@@ -592,6 +594,7 @@ export function coreFor(opts: AuthHandlerOptions) {
   return authCore({
     accountsOnly: opts.accountsOnly ?? ACCOUNTS_ONLY,
     admission: opts.admission ?? ADMISSION,
+    passkeys: opts.passkeys ?? PASSKEYS,
     db: authDb,
     publishFlagEvent: async (event) => {
       const response = await (opts.fetcher ?? fetch)(new URL("/audit", opts.eventsUrl ?? required("AUTH_EVENTS_URL")), {
@@ -615,6 +618,7 @@ export function coreFor(opts: AuthHandlerOptions) {
 
 const ADMISSION = Deno.env.get("AUTH_ADMISSION") === "true";
 const ACCOUNTS_ONLY = Deno.env.get("AUTH_ACCOUNTS_ONLY") === "true";
+const PASSKEYS = passkeysOf(Deno.env.get("AUTH_PASSKEYS"));
 const core = coreFor({});
 export const { links, tickets, issueUserToken } = core;
 
@@ -626,7 +630,6 @@ export function createHandler(opts: AuthHandlerOptions = {}): (req: Request) => 
       verify: (method, uri, authorization) => judgeShape(method, uri, authorization, account),
       electricUrl: ELECTRIC_URL,
       secret: required("ELECTRIC_SECRET"),
-      fetcher: (input, init) => fetch(input, { ...init, client: electric }),
     })
     : null;
   return async function handle(req: Request): Promise<Response> {

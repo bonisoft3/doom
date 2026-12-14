@@ -1,7 +1,8 @@
 import { chromium } from 'npm:playwright@1.65.1'
 import { journeys } from './verify.ts'
 
-const origin = 'https://caddy:8443'
+const origin = Deno.env.get('APP_URL')
+if (origin === undefined) throw new Error('APP_URL is unset: the check runs beside the stack, which sets it')
 const browser = await chromium.launch({ args: ['--ignore-certificate-errors'] })
 try {
   const page = await browser.newPage()

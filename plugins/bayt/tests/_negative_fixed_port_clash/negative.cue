@@ -2,7 +2,7 @@
 // time both launch.
 package negative_fixed_port_clash
 
-import bayt "bonisoft.org/plugins/bayt/core:bayt"
+import bayt "github.com/bonisoft3/bayt/core:bayt"
 
 _p: bayt.#project & {
 	name: "neg"

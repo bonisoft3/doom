@@ -6,10 +6,11 @@ package mecha_pglite
 import (
 	"strings"
 
-	bayt "bonisoft.org/plugins/bayt/core:bayt"
-	Pnpm "bonisoft.org/plugins/bayt/stacks/pnpm"
-	cluster "bonisoft.org/libraries/mecha:cluster"
-	ivm "bonisoft.org/libraries/mecha/packages/incremental-views:incremental_views"
+	bayt "github.com/bonisoft3/bayt/core:bayt"
+	Pnpm "github.com/bonisoft3/bayt/stacks/pnpm"
+	cluster "github.com/bonisoft3/mecha:cluster"
+	ivm "github.com/bonisoft3/mecha/packages/incremental-views:incremental_views"
+	pljs "github.com/bonisoft3/mecha/services/database/pljs"
 )
 
 
@@ -77,7 +78,16 @@ _build: bayt.#project & {
 					{url: ivm.#Source.url, sha256: ivm.#Source.sha256, dest: "/src/", unpack: true},
 				]
 			}
-			cmd: "builtin": dockerfile: do: "nu wasm.nu /src/postgres-pglite-\(_postgresPglite.commit) release /src/pg_ivm-\(ivm.#Source.commit)"
+			cmd: {
+				// pljs edited into `plv8` by the recipe every tier shares, and the
+				// statement deadline only a single-threaded backend needs.
+				"pljs": {
+					priority: -1
+					shell:    "sh"
+					dockerfile: do: strings.Join([for s in (pljs.#Prepare & {dir: "/src/pljs"}).steps {s}, for s in (pljs.#Deadline & {dir: "/src/pljs"}).steps {s}], " && ")
+				}
+				"builtin": dockerfile: do: "nu wasm.nu /src/postgres-pglite-\(_postgresPglite.commit) release /src/pg_ivm-\(ivm.#Source.commit) /src/pljs"
+			}
 		}
 
 		// The TypeScript package over the wasm: pglite's own build, with
@@ -91,10 +101,36 @@ _build: bayt.#project & {
 				add: [_archive & {_repo: "pglite", _pin: _pglite}]
 			}
 			cmd: {
+				// PGlite's loop keeps only Postgres's own longjmp and drops any
+				// other exception, a host stack overflow included, leaving
+				// Postgres mid-statement behind an empty result. Rethrown, it
+				// reaches DataDirectory, which ends the object.
+				"rethrow": {
+					priority: -4
+					shell:    "sh"
+					dockerfile: do: strings.Join([
+						"perl -0pi -e 's/(mod\\._PostgresMainLongJmp\\(\\)\\n {10}\\})\\n/$1 else throw e\\n/' \(_tree)/packages/pglite/src/pglite.ts",
+						"test \"$(grep -c -F '} else throw e' \(_tree)/packages/pglite/src/pglite.ts)\" = 1",
+					], " && ")
+				}
+				// What the bundle is a function of, hashed before install adds
+				// node_modules: tsup's output varies between clean builds of the
+				// same inputs, so a published dist is held to this hash
+				// (test/dist-parity_test.ts), not to its bundle's bytes. One
+				// command per step: the image's sh has no pipefail.
 				"release": {
 					priority: -3
 					shell:    "sh"
-					dockerfile: do: "cp -R release \(_tree)/packages/pglite/release"
+					dockerfile: do: strings.Join([
+						"cp -R release \(_tree)/packages/pglite/release",
+						"cd \(_tree)",
+						"find . -type f -print0 > /tmp/inputs.files",
+						"LC_ALL=C sort -z /tmp/inputs.files > /tmp/inputs.sorted",
+						"xargs -0 sha256sum < /tmp/inputs.sorted > /tmp/inputs.manifest",
+						"echo '\(_node) \(_pnpm)' >> /tmp/inputs.manifest",
+						"sha256sum < /tmp/inputs.manifest > /tmp/inputs.sum",
+						"cut -c1-64 /tmp/inputs.sum > /tmp/inputs.sha256",
+					], " && ")
 				}
 				"pnpm": {
 					priority: -2
@@ -110,7 +146,7 @@ _build: bayt.#project & {
 				}
 				"builtin": {
 					shell: "sh"
-					dockerfile: do: "pnpm -C \(_tree) -r --filter @electric-sql/pglite... build && cp -R \(_tree)/packages/pglite/dist dist"
+					dockerfile: do: "pnpm -C \(_tree) -r --filter @electric-sql/pglite... build && cp -R \(_tree)/packages/pglite/dist dist && cp /tmp/inputs.sha256 dist/inputs.sha256"
 				}
 			}
 		}

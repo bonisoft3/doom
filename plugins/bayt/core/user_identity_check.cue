@@ -4,9 +4,9 @@ package bayt
 
 import (
 	"strings"
-	"bonisoft.org/plugins/bayt/distros/apt"
-	"bonisoft.org/plugins/bayt/distros/apk"
-	"bonisoft.org/plugins/bayt/distros/zypper"
+	"github.com/bonisoft3/bayt/distros/apt"
+	"github.com/bonisoft3/bayt/distros/apk"
+	"github.com/bonisoft3/bayt/distros/zypper"
 )
 
 // --- U1: target with structured user identity from apt (Debian/Ubuntu)

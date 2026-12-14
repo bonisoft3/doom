@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"strings"
 
-	pronto "bonisoft.org/plugins/pronto"
+	pronto "github.com/bonisoft3/pronto"
 )
 
 _migration: operations: [{add_column: {table: "profile", column: {name: "nick", type: "text", nullable: true}}}]
@@ -27,7 +27,9 @@ noRunner:      (_cluster.surface.targets.migrate == _|_) & true
 _migrationFile: ".pronto/database/pgroll/01_profile_nick.json"
 migrationFileFormat: _migratingFiles[_migrationFile].format & "json"
 migrationFileValue: json.Marshal(_migratingFiles[_migrationFile].data) & json.Marshal(_migration)
-migrationCopy: _migratingCluster.surface.targets.migrate.dockerfile.copy & [{srcs: [_migrationFile], dst: "/pgroll/01_profile_nick.json"}]
+// One copy holds every migration: a layer each took GolAberto's ledger past
+// the layers an image may hold.
+migrationCopy: _migratingCluster.surface.targets.migrate.dockerfile.copy & [{srcs: [_migrationFile], dst: "/pgroll/"}]
 migrationInputs: _migratingBuild.project.targets.migrate.srcs.globs & [_migrationFile]
 // The epilogue holds the reconciles alone: the token roles' prune, which a
 // migrate step the program runs anyway carries.

@@ -24,7 +24,7 @@ package bayt
 // A distro fragment imports only stdlib, which is what keeps this
 // acyclic — do not add a core import to distros/ to reach #mount.
 import (
-	"bonisoft.org/plugins/bayt/distros/apt"
+	"github.com/bonisoft3/bayt/distros/apt"
 	"encoding/toml"
 )
 

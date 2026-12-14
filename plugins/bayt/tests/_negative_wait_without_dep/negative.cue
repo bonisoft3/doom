@@ -2,7 +2,7 @@
 // peer outside its deps names a service the file never loads.
 package negative_wait_without_dep
 
-import bayt "bonisoft.org/plugins/bayt/core:bayt"
+import bayt "github.com/bonisoft3/bayt/core:bayt"
 
 _p: bayt.#project & {
 	name: "neg"

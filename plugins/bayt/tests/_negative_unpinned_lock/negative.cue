@@ -6,6 +6,6 @@
 // which leaves `lock`'s constraint free to be dropped unnoticed.
 package negative_unpinned_lock
 
-import zypper "bonisoft.org/plugins/bayt/distros/zypper"
+import zypper "github.com/bonisoft3/bayt/distros/zypper"
 
 unpinned: (zypper.#install & {pkgs: ["which=2.23-160000.2.2"], lock: ["glibc"]}).out
